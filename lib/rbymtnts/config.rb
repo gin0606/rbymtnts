@@ -7,9 +7,9 @@ module Rbymtnts
     DEFAULT_CONFIG_FILE = ".rbymtnts.yml"
     DEFAULT_JOBS = 1
     DEFAULT_COPY_EXCLUDE = %w[.git tmp log node_modules .bundle vendor/bundle .axon].freeze
-    ALLOWED_KEYS = %w[test_command paths exclude jobs timeout copy_exclude].freeze
+    ALLOWED_KEYS = %w[test_command paths exclude jobs timeout copy_exclude disabled_mutators ignore].freeze
 
-    attr_reader :test_command, :paths, :exclude, :jobs, :timeout, :copy_exclude, :list
+    attr_reader :test_command, :paths, :exclude, :jobs, :timeout, :copy_exclude, :disabled_mutators, :ignore, :list
 
     def self.default_paths(root)
       %w[lib app].filter_map do |dir|
@@ -27,6 +27,8 @@ module Rbymtnts
       resolved_timeout = timeout.nil? ? data["timeout"] : timeout
       user_copy_exclude = validate_string_array(data["copy_exclude"], "copy_exclude", default: [])
       copy_exclude = (DEFAULT_COPY_EXCLUDE + user_copy_exclude).uniq
+      disabled_mutators = validate_mutator_names(data["disabled_mutators"], "disabled_mutators", default: [])
+      ignore = validate_ignore_rules(data["ignore"], default: [])
 
       new(
         test_command: resolved_test_command,
@@ -35,6 +37,8 @@ module Rbymtnts
         jobs: jobs,
         timeout: resolved_timeout,
         copy_exclude: copy_exclude,
+        disabled_mutators: disabled_mutators,
+        ignore: ignore,
         list: list
       )
     end
@@ -78,6 +82,34 @@ module Rbymtnts
       end
 
       value.map { |item| item.dup.freeze }.freeze
+    end
+
+    def self.validate_mutator_names(value, name, allow_empty: true, default: nil)
+      names = validate_string_array(value, name, default: default)
+
+      if !allow_empty && names.empty?
+        raise ConfigError, "#{name} must be a non-empty array of valid mutator names"
+      end
+
+      unknown = names.reject { |item| Mutators::NAMES.include?(item) }.uniq.sort
+      unless unknown.empty?
+        raise ConfigError,
+          "Unknown mutator(s) in #{name}: #{unknown.join(", ")} (valid: #{Mutators::NAMES.join(", ")})"
+      end
+
+      names.uniq.freeze
+    end
+
+    def self.validate_ignore_rules(value, default: nil)
+      return default.dup.freeze if value.nil? && !default.nil?
+
+      unless value.is_a?(Array)
+        raise ConfigError, "ignore must be an array of rules"
+      end
+
+      value.each_with_index.map do |entry, idx|
+        entry.is_a?(IgnoreRule) ? entry : IgnoreRule.from_hash(entry, index: idx)
+      end.freeze
     end
 
     def self.load_yaml(root:, config_path:)
@@ -129,7 +161,17 @@ module Rbymtnts
     end
     private_class_method :resolve_paths
 
-    def initialize(test_command:, paths:, exclude:, jobs:, timeout:, copy_exclude:, list: false)
+    def initialize(
+      test_command:,
+      paths:,
+      exclude:,
+      jobs:,
+      timeout:,
+      copy_exclude:,
+      disabled_mutators: [],
+      ignore: [],
+      list: false
+    )
       unless list == true || list == false
         raise ConfigError, "list must be a boolean"
       end
@@ -141,10 +183,18 @@ module Rbymtnts
       @jobs = self.class.validate_jobs(jobs)
       @timeout = self.class.validate_timeout(timeout)
       @copy_exclude = self.class.validate_string_array(copy_exclude, "copy_exclude")
+      @disabled_mutators = self.class.validate_mutator_names(disabled_mutators, "disabled_mutators")
+      @ignore = self.class.validate_ignore_rules(ignore)
     end
 
     def list?
       @list
+    end
+
+    def ignored?(mutation)
+      return true if @disabled_mutators.include?(mutation.mutator)
+
+      @ignore.any? { |rule| rule.match?(mutation) }
     end
   end
 end

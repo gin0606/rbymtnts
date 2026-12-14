@@ -4,7 +4,7 @@ module Rbymtnts
   class Mutation
     attr_reader :file_path, :mutator, :start_offset, :end_offset,
       :start_line, :end_line, :original, :replacement, :replacement_bytes,
-      :before_lines, :after_lines, :method_scope
+      :before_lines, :after_lines, :method_scope, :def_line
 
     def initialize(
       file_path:,
@@ -18,10 +18,17 @@ module Rbymtnts
       before_lines:,
       after_lines:,
       method_scope: nil,
-      replacement_bytes: nil
+      replacement_bytes: nil,
+      def_line: nil
     )
       if start_offset < 0 || end_offset < start_offset
         raise ArgumentError, "Invalid byte offsets #{start_offset}..#{end_offset}"
+      end
+      if !start_line.is_a?(Integer) || !end_line.is_a?(Integer) || start_line < 1 || end_line < start_line
+        raise ArgumentError, "Invalid line range #{start_line.inspect}..#{end_line.inspect}"
+      end
+      if !def_line.nil? && (!def_line.is_a?(Integer) || def_line < 1)
+        raise ArgumentError, "Invalid def_line: #{def_line.inspect}"
       end
 
       @file_path = file_path.dup.freeze
@@ -36,6 +43,7 @@ module Rbymtnts
       @before_lines = before_lines.map { |line| self.class.utf8_display(line).freeze }.freeze
       @after_lines = after_lines.map { |line| self.class.utf8_display(line).freeze }.freeze
       @method_scope = method_scope ? self.class.utf8_display(method_scope).freeze : nil
+      @def_line = def_line
     end
 
     def self.replace_bytes(source_bytes, start_offset, end_offset, replacement)

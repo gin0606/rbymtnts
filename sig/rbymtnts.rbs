@@ -7,6 +7,9 @@ module Rbymtnts
   class ConfigError < Error
   end
 
+  class DirectiveError < Error
+  end
+
   class BaselineError < Error
   end
 

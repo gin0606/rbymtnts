@@ -1,0 +1,38 @@
+module Rbymtnts
+  class CommentDirectives
+    DIRECTIVE_PREFIX: Regexp
+    DIRECTIVE_PATTERN: Regexp
+    REASON_SUFFIX: Regexp
+    VALID_ACTIONS: Array[String]
+    UTF8_BOM: String
+
+    @line_disables: Hash[Integer, Set[String]]
+    @block_transitions: Array[[Integer, Set[String]]]
+    @non_code_lines: Set[Integer]
+
+    def self.parse: (String source_bytes, ?file_path: String?) -> CommentDirectives
+    private def self.new: (
+      line_disables: Hash[Integer, Set[String]],
+      block_transitions: Array[[Integer, Set[String]]],
+      non_code_lines: Set[Integer]
+    ) -> CommentDirectives
+    private def self.blank_lines: (String binary) -> Set[Integer]
+    private def self.standalone_comment?: (String binary, Prism::Location location) -> bool
+    private def self.parse_directive: (String text, standalone: bool, file_path: String?, line: Integer) -> [String, Array[String]]
+    private def self.parse_mutators: (String? rest, file_path: String?, line: Integer, text: String) -> Array[String]
+    private def self.location_prefix: (String? file_path, Integer line) -> String
+
+    def initialize: (
+      line_disables: Hash[Integer, Set[String]],
+      block_transitions: Array[[Integer, Set[String]]],
+      non_code_lines: Set[Integer]
+    ) -> void
+
+    def disabled?: (Integer line, String mutator) -> bool
+    def ignored?: (Mutation mutation) -> bool
+
+    private
+
+    def block_mutators_at: (Integer line) -> Set[String]?
+  end
+end

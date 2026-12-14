@@ -1,0 +1,26 @@
+module Rbymtnts
+  class IgnoreRule
+    ALLOWED_KEYS: Array[String]
+    METHOD_SCOPE_PATTERN: Regexp
+
+    @path: String?
+    @path_matcher: PathMatcher?
+    @method_scope: String?
+    @mutators: Array[String]?
+
+    attr_reader path: String?
+    attr_reader method_scope: String?
+    attr_reader mutators: Array[String]?
+
+    def self.from_hash: (untyped raw, index: Integer) -> IgnoreRule
+    def self.validate_path: (untyped value, String name) -> String
+    def self.validate_method_scope: (untyped value, String name) -> String
+    def self.validate_non_empty_string: (untyped value, String name) -> String
+
+    def initialize: (?path: String?, ?method_scope: String?, ?mutators: Array[String]?) -> void
+    def match?: (Mutation mutation) -> bool
+    def ==: (untyped other) -> bool
+    def eql?: (untyped other) -> bool
+    def hash: () -> Integer
+  end
+end

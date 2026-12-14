@@ -20,46 +20,68 @@ module Rbymtnts
       ]
     end
 
+    def self.parse_source(binary, file_path: nil)
+      parse_result = Prism.parse(binary, version: PRISM_VERSION)
+      return parse_result if parse_result.success?
+
+      details = parse_result.errors.first(3).map { |e| "line #{e.location.start_line}: #{e.message}" }.join("; ")
+      label = file_path || "source"
+      raise ExecutionError, "Failed to parse #{label}: #{details}"
+    end
+
     def initialize(mutators: self.class.default_mutators)
       @mutators = mutators
     end
 
     def generate(file_path, source_bytes)
+      active, _ignored = generate_filtered(file_path, source_bytes) { false }
+      active
+    end
+
+    def generate_filtered(file_path, source_bytes)
       binary = source_bytes.b
-      parse_result = Prism.parse(binary, version: PRISM_VERSION)
-      unless parse_result.success?
-        details = parse_result.errors.first(3).map { |e| "line #{e.location.start_line}: #{e.message}" }.join("; ")
-        raise ExecutionError, "Failed to parse #{file_path}: #{details}"
-      end
+      parse_result = self.class.parse_source(binary, file_path: file_path)
 
       source_encoding = parse_result.source.encoding
       mutations = [] #: Array[Mutation]
-      seen = Set.new #: Set[String]
+      active_seen = Set.new #: Set[String]
+      ignored_seen = Set.new #: Set[String]
 
       MethodScopeResolver.each_node_with_scope(parse_result.value) do |node, method_scope|
         @mutators.each do |mutator|
+          def_line = (mutator.name == Mutators::MethodBody::NAME) ? node.location.start_line : nil
+
           mutator.mutate(node).each do |location, replacement|
-            mutation = build_mutation(
+            candidate = build_mutation(
               file_path,
               binary,
               source_encoding,
               mutator.name,
               location,
               replacement,
-              seen,
-              method_scope: method_scope
+              active_seen,
+              method_scope: method_scope,
+              def_line: def_line
             )
-            mutations << mutation if mutation
+            next unless candidate
+
+            dedup_key, mutation = candidate
+            if yield(mutation)
+              ignored_seen.add(dedup_key)
+            else
+              active_seen.add(dedup_key)
+              mutations << mutation
+            end
           end
         end
       end
 
-      mutations
+      [mutations, (ignored_seen - active_seen).size]
     end
 
     private
 
-    def build_mutation(file_path, binary, source_encoding, mutator_name, location, replacement, seen, method_scope: nil)
+    def build_mutation(file_path, binary, source_encoding, mutator_name, location, replacement, active_seen, method_scope: nil, def_line: nil)
       start_offset = location.start_offset
       end_offset = location.end_offset
       original_bytes = binary.byteslice(start_offset, end_offset - start_offset) || "".b
@@ -68,14 +90,13 @@ module Rbymtnts
       return nil if mutated_bytes == binary
 
       dedup_key = Digest::SHA256.digest(mutated_bytes)
-      return nil if seen.include?(dedup_key)
+      return nil if active_seen.include?(dedup_key)
 
       return nil unless Prism.parse_success?(mutated_bytes, version: PRISM_VERSION)
 
-      seen.add(dedup_key)
       before_lines, after_lines = extract_diff_lines(binary, source_encoding, start_offset, end_offset, replacement_bytes)
 
-      Mutation.new(
+      mutation = Mutation.new(
         file_path: file_path,
         mutator: mutator_name,
         start_offset: start_offset,
@@ -87,8 +108,11 @@ module Rbymtnts
         replacement_bytes: replacement_bytes,
         before_lines: before_lines,
         after_lines: after_lines,
-        method_scope: method_scope
+        method_scope: method_scope,
+        def_line: def_line
       )
+
+      [dedup_key, mutation]
     end
 
     def extract_diff_lines(binary, source_encoding, start_offset, end_offset, replacement_bytes)

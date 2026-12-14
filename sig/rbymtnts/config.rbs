@@ -11,6 +11,8 @@ module Rbymtnts
     attr_reader jobs: Integer
     attr_reader timeout: Float?
     attr_reader copy_exclude: Array[String]
+    attr_reader disabled_mutators: Array[String]
+    attr_reader ignore: Array[IgnoreRule]
     attr_reader list: bool
 
     def self.default_paths: (String root) -> Array[String]
@@ -27,6 +29,8 @@ module Rbymtnts
     def self.validate_timeout: (untyped value) -> Float?
     def self.validate_jobs: (untyped value) -> Integer
     def self.validate_string_array: (untyped value, String name, ?default: Array[String]?) -> Array[String]
+    def self.validate_mutator_names: (untyped value, String name, ?allow_empty: bool, ?default: Array[String]?) -> Array[String]
+    def self.validate_ignore_rules: (untyped value, ?default: Array[IgnoreRule]?) -> Array[IgnoreRule]
 
     private def self.load_yaml: (root: String, config_path: String?) -> Hash[untyped, untyped]
     private def self.validate_keys: (Hash[untyped, untyped] raw) -> void
@@ -39,9 +43,12 @@ module Rbymtnts
       jobs: Integer,
       timeout: Float?,
       copy_exclude: Array[String],
+      ?disabled_mutators: Array[String],
+      ?ignore: Array[IgnoreRule],
       ?list: bool
     ) -> void
 
     def list?: () -> bool
+    def ignored?: (Mutation mutation) -> bool
   end
 end

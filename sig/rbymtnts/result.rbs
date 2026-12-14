@@ -31,6 +31,13 @@ module Rbymtnts
     ) -> void
   end
 
+  class ListResult
+    attr_reader mutations: Array[Mutation]
+    attr_reader ignored_count: Integer
+
+    def initialize: (mutations: Array[Mutation], ?ignored_count: Integer) -> void
+  end
+
   class RunResult
     attr_reader results: Array[MutationResult]
     attr_reader ignored_count: Integer

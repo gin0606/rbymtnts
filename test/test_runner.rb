@@ -226,6 +226,201 @@ class TestRunner < Minitest::Test
     end
   end
 
+  def test_ignores_mutations_from_config_and_comments_without_double_counting_or_running_tests
+    Dir.mktmpdir do |dir|
+      FileUtils.mkdir_p(File.join(dir, "lib"))
+      File.write(File.join(dir, "lib/sample.rb"), <<~RUBY)
+        class Sample
+          def kept
+            true
+          end
+
+          def by_comment
+            true # rbymtnts:disable boolean
+          end
+
+          def by_both
+            true # rbymtnts:disable boolean
+          end
+        end
+      RUBY
+      File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+        test_command: rake test
+        disabled_mutators:
+          - method_body
+        ignore:
+          - method: Sample#by_both
+            mutators:
+              - boolean
+      YAML
+
+      config = Rbymtnts::Config.load(root: dir)
+      # Generated: 3 method_body (all ignored by disabled_mutators) + 3 boolean
+      # (by_comment ignored by comment, by_both ignored by BOTH ignore rule & comment -> counted once)
+      # Active: 1 boolean in Sample#kept; Ignored: 5
+      stub = StubCommandRunner.new([
+        cmd_result(exit_status: 0, duration: 0.1), # baseline
+        cmd_result(exit_status: 1, duration: 0.1)  # kept boolean -> killed
+      ])
+      runner = Rbymtnts::Runner.new(config: config, root: dir, command_runner: stub)
+
+      list_result = runner.list
+      assert_equal 1, list_result.mutations.size
+      assert_equal "Sample#kept", list_result.mutations.first.method_scope
+      assert_equal "boolean", list_result.mutations.first.mutator
+      assert_equal 5, list_result.ignored_count
+
+      formatted_list = Rbymtnts::Reporter::Text.new.format_list(list_result.mutations, ignored_count: list_result.ignored_count)
+      assert_includes formatted_list, "lib/sample.rb:3 [boolean] true -> false"
+      refute_includes formatted_list, "lib/sample.rb:7"
+      assert_includes formatted_list, "Total: 1 mutations (ignored: 5)"
+
+      run_result = runner.run
+      assert_equal 2, stub.calls.size # baseline + 1 active mutant only
+      assert_predicate run_result, :passed?
+      summary = run_result.summary
+      assert_equal 1, summary.total
+      assert_equal 1, summary.killed
+      assert_equal 0, summary.survived
+      assert_equal 5, summary.ignored
+      assert_equal 100.0, summary.score
+    end
+  end
+
+  def test_all_mutations_ignored_skips_baseline_and_preserves_ignored_count
+    Dir.mktmpdir do |dir|
+      create_sample_file(dir)
+      File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+        test_command: rake test
+        disabled_mutators:
+          - method_body
+          - boolean
+      YAML
+
+      stub = StubCommandRunner.new([])
+      config = Rbymtnts::Config.load(root: dir)
+      run_result = Rbymtnts::Runner.new(config: config, root: dir, command_runner: stub).run
+
+      assert_equal 0, stub.calls.size
+      assert_predicate run_result, :passed?
+      assert_equal 0, run_result.summary.total
+      assert_equal 2, run_result.summary.ignored
+      assert_equal 100.0, run_result.summary.score
+    end
+  end
+
+  def test_invalid_comment_directive_stops_before_running_baseline
+    Dir.mktmpdir do |dir|
+      FileUtils.mkdir_p(File.join(dir, "lib"))
+      File.write(File.join(dir, "lib/bad.rb"), "def noop\n  # rbymtnts:disable bogus_mut\n  nil\nend\n")
+
+      stub = StubCommandRunner.new([])
+      config = Rbymtnts::Config.load(root: dir, test_command: "rake test")
+      runner = Rbymtnts::Runner.new(config: config, root: dir, command_runner: stub)
+
+      error = assert_raises(Rbymtnts::DirectiveError) { runner.run }
+      assert_match(/lib\/bad\.rb:2:.*bogus_mut/, error.message)
+      assert_equal 0, stub.calls.size
+
+      # Syntax error takes precedence over directive errors in the same file
+      File.write(File.join(dir, "lib/bad.rb"), "def broken(\n  # rbymtnts:disable bogus_mut\n")
+      syntax_error = assert_raises(Rbymtnts::ExecutionError) { runner.run }
+      assert_match(%r{Failed to parse lib/bad\.rb}, syntax_error.message)
+      assert_equal 0, stub.calls.size
+    end
+  end
+
+  def test_ignoring_one_mutator_does_not_suppress_identical_mutation_from_enabled_mutator
+    Dir.mktmpdir do |dir|
+      FileUtils.mkdir_p(File.join(dir, "lib"))
+      File.write(File.join(dir, "lib/overlap.rb"), <<~RUBY)
+        def f(a)
+          return 1 if true
+          a
+        end
+      RUBY
+
+      # Disabling conditional must NOT drop boolean's `true -> false` mutation
+      File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+        test_command: rake test
+        disabled_mutators:
+          - conditional
+          - method_body
+      YAML
+      config = Rbymtnts::Config.load(root: dir)
+      list_result = Rbymtnts::Runner.new(config: config, root: dir).list
+      assert_equal 1, list_result.mutations.size
+      assert_equal "boolean", list_result.mutations.first.mutator
+      assert_equal "true", list_result.mutations.first.original
+      assert_equal "false", list_result.mutations.first.replacement
+      # method_body is ignored (1); conditional `true -> false` is still tested via boolean so not counted as ignored
+      assert_equal 1, list_result.ignored_count
+
+      # Disabling BOTH conditional and boolean counts the shared `true -> false` mutant ONCE
+      File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+        test_command: rake test
+        disabled_mutators:
+          - conditional
+          - boolean
+          - method_body
+      YAML
+      both_config = Rbymtnts::Config.load(root: dir)
+      both_list = Rbymtnts::Runner.new(config: both_config, root: dir).list
+      assert_equal 0, both_list.mutations.size
+      assert_equal 2, both_list.ignored_count
+    end
+  end
+
+  def test_aggregates_mutations_and_ignored_counts_across_multiple_files_independently
+    Dir.mktmpdir do |dir|
+      FileUtils.mkdir_p(File.join(dir, "lib"))
+      # File A has an unclosed block disable for boolean; active: 1 arithmetic, ignored: 1 boolean + 1 method_body
+      File.write(File.join(dir, "lib/alpha.rb"), <<~RUBY)
+        def alpha(x)
+          # rbymtnts:disable boolean
+          flag = true
+          x + 1
+        end
+      RUBY
+      # File B must NOT inherit File A's unclosed block disable; active: 1 boolean, ignored: 1 method_body + 1 arithmetic
+      File.write(File.join(dir, "lib/beta.rb"), <<~RUBY)
+        def beta(x)
+          flag = true
+          x + 1 # rbymtnts:disable arithmetic
+        end
+      RUBY
+      File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+        test_command: rake test
+        ignore:
+          - path: lib/alpha.rb
+            mutators:
+              - method_body
+          - path: lib/beta.rb
+            mutators:
+              - method_body
+      YAML
+
+      config = Rbymtnts::Config.load(root: dir)
+      stub = StubCommandRunner.new([
+        cmd_result(exit_status: 0, duration: 0.1), # baseline
+        cmd_result(exit_status: 1, duration: 0.1), # alpha arithmetic -> killed
+        cmd_result(exit_status: 1, duration: 0.1)  # beta boolean -> killed
+      ])
+      runner = Rbymtnts::Runner.new(config: config, root: dir, command_runner: stub)
+
+      list_result = runner.list
+      assert_equal [["lib/alpha.rb", "arithmetic"], ["lib/beta.rb", "boolean"]],
+        list_result.mutations.map { |m| [m.file_path, m.mutator] }
+      assert_equal 4, list_result.ignored_count
+
+      run_result = runner.run
+      assert_equal 3, stub.calls.size
+      assert_equal 2, run_result.summary.total
+      assert_equal 2, run_result.summary.killed
+      assert_equal 4, run_result.summary.ignored
+    end
+  end
+
   private
 
   def create_sample_file(dir)

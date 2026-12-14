@@ -12,6 +12,7 @@ module Rbymtnts
     attr_reader before_lines: Array[String]
     attr_reader after_lines: Array[String]
     attr_reader method_scope: String?
+    attr_reader def_line: Integer?
 
     def initialize: (
       file_path: String,
@@ -25,7 +26,8 @@ module Rbymtnts
       before_lines: Array[String],
       after_lines: Array[String],
       ?method_scope: String?,
-      ?replacement_bytes: String?
+      ?replacement_bytes: String?,
+      ?def_line: Integer?
     ) -> void
 
     def self.replace_bytes: (String source_bytes, Integer start_offset, Integer end_offset, String replacement) -> String
@@ -39,6 +41,8 @@ module Rbymtnts
   end
 
   module Mutators
+    NAMES: Array[String]
+
     interface _Mutator
       def name: () -> String
       def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
@@ -152,9 +156,11 @@ module Rbymtnts
     @mutators: Array[Mutators::_Mutator]
 
     def self.default_mutators: () -> Array[Mutators::_Mutator]
+    def self.parse_source: (String binary, ?file_path: String?) -> Prism::ParseResult
 
     def initialize: (?mutators: Array[Mutators::_Mutator]) -> void
     def generate: (String file_path, String source_bytes) -> Array[Mutation]
+    def generate_filtered: (String file_path, String source_bytes) { (Mutation) -> bool } -> [Array[Mutation], Integer]
 
     private
 
@@ -165,9 +171,10 @@ module Rbymtnts
       String mutator_name,
       Prism::Location location,
       String replacement,
-      Set[String] seen,
-      ?method_scope: String?
-    ) -> Mutation?
+      Set[String] active_seen,
+      ?method_scope: String?,
+      ?def_line: Integer?
+    ) -> [String, Mutation]?
     def extract_diff_lines: (
       String binary,
       Encoding source_encoding,

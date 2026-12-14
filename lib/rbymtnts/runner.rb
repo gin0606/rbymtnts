@@ -12,18 +12,18 @@ module Rbymtnts
       @command_runner = command_runner
     end
 
-    def list_mutations
-      _sources, mutations = discover_mutations
-      mutations
+    def list
+      _sources, mutations, ignored_count = discover_mutations
+      ListResult.new(mutations: mutations, ignored_count: ignored_count)
     end
 
     def run
       test_command = @config.test_command
       raise ConfigError, "test_command is required" if test_command.nil?
 
-      sources, mutations = discover_mutations
+      sources, mutations, ignored_count = discover_mutations
       if mutations.empty?
-        return RunResult.new(results: [], ignored_count: 0, baseline_duration: nil, timeout: @config.timeout)
+        return RunResult.new(results: [], ignored_count: ignored_count, baseline_duration: nil, timeout: @config.timeout)
       end
 
       Workspace.open(@root, copy_exclude: @config.copy_exclude) do |workspace|
@@ -35,7 +35,7 @@ module Rbymtnts
 
         RunResult.new(
           results: results,
-          ignored_count: 0,
+          ignored_count: ignored_count,
           baseline_duration: baseline.duration,
           timeout: effective_timeout
         )
@@ -53,14 +53,21 @@ module Rbymtnts
       ).find
       sources = {} #: Hash[String, String]
       mutations = [] #: Array[Mutation]
+      ignored_count = 0
 
       files.each do |rel_path|
         source_bytes = File.binread(File.join(@root, rel_path))
         sources[rel_path] = source_bytes
-        mutations.concat(@generator.generate(rel_path, source_bytes))
+        directives = CommentDirectives.parse(source_bytes, file_path: rel_path)
+        active, file_ignored = @generator.generate_filtered(rel_path, source_bytes) do |mutation|
+          @config.ignored?(mutation) || directives.ignored?(mutation)
+        end
+
+        mutations.concat(active)
+        ignored_count += file_ignored
       end
 
-      [sources, mutations]
+      [sources, mutations, ignored_count]
     end
 
     def run_baseline(test_command, workspace)

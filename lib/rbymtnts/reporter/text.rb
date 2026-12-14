@@ -14,13 +14,13 @@ module Rbymtnts
         "#{sections.join("\n\n")}\n"
       end
 
-      def format_list(mutations)
+      def format_list(mutations, ignored_count: 0)
         lines = mutations.map do |mutation|
           original = single_line(mutation.original)
           replacement = single_line(mutation.replacement)
           "#{mutation.location_label} [#{mutation.mutator}] #{original} -> #{replacement}"
         end
-        lines << "Total: #{mutations.size} mutations"
+        lines << "Total: #{mutations.size} mutations (ignored: #{ignored_count})"
         "#{lines.join("\n")}\n"
       end
 

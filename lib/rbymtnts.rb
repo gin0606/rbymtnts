@@ -7,12 +7,13 @@ module Rbymtnts
 
   class ConfigError < Error; end
 
+  class DirectiveError < Error; end
+
   class BaselineError < Error; end
 
   class ExecutionError < Error; end
 end
 
-require_relative "rbymtnts/config"
 require_relative "rbymtnts/path_matcher"
 require_relative "rbymtnts/file_finder"
 require_relative "rbymtnts/mutation"
@@ -26,6 +27,10 @@ require_relative "rbymtnts/mutators/arithmetic"
 require_relative "rbymtnts/mutators/method_body"
 require_relative "rbymtnts/mutators/method_call"
 require_relative "rbymtnts/mutators/safe_navigation"
+require_relative "rbymtnts/mutators"
+require_relative "rbymtnts/ignore_rule"
+require_relative "rbymtnts/config"
+require_relative "rbymtnts/comment_directives"
 require_relative "rbymtnts/generator"
 require_relative "rbymtnts/workspace"
 require_relative "rbymtnts/command_runner"

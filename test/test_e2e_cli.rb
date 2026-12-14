@@ -343,6 +343,139 @@ class TestE2ECLI < Minitest::Test
     end
   end
 
+  def test_unknown_mutator_in_config_or_comment_exits_2_without_running_tests
+    Dir.mktmpdir do |dir|
+      marker = File.join(dir, "ran.marker")
+      test_cmd = "#{RbConfig.ruby} -e 'File.write(#{marker.inspect}, \"ran\")'"
+      write_file(dir, "lib/sample.rb", "def ok\n  true\nend\n")
+
+      # Unknown mutator in disabled_mutators
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        test_command: #{test_cmd.inspect}
+        disabled_mutators:
+          - nonexistent_mutator
+      YAML
+      out, err, status = run_cli([], chdir: dir)
+      assert_equal 2, status.exitstatus
+      assert_equal "", out
+      assert_match(/nonexistent_mutator/, err)
+      refute File.exist?(marker), "test_command must not run on unknown disabled_mutators"
+
+      # Unknown mutator in ignore rule
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        test_command: #{test_cmd.inspect}
+        ignore:
+          - path: lib/sample.rb
+            mutators:
+              - bogus_rule_mutator
+      YAML
+      out, err, status = run_cli([], chdir: dir)
+      assert_equal 2, status.exitstatus
+      assert_equal "", out
+      assert_match(/bogus_rule_mutator/, err)
+      refute File.exist?(marker), "test_command must not run on unknown ignore mutator"
+
+      # Unknown mutator in comment directive
+      write_file(dir, ".rbymtnts.yml", "test_command: #{test_cmd.inspect}\n")
+      write_file(dir, "lib/sample.rb", "def ok\n  true # rbymtnts:disable unknown_comment_mutator\nend\n")
+      out, err, status = run_cli([], chdir: dir)
+      assert_equal 2, status.exitstatus
+      assert_equal "", out
+      assert_match(/unknown_comment_mutator/, err)
+      refute File.exist?(marker), "test_command must not run on unknown comment mutator"
+    end
+  end
+
+  def test_ignoring_survived_mutants_via_config_and_comments_skips_execution_and_exits_0
+    Dir.mktmpdir do |dir|
+      counter_file = File.join(dir, "runs.count")
+      write_file(dir, "lib/calc.rb", <<~RUBY)
+        class Calc
+          def self.tested(flag)
+            flag ? true : false
+          end
+
+          def self.untested_by_config
+            true
+          end
+
+          def self.untested_by_inline
+            true # rbymtnts:disable boolean -- intentionally untested
+          end
+
+          def self.untested_by_next_line
+            # rbymtnts:disable-next-line boolean -- intentionally untested
+            false
+          end
+
+          # rbymtnts:disable -- skip entire helper block
+          def self.untested_by_block(x)
+            x + 1
+          end
+          # rbymtnts:enable
+        end
+      RUBY
+
+      write_file(dir, "test/calc_test.rb", <<~RUBY)
+        require "minitest/autorun"
+        require "calc"
+
+        File.open(#{counter_file.inspect}, "a") { |f| f.puts("run") }
+
+        class CalcTest < Minitest::Test
+          def test_tested
+            assert_equal true, Calc.tested(true)
+            assert_equal false, Calc.tested(false)
+          end
+        end
+      RUBY
+
+      test_cmd = "#{RbConfig.ruby} -Ilib:test test/calc_test.rb"
+
+      # First, without config ignores: untested_by_config and method_body mutants survive (exit 1)
+      write_file(dir, ".rbymtnts.yml", "test_command: \"#{test_cmd}\"\n")
+      out_before, err_before, status_before = run_cli([], chdir: dir)
+      assert_equal 1, status_before.exitstatus, "stderr: #{err_before}\nstdout: #{out_before}"
+      assert_includes out_before, "SURVIVED [boolean] lib/calc.rb:7"
+      File.delete(counter_file)
+
+      # Now ignore untested_by_config via ignore rule and method_body on untested methods
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        test_command: "#{test_cmd}"
+        disabled_mutators:
+          - method_body
+        ignore:
+          - path: lib/calc.rb
+            method: Calc.untested_by_config
+            mutators:
+              - boolean
+      YAML
+
+      # Verify --list omits ignored mutations and reports ignored count
+      list_out, list_err, list_status = run_cli(["--list"], chdir: dir)
+      assert_equal 0, list_status.exitstatus, "stderr: #{list_err}"
+      assert_equal "", list_err
+      assert_includes list_out, "lib/calc.rb:3 [conditional]"
+      assert_includes list_out, "lib/calc.rb:3 [boolean]"
+      refute_includes list_out, "lib/calc.rb:7"
+      refute_includes list_out, "lib/calc.rb:11"
+      refute_includes list_out, "lib/calc.rb:16"
+      refute_includes list_out, "lib/calc.rb:21"
+      refute_includes list_out, "[method_body]"
+      # Active in Calc.tested: conditional(2) + boolean(2) = 4
+      # Ignored: method_body(5) + boolean(3: line 7 config, line 11 inline, line 16 next-line) + arithmetic(1: line 21 block) = 9
+      assert_includes list_out, "Total: 4 mutations (ignored: 9)"
+      refute File.exist?(counter_file), "--list must not run tests"
+
+      # Run mutation test: only 4 active mutants run (1 baseline + 4 mutants = 5 invocations), all killed, ignored=9, exit 0
+      out, err, status = run_cli([], chdir: dir)
+      assert_equal 0, status.exitstatus, "stderr: #{err}\nstdout: #{out}"
+      assert_equal "", err
+      assert_includes out, "Summary: total=4 killed=4 survived=0 timeout=0 ignored=9 score=100.00%"
+      assert_equal 5, File.readlines(counter_file).size
+    end
+  end
+
   private
 
   def run_cli(args, chdir:)

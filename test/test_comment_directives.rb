@@ -1,0 +1,524 @@
+# frozen_string_literal: true
+
+require "test_helper"
+
+class TestCommentDirectives < Minitest::Test
+  ALL_MUTATORS = %w[
+    boolean
+    conditional
+    logical
+    comparison
+    arithmetic
+    method_body
+    method_call
+    safe_navigation
+  ].freeze
+
+  def test_inline_disable_applies_only_to_current_line
+    source = <<~RUBY
+      def check(a, b)
+        x = true # rbymtnts:disable
+        y = true # rbymtnts:disable boolean -- equivalent
+        z = a + b # rbymtnts:disable arithmetic, comparison -- keep plus
+        w = a + b # rbymtnts:disable conditional method_call
+        t = a + b # rbymtnts:disable boolean,arithmetic
+        after = true
+      end
+    RUBY
+
+    directives = Rbymtnts::CommentDirectives.parse(source, file_path: "lib/sample.rb")
+
+    ALL_MUTATORS.each do |mutator|
+      assert directives.disabled?(2, mutator), "Line 2 should disable #{mutator}"
+    end
+    assert directives.disabled?(3, "boolean")
+    refute directives.disabled?(3, "arithmetic")
+
+    assert directives.disabled?(4, "arithmetic")
+    assert directives.disabled?(4, "comparison")
+    refute directives.disabled?(4, "boolean")
+
+    assert directives.disabled?(5, "conditional")
+    assert directives.disabled?(5, "method_call")
+    refute directives.disabled?(5, "logical")
+
+    assert directives.disabled?(6, "boolean")
+    assert directives.disabled?(6, "arithmetic")
+    refute directives.disabled?(6, "comparison")
+
+    ALL_MUTATORS.each do |mutator|
+      refute directives.disabled?(7, mutator), "Inline disable must not leak to line 7"
+    end
+  end
+
+  def test_disable_next_line_applies_only_to_following_line_and_merges_with_inline
+    source = <<~RUBY
+      # rbymtnts:disable-next-line
+      a = true
+      b = true
+      # rbymtnts:disable-next-line boolean -- intentional constant
+      c = true
+      d = true
+      # rbymtnts:disable-next-line boolean
+      e = 1 + 2 # rbymtnts:disable arithmetic
+    RUBY
+
+    directives = Rbymtnts::CommentDirectives.parse(source)
+
+    ALL_MUTATORS.each do |mutator|
+      assert directives.disabled?(2, mutator)
+      refute directives.disabled?(3, mutator)
+    end
+
+    assert directives.disabled?(5, "boolean")
+    refute directives.disabled?(5, "arithmetic")
+    refute directives.disabled?(6, "boolean")
+
+    assert directives.disabled?(8, "boolean")
+    assert directives.disabled?(8, "arithmetic")
+    refute directives.disabled?(8, "comparison")
+  end
+
+  def test_block_disable_and_enable_with_stacked_partial_and_unclosed_to_eof
+    source = <<~RUBY
+      before = true
+      # rbymtnts:disable -- disable all temporarily
+      in_all = true
+      # rbymtnts:enable boolean -- re-enable boolean only
+      still_other = true
+      # rbymtnts:enable -- re-enable everything
+      after_enable = true
+      # rbymtnts:disable boolean
+      # rbymtnts:disable arithmetic
+      stacked = true
+      # rbymtnts:enable arithmetic
+      only_boolean_left = true
+      # rbymtnts:enable
+      # rbymtnts:disable arithmetic, logical -- unclosed block
+      tail_1 = 1 + 2
+      tail_2 = a && b
+    RUBY
+
+    directives = Rbymtnts::CommentDirectives.parse(source)
+
+    refute directives.disabled?(1, "boolean")
+    refute directives.disabled?(1, "arithmetic")
+
+    assert directives.disabled?(2, "boolean")
+    assert directives.disabled?(3, "boolean")
+    assert directives.disabled?(3, "arithmetic")
+
+    refute directives.disabled?(4, "boolean")
+    refute directives.disabled?(5, "boolean")
+    assert directives.disabled?(5, "arithmetic")
+    assert directives.disabled?(5, "logical")
+
+    refute directives.disabled?(7, "boolean")
+    refute directives.disabled?(7, "arithmetic")
+
+    # Stacked block disable merges without overwriting outer block
+    assert directives.disabled?(10, "boolean")
+    assert directives.disabled?(10, "arithmetic")
+    refute directives.disabled?(10, "logical")
+
+    assert directives.disabled?(12, "boolean")
+    refute directives.disabled?(12, "arithmetic")
+
+    # Unclosed block applies through EOF
+    assert directives.disabled?(15, "arithmetic")
+    assert directives.disabled?(15, "logical")
+    refute directives.disabled?(15, "boolean")
+
+    assert directives.disabled?(16, "arithmetic")
+    assert directives.disabled?(16, "logical")
+    assert directives.disabled?(999, "arithmetic")
+    refute directives.disabled?(999, "boolean")
+  end
+
+  def test_multibyte_inline_vs_standalone_distinction_bom_crlf_and_non_utf8
+    source = <<~RUBY
+      "あいうえお" # rbymtnts:disable
+      x = true
+      "かきくけこ"
+        # rbymtnts:disable-next-line boolean -- 日本語の理由
+      y = true
+      z = true
+    RUBY
+
+    directives = Rbymtnts::CommentDirectives.parse(source)
+
+    # Line 1 has multibyte code before `#`, so it is inline (line 1 only, NOT a block)
+    assert directives.disabled?(1, "boolean")
+    refute directives.disabled?(2, "boolean")
+
+    # Line 4 is indented standalone disable-next-line -> disables line 5 only
+    assert directives.disabled?(5, "boolean")
+    refute directives.disabled?(5, "arithmetic")
+    refute directives.disabled?(6, "boolean")
+
+    # UTF-8 BOM on line 1 before standalone vs inline disable
+    bom_source = "\xEF\xBB\xBF  # rbymtnts:disable boolean\nx = true\n"
+    bom_directives = Rbymtnts::CommentDirectives.parse(bom_source)
+    assert bom_directives.disabled?(2, "boolean")
+
+    bom_inline_source = "\xEF\xBB\xBFx = true # rbymtnts:disable boolean\ny = true\n"
+    bom_inline_directives = Rbymtnts::CommentDirectives.parse(bom_inline_source)
+    assert bom_inline_directives.disabled?(1, "boolean")
+    refute bom_inline_directives.disabled?(2, "boolean")
+
+    short_line1_inline = "a # rbymtnts:disable boolean\ny = true\n"
+    short_line1_directives = Rbymtnts::CommentDirectives.parse(short_line1_inline)
+    assert short_line1_directives.disabled?(1, "boolean")
+    refute short_line1_directives.disabled?(2, "boolean")
+
+    non_line1_bom = "x = 1\n\xEF\xBB\xBF# rbymtnts:disable boolean\ny = true\n"
+    non_line1_directives = Rbymtnts::CommentDirectives.parse(non_line1_bom)
+    assert non_line1_directives.disabled?(2, "boolean")
+    refute non_line1_directives.disabled?(3, "boolean")
+
+    # CRLF line endings
+    crlf_source = "x = true # rbymtnts:disable boolean -- crlf\r\ny = true\r\n"
+    crlf_directives = Rbymtnts::CommentDirectives.parse(crlf_source)
+    assert crlf_directives.disabled?(1, "boolean")
+    refute crlf_directives.disabled?(2, "boolean")
+
+    # EUC-JP encoding with multibyte code and Japanese reason
+    euc_source = "# encoding: euc-jp\n\"あいう\" # rbymtnts:disable boolean -- 理由\ny = true\n".encode("EUC-JP")
+    euc_directives = Rbymtnts::CommentDirectives.parse(euc_source)
+    assert euc_directives.disabled?(2, "boolean")
+    refute euc_directives.disabled?(3, "boolean")
+  end
+
+  def test_excludes_embdoc_comments_strings_heredocs_and_non_directive_comments
+    source = <<~RUBY
+      =begin
+      # rbymtnts:disable
+      # rbymtnts:disable unknown_mutator
+      =end
+      a = true
+      s = "# rbymtnts:disable unknown_mutator"
+      h = <<~TXT
+        # rbymtnts:disable unknown_mutator
+      TXT
+      # Note: see rbymtnts:disable unknown_mutator for details
+      b = true
+      __END__
+      # rbymtnts:disable unknown_mutator
+    RUBY
+
+    directives = Rbymtnts::CommentDirectives.parse(source)
+    refute directives.disabled?(5, "boolean")
+    refute directives.disabled?(11, "boolean")
+  end
+
+  def test_heredoc_interpolation_comment_order_is_sorted_by_source_offset
+    source = <<~RUBY
+      # rbymtnts:disable boolean
+      s = <<~TXT # rbymtnts:disable arithmetic
+        \#{
+          # rbymtnts:enable boolean
+          true
+        }
+      TXT
+      after = true
+    RUBY
+
+    directives = Rbymtnts::CommentDirectives.parse(source)
+    assert directives.disabled?(2, "boolean")
+    assert directives.disabled?(2, "arithmetic")
+    refute directives.disabled?(5, "boolean")
+    refute directives.disabled?(8, "boolean")
+
+    # Prism emits the interpolation comment (line 3) before the opener line comment (line 1);
+    # sorting by start_offset guarantees line 1's invalid directive is reported first.
+    error_source = <<~RUBY
+      s = <<~TXT # rbymtnts:disable opener_bogus
+        \#{
+          # rbymtnts:disable interp_bogus
+          true
+        }
+      TXT
+    RUBY
+    error = assert_raises(Rbymtnts::DirectiveError) do
+      Rbymtnts::CommentDirectives.parse(error_source, file_path: "lib/heredoc.rb")
+    end
+    assert_match(/lib\/heredoc\.rb:1:.*opener_bogus/, error.message)
+  end
+
+  def test_method_body_and_multiline_expression_directive_boundaries
+    source = <<~RUBY
+      class Sample
+        # rbymtnts:disable-next-line
+        def disabled_above_all
+          a = true
+          a
+        end
+
+        def disabled_inline_all # rbymtnts:disable
+          a = true
+          a
+        end
+
+        def disabled_single_line_body
+          compute # rbymtnts:disable method_body
+        end
+
+        def disabled_body_block(x)
+          # rbymtnts:disable
+          y = x + 1
+          y
+          # rbymtnts:enable
+        end
+
+        def disabled_rescue_body_block
+          # rbymtnts:disable
+          risky
+        rescue StandardError
+          nil
+          # rbymtnts:enable
+
+          # trailing comment before end
+        end
+
+        def partial_rescue_body_block
+          # rbymtnts:disable
+          risky
+          # rbymtnts:enable
+        rescue StandardError
+          fallback
+        end
+
+        def disabled_first_body_line
+          x = true # rbymtnts:disable
+          x
+        end
+
+        def disabled_last_body_line
+          x = 1
+          x + 2 # rbymtnts:disable
+        end
+
+        def disabled_first_and_last_body_lines
+          x = true # rbymtnts:disable
+          y = 1 + 2
+          x && y # rbymtnts:disable
+        end
+
+        def endless_disabled = true # rbymtnts:disable
+
+        def multiline_start_next_line(a, b)
+          # rbymtnts:disable-next-line conditional
+          if a &&
+             b
+            1
+          end
+        end
+
+        def multiline_start_inline(a, b)
+          if a && # rbymtnts:disable conditional
+             b
+            1
+          end
+        end
+
+        def multiline_end_inline(a, b)
+          if a &&
+             b # rbymtnts:disable conditional
+            1
+          end
+        end
+
+        def multiline_end_next_line(a, b)
+          if a &&
+             # rbymtnts:disable-next-line conditional
+             b
+            1
+          end
+        end
+
+        def multiline_inner_disable(items)
+          if items.any? { |i|
+               i.ok? && true # rbymtnts:disable
+             }
+            1
+          end
+        end
+
+        # rbymtnts:disable
+        def skipped_block(a)
+          a + 1
+        end
+        # rbymtnts:enable
+      end
+    RUBY
+
+    mutations = Rbymtnts::Generator.new.generate("lib/sample.rb", source)
+    directives = Rbymtnts::CommentDirectives.parse(source, file_path: "lib/sample.rb")
+
+    find_m = ->(scope, mutator) { mutations.find { |m| m.method_scope == scope && m.mutator == mutator } }
+
+    # Untyped def-line disable-next-line & inline disable ignore method_body only, NOT inner statements
+    assert directives.ignored?(find_m.call("Sample#disabled_above_all", "method_body"))
+    refute directives.ignored?(find_m.call("Sample#disabled_above_all", "boolean"))
+
+    assert directives.ignored?(find_m.call("Sample#disabled_inline_all", "method_body"))
+    refute directives.ignored?(find_m.call("Sample#disabled_inline_all", "boolean"))
+
+    # Single-line body & whole-body block disable (including rescue/ensure with trailing enable/blank/comment)
+    assert directives.ignored?(find_m.call("Sample#disabled_single_line_body", "method_body"))
+    assert directives.ignored?(find_m.call("Sample#disabled_body_block", "method_body"))
+    assert directives.ignored?(find_m.call("Sample#disabled_body_block", "arithmetic"))
+    assert directives.ignored?(find_m.call("Sample#disabled_rescue_body_block", "method_body"))
+    refute directives.ignored?(find_m.call("Sample#partial_rescue_body_block", "method_body"))
+
+    # Partial body line disables (first only, last only, first+last with middle enabled) must NOT ignore method_body
+    assert directives.ignored?(find_m.call("Sample#disabled_first_body_line", "boolean"))
+    refute directives.ignored?(find_m.call("Sample#disabled_first_body_line", "method_body"))
+    assert directives.ignored?(find_m.call("Sample#disabled_last_body_line", "arithmetic"))
+    refute directives.ignored?(find_m.call("Sample#disabled_last_body_line", "method_body"))
+    assert directives.ignored?(find_m.call("Sample#disabled_first_and_last_body_lines", "boolean"))
+    assert directives.ignored?(find_m.call("Sample#disabled_first_and_last_body_lines", "logical"))
+    refute directives.ignored?(find_m.call("Sample#disabled_first_and_last_body_lines", "method_body"))
+
+    # Endless def has def and body on the same line -> both ignored
+    assert directives.ignored?(find_m.call("Sample#endless_disabled", "method_body"))
+    assert directives.ignored?(find_m.call("Sample#endless_disabled", "boolean"))
+
+    # Multi-line conditional disabled on start_line or end_line (inline or disable-next-line)
+    %w[
+      Sample#multiline_start_next_line
+      Sample#multiline_start_inline
+      Sample#multiline_end_inline
+      Sample#multiline_end_next_line
+    ].each do |scope|
+      conds = mutations.select { |m| m.method_scope == scope && m.mutator == "conditional" }
+      refute_empty conds, "Expected conditional mutations for #{scope}"
+      assert conds.all? { |m| directives.ignored?(m) }, "Expected conditional ignored for #{scope}"
+    end
+    refute directives.ignored?(find_m.call("Sample#multiline_end_inline", "logical"))
+
+    # Disabling a middle line inside a 3-line conditional does NOT ignore the outer conditional
+    inner_conds = mutations.select { |m| m.method_scope == "Sample#multiline_inner_disable" && m.mutator == "conditional" }
+    refute_empty inner_conds
+    assert inner_conds.none? { |m| directives.ignored?(m) }
+    assert directives.ignored?(find_m.call("Sample#multiline_inner_disable", "boolean"))
+    assert directives.ignored?(find_m.call("Sample#multiline_inner_disable", "logical"))
+
+    # Block disable around whole method ignores method_body and inner mutations
+    skipped = mutations.select { |m| m.method_scope == "Sample#skipped_block" }
+    refute_empty skipped
+    assert skipped.all? { |m| directives.ignored?(m) }
+
+    # Rescue method body with trailing =begin/=end after # rbymtnts:enable also ignores method_body
+    embdoc_rescue = "def q\n  # rbymtnts:disable\n  risky\nrescue StandardError\n  nil\n  # rbymtnts:enable\n=begin\n  # rbymtnts:disable bogus\n=end\nend\n"
+    embdoc_mut = Rbymtnts::Generator.new.generate("lib/embdoc.rb", embdoc_rescue).find { |m| m.mutator == "method_body" }
+    embdoc_dir = Rbymtnts::CommentDirectives.parse(embdoc_rescue, file_path: "lib/embdoc.rb")
+    assert embdoc_dir.ignored?(embdoc_mut)
+
+    # Code immediately after =end must remain a code line (not swallowed by EmbDocComment end_line)
+    embdoc_before_active = "def q\n  # rbymtnts:disable\n  risky\n  # rbymtnts:enable\n=begin\ndoc\n=end\n  after_code\nend\n"
+    embdoc_active_mut = Rbymtnts::Generator.new.generate("lib/embdoc.rb", embdoc_before_active).find { |m| m.mutator == "method_body" }
+    embdoc_active_dir = Rbymtnts::CommentDirectives.parse(embdoc_before_active, file_path: "lib/embdoc.rb")
+    refute embdoc_active_dir.ignored?(embdoc_active_mut)
+
+    embdoc_before_single_disabled = "def q\n=begin\ndoc\n=end\n  risky # rbymtnts:disable method_body\nend\n"
+    embdoc_single_mut = Rbymtnts::Generator.new.generate("lib/embdoc.rb", embdoc_before_single_disabled).find { |m| m.mutator == "method_body" }
+    embdoc_single_dir = Rbymtnts::CommentDirectives.parse(embdoc_before_single_disabled, file_path: "lib/embdoc.rb")
+    assert embdoc_single_dir.ignored?(embdoc_single_mut)
+  end
+
+  def test_constructor_is_private_and_mutation_validates_def_line
+    assert_raises(NoMethodError) do
+      Rbymtnts::CommentDirectives.new(line_disables: {}, block_transitions: [])
+    end
+
+    [0, -1, 1.5, "1"].each do |bad_def_line|
+      error = assert_raises(ArgumentError, "Expected ArgumentError for def_line=#{bad_def_line.inspect}") do
+        Rbymtnts::Mutation.new(
+          file_path: "lib/a.rb",
+          mutator: "method_body",
+          start_offset: 0,
+          end_offset: 4,
+          start_line: 2,
+          end_line: 2,
+          original: "true",
+          replacement: "nil",
+          before_lines: ["true"],
+          after_lines: ["nil"],
+          def_line: bad_def_line
+        )
+      end
+      assert_match(/Invalid def_line/, error.message)
+    end
+
+    [[0, 1], [5, 3], [nil, 1], [1, nil], [1.5, 2], [1, 2.5], [1, "2"]].each do |bad_start, bad_end|
+      error = assert_raises(ArgumentError, "Expected ArgumentError for lines #{bad_start.inspect}..#{bad_end.inspect}") do
+        Rbymtnts::Mutation.new(
+          file_path: "lib/a.rb",
+          mutator: "method_body",
+          start_offset: 0,
+          end_offset: 4,
+          start_line: bad_start,
+          end_line: bad_end,
+          original: "true",
+          replacement: "nil",
+          before_lines: ["true"],
+          after_lines: ["nil"],
+          def_line: 1
+        )
+      end
+      assert_match(/Invalid line range/, error.message)
+    end
+  end
+
+  def test_syntax_errors_raise_execution_error_before_directive_validation
+    broken_string = <<~RUBY
+      def foo
+        x = ("hello
+        bar("# rbymtnts:disable-next-line boolean")
+      end
+    RUBY
+    err1 = assert_raises(Rbymtnts::ExecutionError) do
+      Rbymtnts::CommentDirectives.parse(broken_string, file_path: "lib/broken.rb")
+    end
+    assert_match(%r{Failed to parse lib/broken\.rb}, err1.message)
+
+    broken_with_bad_directive = "def foo(\n  # rbymtnts:disable bogus\n"
+    err2 = assert_raises(Rbymtnts::ExecutionError) do
+      Rbymtnts::CommentDirectives.parse(broken_with_bad_directive)
+    end
+    assert_match(/Failed to parse source:/, err2.message)
+  end
+
+  def test_raises_directive_error_on_unknown_mutators_invalid_syntax_and_invalid_placement
+    cases = [
+      ["x = true # rbymtnts:disable bogus\n", /lib\/bad\.rb:1:.*Unknown mutator.*bogus/],
+      ["# rbymtnts:disable-next-line boolean, bogus\nx = true\n", /Unknown mutator.*bogus/],
+      ["# rbymtnts:enable bogus\n", /Unknown mutator.*bogus/],
+      ["# rbymtnts:\n", /Invalid rbymtnts directive/],
+      ["# rbymtnts:disable-line boolean\n", /Unknown rbymtnts directive 'disable-line'/],
+      ["# rbymtnts:DISABLE boolean\n", /Unknown rbymtnts directive 'DISABLE'/],
+      ["# rbymtnts:disable ,\n", /Invalid mutator list/],
+      ["# rbymtnts:disable boolean,\n", /Invalid mutator list/],
+      ["# rbymtnts:disable ,boolean\n", /Invalid mutator list/],
+      ["# rbymtnts:disable boolean,,arithmetic\n", /Invalid mutator list/],
+      ["# rbymtnts:disable boolean, -- reason\n", /Invalid mutator list/],
+      ["# rbymtnts:disable --reason\n", /Unknown mutator.*--reason/],
+      ["x = true # rbymtnts:disable-next-line\n", /disable-next-line must be on its own line/],
+      ["\"あいう\" # rbymtnts:disable-next-line boolean\n", /disable-next-line must be on its own line/],
+      ["x = true # rbymtnts:enable\n", /enable must be on its own line/]
+    ]
+
+    cases.each do |source, pattern|
+      error = assert_raises(Rbymtnts::DirectiveError, "Expected DirectiveError for #{source.inspect}") do
+        Rbymtnts::CommentDirectives.parse(source, file_path: "lib/bad.rb")
+      end
+      assert_match pattern, error.message
+    end
+
+    no_path_error = assert_raises(Rbymtnts::DirectiveError) do
+      Rbymtnts::CommentDirectives.parse("# rbymtnts:disable bogus\n")
+    end
+    assert_match(/\Aline 1:/, no_path_error.message)
+  end
+end

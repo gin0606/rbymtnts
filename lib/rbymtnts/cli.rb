@@ -59,8 +59,8 @@ module Rbymtnts
       reporter = Reporter::Text.new
 
       if config.list?
-        mutations = runner.list_mutations
-        @stdout.write(reporter.format_list(mutations))
+        list_result = runner.list
+        @stdout.write(reporter.format_list(list_result.mutations, ignored_count: list_result.ignored_count))
         return EXIT_OK
       end
 

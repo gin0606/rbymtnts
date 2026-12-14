@@ -417,4 +417,232 @@ class TestConfig < Minitest::Test
       assert_match(/outside project root/, err_abs_outside.message)
     end
   end
+
+  def test_loads_disabled_mutators_and_ignore_rules_and_matches_and_conditions
+    expected_mutators = %w[boolean conditional logical comparison arithmetic method_body method_call safe_navigation]
+    assert_equal expected_mutators, Rbymtnts::Mutators::NAMES
+    assert_equal Rbymtnts::Generator.default_mutators.map(&:name), Rbymtnts::Mutators::NAMES
+
+    Dir.mktmpdir do |dir|
+      File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+        test_command: ruby -e true
+        disabled_mutators:
+          - safe_navigation
+          - safe_navigation
+          - conditional
+          - method_call
+        ignore:
+          - path: lib/generated/**/*.rb
+          - method: Foo::Bar#legacy
+          - mutators:
+              - method_body
+              - method_body
+          - path: lib/service/**/*.rb
+            method: Service#call
+          - path: lib/math/*.rb
+            mutators:
+              - arithmetic
+          - method: Calc.sum
+            mutators:
+              - comparison
+          - path: lib/app/**/*.rb
+            method: App#run
+            mutators:
+              - boolean
+              - logical
+          - path: lib/a..b.rb
+            mutators:
+              - conditional
+              - method_call
+          - path: "**/generated_anc"
+          - path: lib/gen_dir*/
+          - method: "#top_fn"
+          - method: ".top_singleton"
+      YAML
+
+      config = Rbymtnts::Config.load(root: dir)
+
+      assert_equal %w[safe_navigation conditional method_call], config.disabled_mutators
+      assert_predicate config.disabled_mutators, :frozen?
+      assert_predicate config.disabled_mutators.first, :frozen?
+      assert_equal 12, config.ignore.size
+      assert_predicate config.ignore, :frozen?
+
+      # disabled_mutators matches anywhere (including conditional and method_call)
+      assert config.ignored?(build_mutation(file_path: "lib/any.rb", mutator: "safe_navigation", method_scope: nil))
+      assert config.ignored?(build_mutation(file_path: "lib/any.rb", mutator: "conditional", method_scope: nil))
+      assert config.ignored?(build_mutation(file_path: "lib/any.rb", mutator: "method_call", method_scope: nil))
+      refute config.ignored?(build_mutation(file_path: "lib/any.rb", mutator: "boolean", method_scope: nil))
+
+      # path only
+      assert config.ignored?(build_mutation(file_path: "lib/generated/a.rb", mutator: "boolean", method_scope: nil))
+      assert config.ignored?(build_mutation(file_path: "lib/generated/sub/b.rb", mutator: "boolean", method_scope: nil))
+      refute config.ignored?(build_mutation(file_path: "lib/other/a.rb", mutator: "boolean", method_scope: nil))
+
+      # method only (nil scope never matches)
+      assert config.ignored?(build_mutation(file_path: "lib/x.rb", mutator: "boolean", method_scope: "Foo::Bar#legacy"))
+      refute config.ignored?(build_mutation(file_path: "lib/x.rb", mutator: "boolean", method_scope: "Foo::Bar#other"))
+      refute config.ignored?(build_mutation(file_path: "lib/x.rb", mutator: "boolean", method_scope: nil))
+
+      # mutators only
+      assert config.ignored?(build_mutation(file_path: "lib/x.rb", mutator: "method_body", method_scope: nil))
+      refute config.ignored?(build_mutation(file_path: "lib/x.rb", mutator: "arithmetic", method_scope: nil))
+
+      # path containing ".." inside a filename is allowed (only ".." segments are rejected)
+      assert config.ignore[7].match?(build_mutation(file_path: "lib/a..b.rb", mutator: "conditional", method_scope: nil))
+      assert config.ignore[7].match?(build_mutation(file_path: "lib/a..b.rb", mutator: "method_call", method_scope: nil))
+
+      # ancestor directory path patterns match nested files without false prefix matches
+      assert config.ignored?(build_mutation(file_path: "app/generated_anc/a.rb", mutator: "boolean", method_scope: nil))
+      refute config.ignored?(build_mutation(file_path: "app/generated_anc_v2/a.rb", mutator: "boolean", method_scope: nil))
+      assert config.ignored?(build_mutation(file_path: "lib/gen_dir_one/sub/a.rb", mutator: "boolean", method_scope: nil))
+      refute config.ignored?(build_mutation(file_path: "lib/gen_dir_one.rb", mutator: "boolean", method_scope: nil))
+
+      # top-level method scopes (#fn, .top_singleton) are accepted and matched exactly
+      assert config.ignored?(build_mutation(file_path: "lib/any.rb", mutator: "boolean", method_scope: "#top_fn"))
+      refute config.ignored?(build_mutation(file_path: "lib/any.rb", mutator: "boolean", method_scope: "Foo#top_fn"))
+      assert config.ignored?(build_mutation(file_path: "lib/any.rb", mutator: "boolean", method_scope: ".top_singleton"))
+      refute config.ignored?(build_mutation(file_path: "lib/any.rb", mutator: "boolean", method_scope: "Foo.top_singleton"))
+
+      # path AND method
+      assert config.ignored?(build_mutation(file_path: "lib/service/main.rb", mutator: "boolean", method_scope: "Service#call"))
+      refute config.ignored?(build_mutation(file_path: "lib/service/main.rb", mutator: "boolean", method_scope: "Service#other"))
+      refute config.ignored?(build_mutation(file_path: "lib/other/main.rb", mutator: "boolean", method_scope: "Service#call"))
+
+      # path AND mutators
+      assert config.ignored?(build_mutation(file_path: "lib/math/add.rb", mutator: "arithmetic", method_scope: nil))
+      refute config.ignored?(build_mutation(file_path: "lib/math/add.rb", mutator: "boolean", method_scope: nil))
+      refute config.ignored?(build_mutation(file_path: "lib/math/sub/add.rb", mutator: "arithmetic", method_scope: nil))
+
+      # method AND mutators
+      assert config.ignored?(build_mutation(file_path: "lib/any.rb", mutator: "comparison", method_scope: "Calc.sum"))
+      refute config.ignored?(build_mutation(file_path: "lib/any.rb", mutator: "arithmetic", method_scope: "Calc.sum"))
+      refute config.ignored?(build_mutation(file_path: "lib/any.rb", mutator: "comparison", method_scope: "Calc#sum"))
+
+      # path AND method AND mutators
+      assert config.ignored?(build_mutation(file_path: "./lib/app/v1/run.rb", mutator: "boolean", method_scope: "App#run"))
+      assert config.ignored?(build_mutation(file_path: "lib/app/run.rb", mutator: "logical", method_scope: "App#run"))
+      refute config.ignored?(build_mutation(file_path: "lib/app/run.rb", mutator: "arithmetic", method_scope: "App#run"))
+      refute config.ignored?(build_mutation(file_path: "lib/app/run.rb", mutator: "boolean", method_scope: "App#stop"))
+      refute config.ignored?(build_mutation(file_path: "lib/other/run.rb", mutator: "boolean", method_scope: "App#run"))
+    end
+  end
+
+  def test_rejects_invalid_disabled_mutators_and_ignore_rules
+    Dir.mktmpdir do |dir|
+      invalid_cases = [
+        ["disabled_mutators: boolean\n", /disabled_mutators must be an array/],
+        ["disabled_mutators:\n  - ''\n", /disabled_mutators must be an array/],
+        ["disabled_mutators:\n  - 123\n", /disabled_mutators must be an array/],
+        ["disabled_mutators:\n  - unknown_mut\n", /Unknown mutator\(s\) in disabled_mutators: unknown_mut/],
+        ["ignore: lib/a.rb\n", /ignore must be an array/],
+        ["ignore:\n  - lib/a.rb\n", /ignore\[0\] must be a mapping/],
+        ["ignore:\n  - {}\n", /ignore\[0\] must specify at least one/],
+        ["ignore:\n  - unknown_field: foo\n", /Unknown key\(s\) in ignore\[0\]: unknown_field/],
+        ["ignore:\n  - path:\n", /ignore\[0\]\.path must be a non-empty string/],
+        ["ignore:\n  - path: '   '\n", /ignore\[0\]\.path must be a non-empty string/],
+        ["ignore:\n  - path: 123\n", /ignore\[0\]\.path must be a non-empty string/],
+        ["ignore:\n  - path: /abs/lib/a.rb\n", /ignore\[0\]\.path must be a relative path pattern/],
+        ["ignore:\n  - path: .//lib/a.rb\n", /ignore\[0\]\.path must be a relative path pattern/],
+        ["ignore:\n  - path: .//\n", /ignore\[0\]\.path must be a relative path pattern/],
+        ["ignore:\n  - path: ../lib/a.rb\n", /ignore\[0\]\.path must be a relative path pattern/],
+        ["ignore:\n  - path: lib/../app/a.rb\n", /ignore\[0\]\.path must be a relative path pattern/],
+        ["ignore:\n  - path: lib/./a.rb\n", /ignore\[0\]\.path must be a relative path pattern/],
+        ["ignore:\n  - path: lib//a.rb\n", /ignore\[0\]\.path must be a relative path pattern/],
+        ["ignore:\n  - path: lib/a.rb//\n", /ignore\[0\]\.path must be a relative path pattern/],
+        ["ignore:\n  - path: \"lib/a.rb \"\n", /ignore\[0\]\.path must be a relative path pattern/],
+        ["ignore:\n  - path: \" lib/a.rb\"\n", /ignore\[0\]\.path must be a relative path pattern/],
+        ["ignore:\n  - path: \"lib/a\\0b.rb\"\n", /ignore\[0\]\.path must be a relative path pattern/],
+        ["ignore:\n  - path: ./\n", /ignore\[0\]\.path must be a relative path pattern/],
+        ["ignore:\n  - path: .\n", /ignore\[0\]\.path must be a relative path pattern/],
+        ["ignore:\n  - path: ./.\n", /ignore\[0\]\.path must be a relative path pattern/],
+        ["ignore:\n  - method:\n", /ignore\[0\]\.method must be a non-empty string/],
+        ["ignore:\n  - method: ''\n", /ignore\[0\]\.method must be a non-empty string/],
+        ["ignore:\n  - method: [Foo#bar]\n", /ignore\[0\]\.method must be a non-empty string/],
+        ["ignore:\n  - method: legacy\n", /ignore\[0\]\.method must be a valid method scope/],
+        ["ignore:\n  - method: 'Foo#'\n", /ignore\[0\]\.method must be a valid method scope/],
+        ["ignore:\n  - method: 'Foo.'\n", /ignore\[0\]\.method must be a valid method scope/],
+        ["ignore:\n  - method: '::Foo#bar'\n", /ignore\[0\]\.method must be a valid method scope/],
+        ["ignore:\n  - method: 'Foo::#bar'\n", /ignore\[0\]\.method must be a valid method scope/],
+        ["ignore:\n  - method: 'Foo:::Bar#baz'\n", /ignore\[0\]\.method must be a valid method scope/],
+        ["ignore:\n  - method: 'Foo#bar#baz'\n", /ignore\[0\]\.method must be a valid method scope/],
+        ["ignore:\n  - method: 'Foo#bar.baz'\n", /ignore\[0\]\.method must be a valid method scope/],
+        ["ignore:\n  - method: ' Foo#bar'\n", /ignore\[0\]\.method must be a valid method scope/],
+        ["ignore:\n  - method: 'Foo#bar '\n", /ignore\[0\]\.method must be a valid method scope/],
+        ["ignore:\n  - mutators: []\n", /ignore\[0\]\.mutators must be a non-empty array/],
+        ["ignore:\n  - mutators:\n", /ignore\[0\]\.mutators must be an array/],
+        ["ignore:\n  - mutators: boolean\n", /ignore\[0\]\.mutators must be an array/],
+        ["ignore:\n  - mutators:\n      - bogus\n", /Unknown mutator\(s\) in ignore\[0\]\.mutators: bogus/],
+        ["ignore:\n  - path: lib/a.rb\n    mutators: []\n", /ignore\[0\]\.mutators must be a non-empty array/]
+      ]
+
+      invalid_cases.each do |snippet, pattern|
+        File.write(File.join(dir, ".rbymtnts.yml"), "test_command: ok\n#{snippet}")
+        error = assert_raises(Rbymtnts::ConfigError, "Expected ConfigError for:\n#{snippet}") do
+          Rbymtnts::Config.load(root: dir)
+        end
+        assert_match pattern, error.message
+      end
+    end
+  end
+
+  def test_ignore_rule_direct_constructor_equality_and_empty_config_defaults
+    assert_raises(Rbymtnts::ConfigError) { Rbymtnts::IgnoreRule.new }
+    assert_raises(Rbymtnts::ConfigError) { Rbymtnts::IgnoreRule.new(path: " ") }
+    assert_raises(Rbymtnts::ConfigError) { Rbymtnts::IgnoreRule.new(path: "/abs/a.rb") }
+    assert_raises(Rbymtnts::ConfigError) { Rbymtnts::IgnoreRule.new(path: "../a.rb") }
+    assert_raises(Rbymtnts::ConfigError) { Rbymtnts::IgnoreRule.new(path: "./") }
+    assert_raises(Rbymtnts::ConfigError) { Rbymtnts::IgnoreRule.new(path: ".//lib/a.rb") }
+    assert_raises(Rbymtnts::ConfigError) { Rbymtnts::IgnoreRule.new(path: "lib/a\0b.rb") }
+    assert_raises(Rbymtnts::ConfigError) { Rbymtnts::IgnoreRule.new(method_scope: "") }
+    assert_raises(Rbymtnts::ConfigError) { Rbymtnts::IgnoreRule.new(method_scope: "legacy") }
+    assert_raises(Rbymtnts::ConfigError) { Rbymtnts::IgnoreRule.new(mutators: []) }
+    assert_raises(Rbymtnts::ConfigError) { Rbymtnts::IgnoreRule.new(mutators: ["bogus"]) }
+
+    rule1 = Rbymtnts::IgnoreRule.new(path: +"lib/a.rb", method_scope: +"A#b", mutators: [+"boolean", +"boolean"])
+    rule2 = Rbymtnts::IgnoreRule.new(path: "lib/a.rb", method_scope: "A#b", mutators: ["boolean"])
+    rule3 = Rbymtnts::IgnoreRule.new(path: "lib/b.rb", method_scope: "A#b", mutators: ["boolean"])
+
+    assert_equal rule1, rule2
+    assert rule1.eql?(rule2)
+    assert_equal rule1.hash, rule2.hash
+    refute_equal rule1, rule3
+    refute_equal rule1, "not a rule"
+    assert_predicate rule1.path, :frozen?
+    assert_predicate rule1.method_scope, :frozen?
+    assert_predicate rule1.mutators, :frozen?
+    assert_predicate rule1.mutators.first, :frozen?
+    assert_equal true, rule1.method(:match?).call(build_mutation(file_path: "lib/a.rb", mutator: "boolean", method_scope: "A#b"))
+
+    config = Rbymtnts::Config.new(
+      test_command: "ok",
+      paths: [],
+      exclude: [],
+      jobs: 1,
+      timeout: nil,
+      copy_exclude: [],
+      disabled_mutators: ["boolean"],
+      ignore: [rule1]
+    )
+    assert_equal ["boolean"], config.disabled_mutators
+    assert_equal [rule1], config.ignore
+  end
+
+  private
+
+  def build_mutation(file_path:, mutator:, method_scope:)
+    Rbymtnts::Mutation.new(
+      file_path: file_path,
+      mutator: mutator,
+      start_offset: 0,
+      end_offset: 4,
+      start_line: 1,
+      end_line: 1,
+      original: "true",
+      replacement: "false",
+      before_lines: ["true"],
+      after_lines: ["false"],
+      method_scope: method_scope
+    )
+  end
 end

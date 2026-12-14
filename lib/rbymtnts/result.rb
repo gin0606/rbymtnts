@@ -42,6 +42,15 @@ module Rbymtnts
     end
   end
 
+  class ListResult
+    attr_reader :mutations, :ignored_count
+
+    def initialize(mutations:, ignored_count: 0)
+      @mutations = mutations.dup.freeze
+      @ignored_count = ignored_count
+    end
+  end
+
   class RunResult
     attr_reader :results, :ignored_count, :baseline_duration, :timeout
 
