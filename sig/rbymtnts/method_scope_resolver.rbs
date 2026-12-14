@@ -1,0 +1,51 @@
+module Rbymtnts
+  class MethodScopeResolver
+    class Scope
+      @namespace: Array[String]
+      @singleton: bool
+      @resolvable: bool
+      @in_def: bool
+      @method_scope: String?
+
+      attr_reader namespace: Array[String]
+      attr_reader method_scope: String?
+
+      self.@root: Scope?
+      self.@unresolvable: Scope?
+
+      def self.root: () -> Scope
+      def self.unresolvable: (?method_scope: String?, ?in_def: bool) -> Scope
+
+      def initialize: (
+        namespace: Array[String],
+        singleton: bool,
+        resolvable: bool,
+        in_def: bool,
+        method_scope: String?
+      ) -> void
+
+      def enter_namespace: (Prism::Node constant_path) -> Scope
+      def enter_singleton: (Prism::Node expression) -> Scope
+      def enter_block: () -> Scope
+      def enter_def: (Prism::DefNode def_node) -> Scope
+
+      private
+
+      def resolve_def_scope: (Prism::DefNode def_node) -> String?
+      def resolve_singleton_namespace: (Prism::Node target) -> Array[String]?
+      def format_scope: (Array[String] namespace, String separator, String method_name) -> String
+      def resolve_constant_target: (Prism::Node node) -> Array[String]?
+      def extract_constant_segments: (Prism::Node node) -> [Symbol, Array[String]]
+      def unwrap_parens: (Prism::Node node) -> Prism::Node?
+    end
+
+    def self.each_node_with_scope: (Prism::Node root) { (Prism::Node, String?) -> void } -> void
+
+    private def self.push_child: (
+      Array[Prism::Node] node_stack,
+      Array[Scope] scope_stack,
+      Prism::Node? child,
+      Scope scope
+    ) -> void
+  end
+end

@@ -19,7 +19,7 @@ class TestE2ECLI < Minitest::Test
 
       assert_equal 0, status.exitstatus, "stderr: #{stderr}\nstdout: #{stdout}"
       assert_equal "", stderr
-      assert_includes stdout, "Summary: total=4 killed=4 survived=0 timeout=0 ignored=0 score=100.00%"
+      assert_includes stdout, "Summary: total=5 killed=5 survived=0 timeout=0 ignored=0 score=100.00%"
       assert_equal before, after, "Original working tree must not be modified"
     end
   end
@@ -32,10 +32,11 @@ class TestE2ECLI < Minitest::Test
 
       assert_equal 1, status.exitstatus, "stderr: #{stderr}\nstdout: #{stdout}"
       assert_equal "", stderr
+      assert_includes stdout, "SURVIVED [method_body] lib/sample.rb:"
       assert_includes stdout, "SURVIVED [boolean] lib/sample.rb:"
       assert_includes stdout, "  -  true"
       assert_includes stdout, "  +  false"
-      assert_includes stdout, "survived=1"
+      assert_includes stdout, "survived=2"
       assert_equal before, after
     end
   end
@@ -80,7 +81,7 @@ class TestE2ECLI < Minitest::Test
       assert_includes stdout, "TIMEOUT [conditional] lib/looper.rb:3"
       assert_includes stdout, "  -    if flag"
       assert_includes stdout, "  +    if true"
-      assert_includes stdout, "Summary: total=2 killed=1 survived=0 timeout=1 ignored=0 score=50.00%"
+      assert_includes stdout, "Summary: total=3 killed=2 survived=0 timeout=1 ignored=0 score=66.67%"
     end
   end
 
@@ -171,15 +172,16 @@ class TestE2ECLI < Minitest::Test
 
       assert_equal 0, status.exitstatus, "stderr: #{stderr}"
       assert_equal "", stderr
+      assert_includes stdout, "lib/sample.rb:2 [method_body] true -> nil"
       assert_includes stdout, "lib/sample.rb:2 [boolean] true -> false"
-      assert_includes stdout, "Total: 1 mutations"
+      assert_includes stdout, "Total: 2 mutations"
 
       stdout2, stderr2, status2 = run_cli(
         ["--list", "--test-command", "#{RbConfig.ruby} -e 'File.write(#{marker.inspect}, \"ran\")'"],
         chdir: dir
       )
       assert_equal 0, status2.exitstatus, "stderr: #{stderr2}"
-      assert_includes stdout2, "Total: 1 mutations"
+      assert_includes stdout2, "Total: 2 mutations"
       refute File.exist?(marker), "--list must not run test_command"
     end
   end
@@ -215,7 +217,7 @@ class TestE2ECLI < Minitest::Test
         chdir: dir
       )
       assert_equal 0, status.exitstatus, "stderr: #{stderr}\nstdout: #{stdout}"
-      assert_includes stdout, "Summary: total=4 killed=4 survived=0 timeout=0 ignored=0 score=100.00%"
+      assert_includes stdout, "Summary: total=5 killed=5 survived=0 timeout=0 ignored=0 score=100.00%"
 
       # Positional [PATH ...] targets only lib/untested.rb (which survives when not excluded)
       stdout2, stderr2, status2 = run_cli(
@@ -223,8 +225,106 @@ class TestE2ECLI < Minitest::Test
         chdir: dir
       )
       assert_equal 1, status2.exitstatus, "stderr: #{stderr2}\nstdout: #{stdout2}"
+      assert_includes stdout2, "SURVIVED [method_body] lib/untested.rb:2"
       assert_includes stdout2, "SURVIVED [boolean] lib/untested.rb:2"
-      assert_includes stdout2, "Summary: total=1 killed=0 survived=1 timeout=0 ignored=0 score=0.00%"
+      assert_includes stdout2, "Summary: total=2 killed=0 survived=2 timeout=0 ignored=0 score=0.00%"
+    end
+  end
+
+  def test_six_new_mutator_categories_killed_and_survived_in_e2e_project
+    Dir.mktmpdir do |dir|
+      write_file(dir, "lib/showcase.rb", <<~RUBY)
+        class Showcase
+          def self.both_positive?(a, b)
+            a > 0 && !b.nil?
+          end
+
+          def self.add_scaled(x, y)
+            x + y
+          end
+
+          def self.evens(items)
+            items.select { |n| n.even? }
+          end
+
+          def self.upcase_name(user)
+            user&.name
+          end
+
+          def self.constant_label
+            "ok"
+          end
+        end
+      RUBY
+
+      write_file(dir, "test/full_test.rb", <<~RUBY)
+        require "minitest/autorun"
+        require "showcase"
+
+        class ShowcaseFullTest < Minitest::Test
+          User = Struct.new(:name)
+
+          def test_both_positive
+            assert_equal true, Showcase.both_positive?(1, :ok)
+            assert_equal false, Showcase.both_positive?(0, :ok)
+            assert_equal false, Showcase.both_positive?(-1, :ok)
+            assert_equal false, Showcase.both_positive?(1, nil)
+          end
+
+          def test_add_scaled
+            assert_equal 5, Showcase.add_scaled(2, 3)
+          end
+
+          def test_evens
+            assert_equal [2, 4], Showcase.evens([1, 2, 3, 4])
+          end
+
+          def test_upcase_name
+            assert_equal "alice", Showcase.upcase_name(User.new("alice"))
+            assert_nil Showcase.upcase_name(nil)
+          end
+
+          def test_constant_label
+            assert_equal "ok", Showcase.constant_label
+          end
+        end
+      RUBY
+
+      write_file(dir, "test/weak_test.rb", <<~RUBY)
+        require "minitest/autorun"
+        require "showcase"
+
+        class ShowcaseWeakTest < Minitest::Test
+          User = Struct.new(:name)
+
+          def test_weak_coverage
+            assert_equal true, Showcase.both_positive?(1, :ok)
+            assert_equal 2, Showcase.add_scaled(2, 0)
+            assert_equal [], Showcase.evens([])
+            assert_equal "alice", Showcase.upcase_name(User.new("alice"))
+            Showcase.constant_label
+            assert true
+          end
+        end
+      RUBY
+
+      list_out, list_err, list_status = run_cli(["--list"], chdir: dir)
+      assert_equal 0, list_status.exitstatus, "stderr: #{list_err}"
+      %w[logical comparison arithmetic method_body method_call safe_navigation].each do |category|
+        assert_includes list_out, "[#{category}]", "Expected --list to contain #{category}"
+      end
+
+      full_cmd = "#{RbConfig.ruby} -Ilib:test test/full_test.rb"
+      full_out, full_err, full_status = run_cli(["--test-command", full_cmd], chdir: dir)
+      assert_equal 0, full_status.exitstatus, "stderr: #{full_err}\nstdout: #{full_out}"
+      assert_includes full_out, "survived=0 timeout=0 ignored=0 score=100.00%"
+
+      weak_cmd = "#{RbConfig.ruby} -Ilib:test test/weak_test.rb"
+      weak_out, weak_err, weak_status = run_cli(["--test-command", weak_cmd], chdir: dir)
+      assert_equal 1, weak_status.exitstatus, "stderr: #{weak_err}\nstdout: #{weak_out}"
+      %w[logical comparison arithmetic method_body method_call safe_navigation].each do |category|
+        assert_includes weak_out, "SURVIVED [#{category}]", "Expected #{category} mutant to survive weak suite:\n#{weak_out}"
+      end
     end
   end
 

@@ -175,7 +175,12 @@ class TestMutators < Minitest::Test
     generator = Rbymtnts::Generator.new
     mutations = generator.generate("lib/greet.rb", source)
 
-    assert_equal 4, mutations.size
+    assert_equal 6, mutations.size
+    assert_equal(
+      ["method_body", "conditional", "conditional", "comparison", "boolean", "boolean"],
+      mutations.map(&:mutator)
+    )
+    assert mutations.all? { |m| m.method_scope == "#greet" }
     mutations.each do |mutation|
       mutated = mutation.apply(source)
       assert Prism.parse(mutated).success?, "Expected valid Ruby:\n#{mutated.force_encoding("UTF-8")}"
@@ -185,6 +190,506 @@ class TestMutators < Minitest::Test
     refute_nil cond_true
     assert_equal ['  if 名前 == "太郎" # 判定'], cond_true.before_lines
     assert_equal ["  if true # 判定"], cond_true.after_lines
+  end
+
+  def test_default_mutators_include_all_eight_v1_categories
+    assert_equal(
+      %w[boolean conditional logical comparison arithmetic method_body method_call safe_navigation],
+      Rbymtnts::Generator.default_mutators.map(&:name)
+    )
+  end
+
+  def test_logical_mutator_swaps_operators_removes_unary_negation_and_skips_dot_calls
+    source = <<~RUBY
+      def check(a, b, x)
+        a && b
+        a || b
+        a and b
+        a or b
+        !a
+        ! a
+        !(a + b)
+        not a
+        not(a)
+        not(a + b)
+        not (a)
+        not()
+        not(
+          a +
+          b
+        )
+        !!a
+        +a
+        -a
+        ~a
+        x.!
+        x.!()
+        x&.!
+      end
+    RUBY
+
+    generator = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::Logical.new])
+    mutations = generator.generate("lib/logic.rb", source)
+
+    assert mutations.all? { |m| m.mutator == "logical" }
+    applied = mutations.map { |m| m.apply(source) }
+
+    assert_includes applied, source.sub("  a && b", "  a || b")
+    assert_includes applied, source.sub("  a || b", "  a && b")
+    assert_includes applied, source.sub("  a and b", "  a or b")
+    assert_includes applied, source.sub("  a or b", "  a and b")
+    assert_includes applied, source.sub("  !a\n", "  a\n")
+    assert_includes applied, source.sub("  ! a\n", "  a\n")
+    assert_includes applied, source.sub("  !(a + b)\n", "  (a + b)\n")
+    assert_includes applied, source.sub("  not a\n", "  a\n")
+    assert_includes applied, source.sub("  not(a)\n", "  (a)\n")
+    assert_includes applied, source.sub("  not(a + b)\n", "  (a + b)\n")
+    assert_includes applied, source.sub("  not (a)\n", "  (a)\n")
+    assert_includes applied, source.sub("  not()\n", "  ()\n")
+    assert_includes applied, source.sub("  not(\n    a +\n    b\n  )\n", "  (\n    a +\n    b\n  )\n")
+    assert_includes applied, source.sub("  !!a\n", "  !a\n")
+
+    # Dot / safe-navigation ! calls are excluded; !!a is deduplicated to a single mutation
+    assert_equal 14, mutations.size
+    applied.each do |code|
+      assert Prism.parse(code, version: "current").success?, "Expected valid Ruby:\n#{code}"
+    end
+  end
+
+  def test_comparison_mutator_transforms_binary_operators_and_skips_non_targets
+    source = <<~RUBY
+      class Child < Base
+        def compare(a, b, xs)
+          a == b
+          a != b
+          a < b
+          a <= b
+          a > b
+          a >= b
+          a.==(b)
+          a <=> b
+          a === b
+          a << b
+          a.==
+          a.==(1, 2)
+          a.==(*xs)
+        end
+      end
+    RUBY
+
+    generator = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::Comparison.new])
+    mutations = generator.generate("lib/cmp.rb", source)
+
+    assert mutations.all? { |m| m.mutator == "comparison" }
+    assert_equal 9, mutations.size
+
+    applied = mutations.map { |m| m.apply(source) }
+    assert_includes applied, source.sub("a == b", "a != b")
+    assert_includes applied, source.sub("a != b", "a == b")
+    assert_includes applied, source.sub("a < b", "a <= b")
+    assert_includes applied, source.sub("a < b", "a > b")
+    assert_includes applied, source.sub("a <= b", "a < b")
+    assert_includes applied, source.sub("a > b", "a >= b")
+    assert_includes applied, source.sub("a > b", "a < b")
+    assert_includes applied, source.sub("a >= b", "a > b")
+    assert_includes applied, source.sub("a.==(b)", "a.!=(b)")
+
+    applied.each do |code|
+      assert Prism.parse(code, version: "current").success?, "Expected valid Ruby:\n#{code}"
+    end
+  end
+
+  def test_arithmetic_mutator_swaps_binary_operators_and_skips_unary_and_compound
+    source = <<~RUBY
+      def calc(a, b, xs)
+        a + b
+        a - b
+        a * b
+        a / b
+        a.+(b)
+        +a
+        -a
+        +1
+        -1
+        a.+@
+        a.-@
+        a += 1
+        a -= 1
+        a *= 2
+        a /= 2
+        a.+(1, 2)
+        a.+(*xs)
+        [*xs]
+      end
+    RUBY
+
+    generator = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::Arithmetic.new])
+    mutations = generator.generate("lib/arith.rb", source)
+
+    assert mutations.all? { |m| m.mutator == "arithmetic" }
+    assert_equal 5, mutations.size
+
+    applied = mutations.map { |m| m.apply(source) }
+    assert_includes applied, source.sub("a + b", "a - b")
+    assert_includes applied, source.sub("a - b", "a + b")
+    assert_includes applied, source.sub("a * b", "a / b")
+    assert_includes applied, source.sub("a / b", "a * b")
+    assert_includes applied, source.sub("a.+(b)", "a.-(b)")
+
+    applied.each do |code|
+      assert Prism.parse(code, version: "current").success?, "Expected valid Ruby:\n#{code}"
+    end
+  end
+
+  def test_method_body_mutator_handles_statements_endless_def_and_skips_empty_or_nil
+    source = <<~RUBY
+      def normal(x)
+        y = x + 1
+        y * 2
+      end
+
+      def endless(x) = x + 1
+      def tight_endless(x)=x
+      def tight_end; (1)end
+      def multi_starting_nil; nil; 1; end
+      def multi_ending_nil; 1; nil; end
+      def paren_multi_nil; (nil; 1); end
+      def regular_string; "hello"; end
+      def word_array; %w[a b]; end
+      def return_value; return 1; end
+      def return_multiple_nils; return nil, nil; end
+      def return_splat; return *[]; end
+      def begin_non_nil; begin; 1; end; end
+
+      def empty_single; end
+      def empty_multi
+      end
+      def comment_only
+        # comment
+      end
+      def literal_nil
+        nil
+      end
+      def paren_nil
+        ((nil))
+      end
+      def empty_parens; (); end
+      def endless_empty_parens = ()
+      def multi_nil; nil; nil; end
+      def bare_return; return; end
+      def explicit_return_nil; return nil; end
+      def explicit_return_paren_nil; return (nil); end
+      def explicit_begin_nil
+        begin
+          nil
+        end
+      end
+      def endless_nil = nil
+      def endless_paren_nil = (nil)
+    RUBY
+
+    generator = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::MethodBody.new])
+    mutations = generator.generate("lib/body.rb", source)
+
+    assert mutations.all? { |m| m.mutator == "method_body" }
+    assert_equal 13, mutations.size
+
+    applied = mutations.map { |m| m.apply(source) }
+    assert_includes applied, source.sub("  y = x + 1\n  y * 2", "  nil")
+    assert_includes applied, source.sub("def endless(x) = x + 1", "def endless(x) = nil")
+    assert_includes applied, source.sub("def tight_endless(x)=x", "def tight_endless(x)=nil")
+    assert_includes applied, source.sub("def tight_end; (1)end", "def tight_end; nil; end")
+    assert_includes applied, source.sub("def multi_starting_nil; nil; 1; end", "def multi_starting_nil; nil; end")
+    assert_includes applied, source.sub("def multi_ending_nil; 1; nil; end", "def multi_ending_nil; nil; end")
+    assert_includes applied, source.sub("def paren_multi_nil; (nil; 1); end", "def paren_multi_nil; nil; end")
+    assert_includes applied, source.sub('def regular_string; "hello"; end', "def regular_string; nil; end")
+    assert_includes applied, source.sub("def word_array; %w[a b]; end", "def word_array; nil; end")
+    assert_includes applied, source.sub("def return_value; return 1; end", "def return_value; nil; end")
+    assert_includes applied, source.sub("def return_multiple_nils; return nil, nil; end", "def return_multiple_nils; nil; end")
+    assert_includes applied, source.sub("def return_splat; return *[]; end", "def return_splat; nil; end")
+    assert_includes applied, source.sub("def begin_non_nil; begin; 1; end; end", "def begin_non_nil; nil; end")
+
+    applied.each do |code|
+      assert Prism.parse(code, version: "current").success?, "Expected valid Ruby:\n#{code}"
+    end
+  end
+
+  def test_method_body_mutator_handles_single_and_multiline_rescue_else_ensure
+    cases = {
+      "def f; 1; rescue; 2; end\n" => "def f; nil; end\n",
+      "def f; 1; rescue; 2;end\n" => "def f; nil;end\n",
+      "def f; 1; rescue; 2 end\n" => "def f; nil end\n",
+      "def f; 1; rescue; (2)end\n" => "def f; nil; end\n",
+      "def f; ensure; 2; end\n" => "def f; nil; end\n",
+      "def f; rescue; 2; else; 3; end\n" => "def f; nil; end\n",
+      "def f; 1; rescue; 2; else; 3; ensure; 4; end\n" => "def f; nil; end\n",
+      "def f\n  1\nrescue\n  2\nend\n" => "def f\n  nil\nend\n",
+      "class C\n  def f\n    1\n  rescue => e\n    e\n  else\n    3\n  ensure\n    4\n  end\nend\n" =>
+        "class C\n  def f\n    nil\n  end\nend\n",
+      "def f\n  nil\nensure\n  cleanup\nend\n" => "def f\n  nil\nend\n",
+      "def f\r\n  1\r\nrescue\r\n  2\r\nend\r\n" => "def f\r\n  nil\r\nend\r\n"
+    }
+
+    generator = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::MethodBody.new])
+    cases.each do |src, expected|
+      mutations = generator.generate("lib/begin.rb", src)
+      assert_equal 1, mutations.size, "Expected 1 mutation for #{src.inspect}"
+      mutated = mutations.first.apply(src)
+      assert_equal expected, mutated, "Mismatch for #{src.inspect}"
+      assert Prism.parse(mutated, version: "current").success?, "Expected valid Ruby for #{mutated.inspect}"
+    end
+
+    skipped = [
+      "def f; rescue; 2; end\n",
+      "def f; ensure; end\n",
+      "def f\n  nil\nrescue\n  2\nend\n",
+      "def f\n  nil\nensure\n  nil\nend\n",
+      "def f\n  # comment\nrescue\n  2\nend\n"
+    ]
+    skipped.each do |src|
+      assert_equal [], generator.generate("lib/skip_begin.rb", src), "Expected skip for #{src.inspect}"
+    end
+  end
+
+  def test_method_body_mutator_handles_heredocs_safely
+    generator = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::MethodBody.new])
+
+    heredoc_return = "# header\ndef usage\n  <<~TXT\n    hello\n  TXT\nend\n"
+    mutations = generator.generate("lib/heredoc_body.rb", heredoc_return)
+    assert_equal 1, mutations.size
+    assert_equal "# header\ndef usage\n  nil\nend\n", mutations.first.apply(heredoc_return)
+
+    heredoc_crlf = "# header\r\ndef usage\r\n  <<~TXT\r\n    hello\r\n  TXT\r\nend\r\n"
+    crlf_mutations = generator.generate("lib/heredoc_crlf.rb", heredoc_crlf)
+    assert_equal 1, crlf_mutations.size
+    assert_equal "# header\r\ndef usage\r\n  nil\r\nend\r\n", crlf_mutations.first.apply(heredoc_crlf)
+
+    heredoc_multi = "def pair\n  <<~A + <<~B\n    first\n  A\n    second\n  B\nend\n"
+    multi_mutations = generator.generate("lib/heredoc_multi.rb", heredoc_multi)
+    assert_equal 1, multi_mutations.size
+    assert_equal "def pair\n  nil\nend\n", multi_mutations.first.apply(heredoc_multi)
+
+    heredoc_mid = "def greet\n  a = <<~TXT\n    hello\n  TXT\n  a\nend\n"
+    mid_mutations = generator.generate("lib/heredoc_mid.rb", heredoc_mid)
+    assert_equal 1, mid_mutations.size
+    assert_equal "def greet\n  nil\nend\n", mid_mutations.first.apply(heredoc_mid)
+
+    heredoc_rescue = "def fallback\n  1\nrescue\n  <<~TXT\n    hello\n  TXT\nend\n"
+    rescue_mutations = generator.generate("lib/heredoc_rescue.rb", heredoc_rescue)
+    assert_equal 1, rescue_mutations.size
+    assert_equal "def fallback\n  nil\nend\n", rescue_mutations.first.apply(heredoc_rescue)
+
+    # Endless def heredoc or heredoc closing after `end` is skipped safely
+    assert_equal [], generator.generate("lib/endless_hd.rb", "def f = <<~TXT\n  hello\nTXT\n")
+    assert_equal [], generator.generate("lib/after_end_hd.rb", "def f; <<~TXT; end\nhello\nTXT\n")
+    assert_equal [], generator.generate("lib/rescue_hd.rb", "def f; 1; rescue; <<~TXT; end\nhello\nTXT\n")
+    assert_equal [], generator.generate("lib/rescue_body_hd.rb", "def f; <<~TXT; rescue; 2; end\nhello\nTXT\n")
+  end
+
+  def test_method_call_mutator_replaces_only_message_loc_and_skips_non_calls
+    source = <<~RUBY
+      def process(xs, val)
+        xs.select { |x| x > 0 }
+        xs.filter(&:even?)
+        xs.reject(&:nil?)
+        xs.any?(&:odd?)
+        xs.all? { |x| x }
+        xs.first(2)
+        xs.last
+        val.blank?
+        val.present?
+        blank?
+        xs&.select(&:odd?)
+        select = [1]
+        select
+        xs.select = 1
+        :select
+        xs.map(&:to_s)
+      end
+    RUBY
+
+    generator = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::MethodCall.new])
+    mutations = generator.generate("lib/calls.rb", source)
+
+    assert mutations.all? { |m| m.mutator == "method_call" }
+    assert_equal 11, mutations.size
+
+    applied = mutations.map { |m| m.apply(source) }
+    assert_includes applied, source.sub("xs.select { |x| x > 0 }", "xs.reject { |x| x > 0 }")
+    assert_includes applied, source.sub("xs.filter(&:even?)", "xs.reject(&:even?)")
+    assert_includes applied, source.sub("xs.reject(&:nil?)", "xs.select(&:nil?)")
+    assert_includes applied, source.sub("xs.any?(&:odd?)", "xs.all?(&:odd?)")
+    assert_includes applied, source.sub("xs.all? { |x| x }", "xs.any? { |x| x }")
+    assert_includes applied, source.sub("xs.first(2)", "xs.last(2)")
+    assert_includes applied, source.sub("xs.last", "xs.first")
+    assert_includes applied, source.sub("val.blank?", "val.present?")
+    assert_includes applied, source.sub("val.present?", "val.blank?")
+    assert_includes applied, source.sub("  blank?\n", "  present?\n")
+    assert_includes applied, source.sub("xs&.select(&:odd?)", "xs&.reject(&:odd?)")
+
+    applied.each do |code|
+      assert Prism.parse(code, version: "current").success?, "Expected valid Ruby:\n#{code}"
+    end
+  end
+
+  def test_safe_navigation_mutator_replaces_operator_across_call_forms
+    source = <<~RUBY
+      def nav(a, xs)
+        a&.foo
+        a&.foo(1)
+        a&.foo&.bar
+        a&.x = 1
+        a&.x += 1
+        a&.x ||= 1
+        a&.x &&= 1
+        a&.(1)
+        a&.[](0)
+        a.foo
+        xs.map(&:to_s)
+      end
+    RUBY
+
+    generator = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::SafeNavigation.new])
+    mutations = generator.generate("lib/nav.rb", source)
+
+    assert mutations.all? { |m| m.mutator == "safe_navigation" }
+    assert_equal 10, mutations.size
+
+    applied = mutations.map { |m| m.apply(source) }
+    assert_includes applied, source.sub("  a&.foo\n", "  a.foo\n")
+    assert_includes applied, source.sub("  a&.foo(1)\n", "  a.foo(1)\n")
+    assert_includes applied, source.sub("  a&.foo&.bar\n", "  a.foo&.bar\n")
+    assert_includes applied, source.sub("  a&.foo&.bar\n", "  a&.foo.bar\n")
+    assert_includes applied, source.sub("  a&.x = 1\n", "  a.x = 1\n")
+    assert_includes applied, source.sub("  a&.x += 1\n", "  a.x += 1\n")
+    assert_includes applied, source.sub("  a&.x ||= 1\n", "  a.x ||= 1\n")
+    assert_includes applied, source.sub("  a&.x &&= 1\n", "  a.x &&= 1\n")
+    assert_includes applied, source.sub("  a&.(1)\n", "  a.(1)\n")
+    assert_includes applied, source.sub("  a&.[](0)\n", "  a.[](0)\n")
+
+    applied.each do |code|
+      assert Prism.parse(code, version: "current").success?, "Expected valid Ruby:\n#{code}"
+    end
+  end
+
+  def test_all_six_new_mutators_preserve_utf8_multibyte_offsets_and_valid_syntax
+    source = <<~RUBY
+      # 日本語コメント
+      class User
+        def 確認(名前, 一覧, 値)
+          ラベル = "こんにちは世界"
+          対象 = 一覧&.select { |項目| 項目 != "無効" && !値.blank? }
+          合計 = 値 + 1
+          not(名前.nil?) ? [ラベル, 対象, 合計] : nil
+        rescue StandardError
+          "エラー"
+        end
+      end
+    RUBY
+
+    mutations = Rbymtnts::Generator.new.generate("lib/user.rb", source)
+    categories = mutations.map(&:mutator).uniq
+    %w[conditional logical comparison arithmetic method_body method_call safe_navigation].each do |cat|
+      assert_includes categories, cat, "Expected #{cat} mutation in UTF-8 source"
+    end
+
+    mutations.each do |mutation|
+      mutated = mutation.apply(source)
+      assert Prism.parse(mutated, version: "current").success?,
+        "Expected valid Ruby for [#{mutation.mutator}] #{mutation.original} -> #{mutation.replacement}:\n#{mutated.force_encoding("UTF-8")}"
+    end
+
+    not_mut = mutations.find { |m| m.mutator == "logical" && m.original == "not(名前.nil?)" }
+    refute_nil not_mut
+    assert_equal "(名前.nil?)", not_mut.replacement
+    assert_includes not_mut.apply(source).force_encoding("UTF-8"), "    (名前.nil?) ? [ラベル, 対象, 合計] : nil"
+
+    applied_utf8 = mutations.map { |m| [m.mutator, m.apply(source).force_encoding("UTF-8")] }
+    assert_includes applied_utf8, ["safe_navigation", source.sub("一覧&.select", "一覧.select")]
+    assert_includes applied_utf8, ["method_call", source.sub("一覧&.select", "一覧&.reject")]
+    assert_includes applied_utf8, ["method_call", source.sub("!値.blank?", "!値.present?")]
+    assert_includes applied_utf8, ["comparison", source.sub('項目 != "無効"', '項目 == "無効"')]
+    assert_includes applied_utf8, ["logical", source.sub("&& !値.blank?", "|| !値.blank?")]
+    assert_includes applied_utf8, ["logical", source.sub("&& !値.blank?", "&& 値.blank?")]
+    assert_includes applied_utf8, ["arithmetic", source.sub("値 + 1", "値 - 1")]
+    assert_includes applied_utf8, ["method_body", <<~RUBY]
+      # 日本語コメント
+      class User
+        def 確認(名前, 一覧, 値)
+          nil
+        end
+      end
+    RUBY
+  end
+
+  def test_non_utf8_and_invalid_utf8_sources_format_list_and_apply_bytes_safely
+    reporter = Rbymtnts::Reporter::Text.new
+    generator = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::Logical.new])
+
+    sjis_source = "# encoding: Shift_JIS\ndef f(x)\n  !x.include?(\"日本\")\nend\n".encode("Shift_JIS")
+    sjis_mutations = generator.generate("lib/sjis.rb", sjis_source)
+    assert_equal 1, sjis_mutations.size
+    assert_equal Encoding::UTF_8, sjis_mutations.first.original.encoding
+    assert_equal Encoding::UTF_8, sjis_mutations.first.replacement.encoding
+    assert_equal '!x.include?("日本")', sjis_mutations.first.original
+    assert_equal 'x.include?("日本")', sjis_mutations.first.replacement
+    assert_equal ['  !x.include?("日本")'], sjis_mutations.first.before_lines
+    assert_equal ['  x.include?("日本")'], sjis_mutations.first.after_lines
+    assert_includes reporter.format_list(sjis_mutations), 'lib/sjis.rb:3 [logical] !x.include?("日本") -> x.include?("日本")'
+    sjis_applied = sjis_mutations.first.apply(sjis_source)
+    expected_sjis = "# encoding: Shift_JIS\ndef f(x)\n  x.include?(\"日本\")\nend\n".encode("Shift_JIS").b
+    assert_equal expected_sjis, sjis_applied
+    assert Prism.parse(sjis_applied, version: "current").success?
+
+    invalid_comment_source = "x = not(\n  a # caf\xE9\n)\n".b
+    invalid_mutations = generator.generate("lib/invalid_utf8.rb", invalid_comment_source)
+    assert_equal 1, invalid_mutations.size
+    assert_equal Encoding::UTF_8, invalid_mutations.first.replacement.encoding
+    assert invalid_mutations.first.replacement.valid_encoding?
+    assert_includes reporter.format_list(invalid_mutations), "lib/invalid_utf8.rb:1-3 [logical]"
+    assert_equal "x = (\n  a # caf\xE9\n)\n".b, invalid_mutations.first.apply(invalid_comment_source)
+
+    binary_source = "# encoding: binary\n!\"\\xFF\"\n".b
+    binary_mutations = generator.generate("lib/bin.rb", binary_source)
+    assert_equal 1, binary_mutations.size
+    assert_includes reporter.format_list(binary_mutations), "lib/bin.rb:2 [logical]"
+    assert_equal "# encoding: binary\n\"\\xFF\"\n".b, binary_mutations.first.apply(binary_source)
+
+    # Encoding supported by Prism without a Ruby UTF-8 converter (Windows-1258) falls back cleanly
+    win1258_source = "# encoding: Windows-1258\nclass Foo\n  def b\xEAr\n    !\"Vi\xEAt\"\n  end\nend\n".b
+    win1258_mutations = Rbymtnts::Generator.new.generate("lib/win1258.rb", win1258_source)
+    refute_empty win1258_mutations
+    win1258_mutations.each do |m|
+      assert_equal Encoding::UTF_8, m.replacement.encoding
+      assert m.replacement.valid_encoding?
+      assert_equal Encoding::UTF_8, m.method_scope.encoding
+      assert m.method_scope.valid_encoding?
+    end
+    assert_includes reporter.format_list(win1258_mutations), "lib/win1258.rb:4 [logical]"
+
+    # Direct Mutation.new enforces UTF-8 display normalization while preserving replacement_bytes
+    direct_sjis = Rbymtnts::Mutation.new(
+      file_path: "lib/direct.rb",
+      mutator: "logical",
+      start_offset: 0,
+      end_offset: 4,
+      start_line: 1,
+      end_line: 1,
+      original: "!日本".encode("Shift_JIS"),
+      replacement: "日本".encode("Shift_JIS"),
+      before_lines: ["!日本".encode("Shift_JIS")],
+      after_lines: ["日本".encode("Shift_JIS")],
+      method_scope: "Foo#日本".encode("Shift_JIS")
+    )
+    assert_equal Encoding::UTF_8, direct_sjis.original.encoding
+    assert_equal Encoding::UTF_8, direct_sjis.replacement.encoding
+    assert_equal Encoding::UTF_8, direct_sjis.method_scope.encoding
+    assert_equal ["!日本"], direct_sjis.before_lines
+    assert_equal [Encoding::UTF_8], direct_sjis.before_lines.map(&:encoding)
+    assert_equal ["日本"], direct_sjis.after_lines
+    assert_equal [Encoding::UTF_8], direct_sjis.after_lines.map(&:encoding)
+    assert_equal "日本".encode("Shift_JIS").b, direct_sjis.replacement_bytes
+    assert_includes reporter.format_list([direct_sjis]), "lib/direct.rb:1 [logical] !日本 -> 日本"
   end
 
   def test_multiline_conditional_diff_and_location_label
@@ -219,10 +724,14 @@ class TestMutators < Minitest::Test
 
   def test_handles_deeply_nested_expressions_without_stack_overflow
     source = "x = #{(["1"] * 6000).join(" + ")}\nflag = true\n"
-    mutations = Rbymtnts::Generator.new.generate("lib/deep.rb", source)
+    mutations = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::Boolean.new]).generate("lib/deep.rb", source)
 
     assert_equal 1, mutations.size
     assert_equal "false", mutations.first.replacement
+
+    deep_parens = "def deep\n  #{"(" * 2000}true#{")" * 2000}\nend\n"
+    all_mutations = Rbymtnts::Generator.new.generate("lib/deep_all.rb", deep_parens)
+    assert_equal %w[method_body boolean], all_mutations.map(&:mutator)
   end
 
   def test_mutation_replace_bytes_rejects_invalid_offsets
@@ -265,6 +774,13 @@ class TestMutators < Minitest::Test
       different = Rbymtnts::Mutation.new(**base_attrs, field => value)
       refute_equal m1, different, "Expected Mutation#== to differ when #{field} changes"
     end
+
+    raw_a = Rbymtnts::Mutation.new(**base_attrs, replacement: "caf\uFFFD", replacement_bytes: "caf\xE9".b)
+    raw_b = Rbymtnts::Mutation.new(**base_attrs, replacement: "caf\uFFFD", replacement_bytes: "caf\xE8".b)
+    raw_a_dup = Rbymtnts::Mutation.new(**base_attrs, replacement: "caf\uFFFD", replacement_bytes: "caf\xE9".b)
+    refute_equal raw_a, raw_b
+    assert_equal raw_a, raw_a_dup
+    assert_equal raw_a.hash, raw_a_dup.hash
   end
 
   def test_extracts_diff_lines_for_offset_zero_eof_without_newline_and_crlf

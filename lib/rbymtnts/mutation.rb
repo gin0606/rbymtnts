@@ -3,8 +3,8 @@
 module Rbymtnts
   class Mutation
     attr_reader :file_path, :mutator, :start_offset, :end_offset,
-      :start_line, :end_line, :original, :replacement,
-      :before_lines, :after_lines
+      :start_line, :end_line, :original, :replacement, :replacement_bytes,
+      :before_lines, :after_lines, :method_scope
 
     def initialize(
       file_path:,
@@ -16,7 +16,9 @@ module Rbymtnts
       original:,
       replacement:,
       before_lines:,
-      after_lines:
+      after_lines:,
+      method_scope: nil,
+      replacement_bytes: nil
     )
       if start_offset < 0 || end_offset < start_offset
         raise ArgumentError, "Invalid byte offsets #{start_offset}..#{end_offset}"
@@ -28,10 +30,12 @@ module Rbymtnts
       @end_offset = end_offset
       @start_line = start_line
       @end_line = end_line
-      @original = original.dup.freeze
-      @replacement = replacement.dup.freeze
-      @before_lines = before_lines.map { |line| line.dup.freeze }.freeze
-      @after_lines = after_lines.map { |line| line.dup.freeze }.freeze
+      @replacement_bytes = (replacement_bytes || replacement).b.freeze
+      @original = self.class.utf8_display(original).freeze
+      @replacement = self.class.utf8_display(replacement).freeze
+      @before_lines = before_lines.map { |line| self.class.utf8_display(line).freeze }.freeze
+      @after_lines = after_lines.map { |line| self.class.utf8_display(line).freeze }.freeze
+      @method_scope = method_scope ? self.class.utf8_display(method_scope).freeze : nil
     end
 
     def self.replace_bytes(source_bytes, start_offset, end_offset, replacement)
@@ -45,8 +49,22 @@ module Rbymtnts
       prefix + replacement.b + suffix
     end
 
+    def self.utf8_display(text)
+      if text.encoding == Encoding::UTF_8 && text.valid_encoding?
+        text.dup
+      elsif text.encoding != Encoding::ASCII_8BIT && text.valid_encoding?
+        begin
+          text.encode(Encoding::UTF_8, invalid: :replace, undef: :replace)
+        rescue Encoding::ConverterNotFoundError
+          text.b.force_encoding(Encoding::UTF_8).scrub
+        end
+      else
+        text.b.force_encoding(Encoding::UTF_8).scrub
+      end
+    end
+
     def apply(source_bytes)
-      self.class.replace_bytes(source_bytes, @start_offset, @end_offset, @replacement)
+      self.class.replace_bytes(source_bytes, @start_offset, @end_offset, @replacement_bytes)
     end
 
     def location_label
@@ -63,12 +81,12 @@ module Rbymtnts
         @mutator == other.mutator &&
         @start_offset == other.start_offset &&
         @end_offset == other.end_offset &&
-        @replacement == other.replacement
+        @replacement_bytes == other.replacement_bytes
     end
     alias_method :eql?, :==
 
     def hash
-      [@file_path, @mutator, @start_offset, @end_offset, @replacement].hash
+      [@file_path, @mutator, @start_offset, @end_offset, @replacement_bytes].hash
     end
   end
 end

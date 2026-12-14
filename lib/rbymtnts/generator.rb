@@ -10,7 +10,13 @@ module Rbymtnts
     def self.default_mutators
       [
         Mutators::Boolean.new,
-        Mutators::Conditional.new
+        Mutators::Conditional.new,
+        Mutators::Logical.new,
+        Mutators::Comparison.new,
+        Mutators::Arithmetic.new,
+        Mutators::MethodBody.new,
+        Mutators::MethodCall.new,
+        Mutators::SafeNavigation.new
       ]
     end
 
@@ -26,13 +32,23 @@ module Rbymtnts
         raise ExecutionError, "Failed to parse #{file_path}: #{details}"
       end
 
+      source_encoding = parse_result.source.encoding
       mutations = [] #: Array[Mutation]
       seen = Set.new #: Set[String]
 
-      visit(parse_result.value) do |node|
+      MethodScopeResolver.each_node_with_scope(parse_result.value) do |node, method_scope|
         @mutators.each do |mutator|
           mutator.mutate(node).each do |location, replacement|
-            mutation = build_mutation(file_path, binary, mutator.name, location, replacement, seen)
+            mutation = build_mutation(
+              file_path,
+              binary,
+              source_encoding,
+              mutator.name,
+              location,
+              replacement,
+              seen,
+              method_scope: method_scope
+            )
             mutations << mutation if mutation
           end
         end
@@ -43,24 +59,12 @@ module Rbymtnts
 
     private
 
-    def visit(root)
-      stack = [root] #: Array[Prism::Node]
-      while (node = stack.pop)
-        yield node
-        children = node.compact_child_nodes
-        idx = children.length - 1
-        while idx >= 0
-          stack << children[idx]
-          idx -= 1
-        end
-      end
-    end
-
-    def build_mutation(file_path, binary, mutator_name, location, replacement, seen)
+    def build_mutation(file_path, binary, source_encoding, mutator_name, location, replacement, seen, method_scope: nil)
       start_offset = location.start_offset
       end_offset = location.end_offset
       original_bytes = binary.byteslice(start_offset, end_offset - start_offset) || "".b
-      mutated_bytes = Mutation.replace_bytes(binary, start_offset, end_offset, replacement)
+      replacement_bytes = replacement.b
+      mutated_bytes = Mutation.replace_bytes(binary, start_offset, end_offset, replacement_bytes)
       return nil if mutated_bytes == binary
 
       dedup_key = Digest::SHA256.digest(mutated_bytes)
@@ -69,7 +73,7 @@ module Rbymtnts
       return nil unless Prism.parse_success?(mutated_bytes, version: PRISM_VERSION)
 
       seen.add(dedup_key)
-      before_lines, after_lines = extract_diff_lines(binary, start_offset, end_offset, replacement.b)
+      before_lines, after_lines = extract_diff_lines(binary, source_encoding, start_offset, end_offset, replacement_bytes)
 
       Mutation.new(
         file_path: file_path,
@@ -78,14 +82,16 @@ module Rbymtnts
         end_offset: end_offset,
         start_line: location.start_line,
         end_line: location.end_line,
-        original: utf8_display(original_bytes),
+        original: decode_chunk(original_bytes, source_encoding),
         replacement: replacement,
+        replacement_bytes: replacement_bytes,
         before_lines: before_lines,
-        after_lines: after_lines
+        after_lines: after_lines,
+        method_scope: method_scope
       )
     end
 
-    def extract_diff_lines(binary, start_offset, end_offset, replacement_bytes)
+    def extract_diff_lines(binary, source_encoding, start_offset, end_offset, replacement_bytes)
       prev_newline = (start_offset > 0) ? binary.rindex("\n".b, start_offset - 1) : nil
       line_start = prev_newline ? prev_newline + 1 : 0
 
@@ -97,15 +103,15 @@ module Rbymtnts
       tail = binary.byteslice(end_offset, line_end - end_offset) || "".b
       after_chunk = head + replacement_bytes + tail
 
-      [split_display_lines(before_chunk), split_display_lines(after_chunk)]
+      [split_display_lines(before_chunk, source_encoding), split_display_lines(after_chunk, source_encoding)]
     end
 
-    def split_display_lines(chunk)
-      utf8_display(chunk).split("\n", -1).map { |line| line.chomp("\r") }
+    def split_display_lines(chunk, source_encoding)
+      decode_chunk(chunk, source_encoding).split("\n", -1).map { |line| line.chomp("\r") }
     end
 
-    def utf8_display(bytes)
-      bytes.dup.force_encoding(Encoding::UTF_8).scrub
+    def decode_chunk(chunk, source_encoding)
+      Mutation.utf8_display(chunk.dup.force_encoding(source_encoding))
     end
   end
 end

@@ -95,8 +95,9 @@ class TestRunner < Minitest::Test
       run_result = Rbymtnts::Runner.new(config: config, root: dir, command_runner: inspector).run
 
       assert_equal false, excluded_present_in_workspace
-      assert_equal 1, run_result.results.size
-      assert_equal "lib/sample.rb", run_result.results.first.mutation.file_path
+      assert_equal 2, run_result.results.size
+      assert_equal ["method_body", "boolean"], run_result.results.map { |r| r.mutation.mutator }
+      assert_equal ["lib/sample.rb", "lib/sample.rb"], run_result.results.map { |r| r.mutation.file_path }
     end
   end
 
@@ -123,6 +124,7 @@ class TestRunner < Minitest::Test
       # Fast baseline (0.2s) -> floor 30.0s
       fast_stub = StubCommandRunner.new([
         cmd_result(exit_status: 0, duration: 0.2),
+        cmd_result(exit_status: 1, duration: 0.1),
         cmd_result(exit_status: 1, duration: 0.1)
       ])
       config = Rbymtnts::Config.load(root: dir, test_command: "rake test")
@@ -133,6 +135,7 @@ class TestRunner < Minitest::Test
       # Slow baseline (8.0s) -> 8.0 * 5.0 = 40.0s
       slow_stub = StubCommandRunner.new([
         cmd_result(exit_status: 0, duration: 8.0),
+        cmd_result(exit_status: 1, duration: 0.1),
         cmd_result(exit_status: 1, duration: 0.1)
       ])
       slow_result = Rbymtnts::Runner.new(config: config, root: dir, command_runner: slow_stub).run
@@ -142,6 +145,7 @@ class TestRunner < Minitest::Test
       # Explicit timeout overrides auto calculation
       explicit_stub = StubCommandRunner.new([
         cmd_result(exit_status: 0, duration: 8.0),
+        cmd_result(exit_status: 1, duration: 0.1),
         cmd_result(exit_status: 1, duration: 0.1)
       ])
       explicit_config = Rbymtnts::Config.load(root: dir, test_command: "rake test", timeout: 12.5)
@@ -165,6 +169,7 @@ class TestRunner < Minitest::Test
 
       stub = StubCommandRunner.new([
         cmd_result(exit_status: 0, duration: 0.1), # baseline
+        cmd_result(exit_status: 1, duration: 0.1), # method_body -> nil : killed
         cmd_result(exit_status: 1, duration: 0.1), # conditional -> true : killed
         cmd_result(exit_status: 0, duration: 0.1), # conditional -> false : survived
         cmd_result(exit_status: nil, timed_out: true, duration: 1.0) # boolean -> false : timeout
@@ -174,12 +179,12 @@ class TestRunner < Minitest::Test
 
       refute_predicate run_result, :passed?
       summary = run_result.summary
-      assert_equal 3, summary.total
-      assert_equal 1, summary.killed
+      assert_equal 4, summary.total
+      assert_equal 2, summary.killed
       assert_equal 1, summary.survived
       assert_equal 1, summary.timeout
       assert_equal 0, summary.ignored
-      assert_in_delta 33.33, summary.score, 0.01
+      assert_in_delta 50.0, summary.score, 0.01
 
       report = Rbymtnts::Reporter::Text.new.format(run_result)
       assert_includes report, "SURVIVED [conditional] lib/sample.rb:2"
@@ -188,7 +193,7 @@ class TestRunner < Minitest::Test
       assert_includes report, "TIMEOUT [boolean] lib/sample.rb:3"
       assert_includes report, "  -    true"
       assert_includes report, "  +    false"
-      assert_includes report, "Summary: total=3 killed=1 survived=1 timeout=1 ignored=0 score=33.33%"
+      assert_includes report, "Summary: total=4 killed=2 survived=1 timeout=1 ignored=0 score=50.00%"
     end
   end
 
@@ -209,7 +214,7 @@ class TestRunner < Minitest::Test
   def test_zero_mutations_skips_baseline_and_reports_100_percent
     Dir.mktmpdir do |dir|
       FileUtils.mkdir_p(File.join(dir, "lib"))
-      File.write(File.join(dir, "lib/empty.rb"), "def id(x)\n  x\nend\n")
+      File.write(File.join(dir, "lib/empty.rb"), "def noop\n  nil\nend\n")
 
       stub = StubCommandRunner.new([])
       config = Rbymtnts::Config.load(root: dir, test_command: "rake test")

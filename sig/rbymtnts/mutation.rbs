@@ -8,8 +8,10 @@ module Rbymtnts
     attr_reader end_line: Integer
     attr_reader original: String
     attr_reader replacement: String
+    attr_reader replacement_bytes: String
     attr_reader before_lines: Array[String]
     attr_reader after_lines: Array[String]
+    attr_reader method_scope: String?
 
     def initialize: (
       file_path: String,
@@ -21,10 +23,13 @@ module Rbymtnts
       original: String,
       replacement: String,
       before_lines: Array[String],
-      after_lines: Array[String]
+      after_lines: Array[String],
+      ?method_scope: String?,
+      ?replacement_bytes: String?
     ) -> void
 
     def self.replace_bytes: (String source_bytes, Integer start_offset, Integer end_offset, String replacement) -> String
+    def self.utf8_display: (String text) -> String
 
     def apply: (String source_bytes) -> String
     def location_label: () -> String
@@ -37,6 +42,15 @@ module Rbymtnts
     interface _Mutator
       def name: () -> String
       def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+    end
+
+    module BinaryOperator
+      private
+
+      def mutate_binary_call: (
+        Prism::Node node,
+        Hash[Symbol, Array[String]] replacements
+      ) -> Array[[Prism::Location, String]]
     end
 
     class Boolean
@@ -63,6 +77,73 @@ module Rbymtnts
       def heredoc_node?: (Prism::Node node) -> bool
       def boolean_literal_value: (Prism::Node node) -> bool?
     end
+
+    class Logical
+      NAME: String
+      OPERATOR_REPLACEMENTS: Hash[String, String]
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+
+      private
+
+      def mutate_logical_operator: ((Prism::AndNode | Prism::OrNode) node) -> Array[[Prism::Location, String]]
+      def mutate_negation: (Prism::CallNode node) -> Array[[Prism::Location, String]]
+    end
+
+    class Comparison
+      include BinaryOperator
+
+      NAME: String
+      REPLACEMENTS: Hash[Symbol, Array[String]]
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+    end
+
+    class Arithmetic
+      include BinaryOperator
+
+      NAME: String
+      REPLACEMENTS: Hash[Symbol, Array[String]]
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+    end
+
+    class MethodBody
+      NAME: String
+      TRAILING_SEPARATOR: Regexp
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+
+      private
+
+      def mutate_statements: (Prism::DefNode def_node, Prism::StatementsNode body) -> Array[[Prism::Location, String]]
+      def mutate_implicit_begin: (Prism::BeginNode body) -> Array[[Prism::Location, String]]
+      def nil_only_body?: (Prism::Node root) -> bool
+      def push_return_nil_target: (Prism::ReturnNode return_node, Array[Prism::Node] stack) -> bool
+      def push_begin_nil_targets: (Prism::BeginNode begin_node, Array[Prism::Node] stack) -> void
+      def max_heredoc_closing_offset: (Prism::Node root) -> (Integer | :unclosed | nil)
+      def heredoc_closing_end: (Prism::Node node) -> (Integer | :unclosed | nil)
+      def trim_trailing_line_break: (Prism::DefNode def_node, Integer end_offset) -> Integer
+    end
+
+    class MethodCall
+      NAME: String
+      REPLACEMENTS: Hash[Symbol, String]
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+    end
+
+    class SafeNavigation
+      NAME: String
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+    end
   end
 
   class Generator
@@ -77,22 +158,24 @@ module Rbymtnts
 
     private
 
-    def visit: (Prism::Node root) { (Prism::Node) -> void } -> void
     def build_mutation: (
       String file_path,
       String binary,
+      Encoding source_encoding,
       String mutator_name,
       Prism::Location location,
       String replacement,
-      Set[String] seen
+      Set[String] seen,
+      ?method_scope: String?
     ) -> Mutation?
     def extract_diff_lines: (
       String binary,
+      Encoding source_encoding,
       Integer start_offset,
       Integer end_offset,
       String replacement_bytes
     ) -> [Array[String], Array[String]]
-    def split_display_lines: (String chunk) -> Array[String]
-    def utf8_display: (String bytes) -> String
+    def split_display_lines: (String chunk, Encoding source_encoding) -> Array[String]
+    def decode_chunk: (String chunk, Encoding source_encoding) -> String
   end
 end
