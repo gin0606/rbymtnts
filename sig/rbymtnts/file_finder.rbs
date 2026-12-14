@@ -1,0 +1,32 @@
+module Rbymtnts
+  class FileFinder
+    GLOB_CHARS: Regexp
+
+    @root: String
+    @real_root: String
+    @paths: Array[String]
+    @exclude_matcher: PathMatcher
+    @copy_exclude_matcher: PathMatcher
+
+    def initialize: (
+      root: String,
+      paths: Array[String],
+      ?exclude: Array[String],
+      ?copy_exclude: Array[String]
+    ) -> void
+    def find: () -> Array[String]
+
+    private
+
+    def resolve_entry: (String entry) -> Array[String]
+    def normalize_entry: (String entry) -> String
+    def resolve_absolute_path: (String clean, String original_entry) -> String
+    def resolve_glob: (String pattern, String original_entry) -> Array[String]
+    def resolve_literal: (String pattern, String original_entry) -> Array[String]
+    def ensure_lexical_inside_root: (String full_path, String original_entry) -> void
+    def lexical_inside?: (String path, String base) -> bool
+    def resolve_real_inside_root: (String full_path, String original_entry) -> String
+    def relative_from_real_root: (String real_path) -> String
+    def excluded?: (String rel_path) -> bool
+  end
+end

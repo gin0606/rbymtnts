@@ -1,0 +1,39 @@
+module Rbymtnts
+  class Runner
+    AUTO_TIMEOUT_MULTIPLIER: Float
+    MIN_AUTO_TIMEOUT: Float
+
+    interface _CommandRunner
+      def run: (String command, chdir: String, ?timeout: Float?, ?env: Hash[String, String?]) -> CommandRunner::Result
+    end
+
+    @config: Config
+    @root: String
+    @generator: Generator
+    @command_runner: _CommandRunner
+
+    def initialize: (
+      config: Config,
+      ?root: String,
+      ?generator: Generator,
+      ?command_runner: _CommandRunner
+    ) -> void
+
+    def list_mutations: () -> Array[Mutation]
+    def run: () -> RunResult
+
+    private
+
+    def discover_mutations: () -> [Hash[String, String], Array[Mutation]]
+    def run_baseline: (String test_command, Workspace workspace) -> CommandRunner::Result
+    def compute_timeout: (Float baseline_duration) -> Float
+    def run_mutation: (
+      Mutation mutation,
+      String source_bytes,
+      String test_command,
+      Workspace workspace,
+      Float timeout
+    ) -> MutationResult
+    def classify: (CommandRunner::Result cmd_result) -> MutationResult::status
+  end
+end

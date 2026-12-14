@@ -1,0 +1,47 @@
+module Rbymtnts
+  class Config
+    DEFAULT_CONFIG_FILE: String
+    DEFAULT_JOBS: Integer
+    DEFAULT_COPY_EXCLUDE: Array[String]
+    ALLOWED_KEYS: Array[String]
+
+    attr_reader test_command: String?
+    attr_reader paths: Array[String]
+    attr_reader exclude: Array[String]
+    attr_reader jobs: Integer
+    attr_reader timeout: Float?
+    attr_reader copy_exclude: Array[String]
+    attr_reader list: bool
+
+    def self.default_paths: (String root) -> Array[String]
+    def self.load: (
+      ?root: String,
+      ?config_path: String?,
+      ?test_command: String?,
+      ?paths: Array[String]?,
+      ?timeout: Float?,
+      ?list: bool
+    ) -> Config
+
+    def self.validate_test_command: (untyped value, list: bool) -> String?
+    def self.validate_timeout: (untyped value) -> Float?
+    def self.validate_jobs: (untyped value) -> Integer
+    def self.validate_string_array: (untyped value, String name, ?default: Array[String]?) -> Array[String]
+
+    private def self.load_yaml: (root: String, config_path: String?) -> Hash[untyped, untyped]
+    private def self.validate_keys: (Hash[untyped, untyped] raw) -> void
+    private def self.resolve_paths: (Hash[untyped, untyped] data, Array[String]? override_paths, root: String) -> untyped
+
+    def initialize: (
+      test_command: String?,
+      paths: Array[String],
+      exclude: Array[String],
+      jobs: Integer,
+      timeout: Float?,
+      copy_exclude: Array[String],
+      ?list: bool
+    ) -> void
+
+    def list?: () -> bool
+  end
+end

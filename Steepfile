@@ -3,4 +3,12 @@
 target :lib do
   signature "sig"
   check "lib"
+
+  library "digest"
+  library "fileutils"
+  library "optparse"
+  library "pathname"
+  library "tempfile"
+  library "tmpdir"
+  library "yaml"
 end

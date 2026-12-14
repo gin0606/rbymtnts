@@ -3,4 +3,13 @@ module Rbymtnts
 
   class Error < StandardError
   end
+
+  class ConfigError < Error
+  end
+
+  class BaselineError < Error
+  end
+
+  class ExecutionError < Error
+  end
 end

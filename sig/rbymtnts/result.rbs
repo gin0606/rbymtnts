@@ -1,0 +1,51 @@
+module Rbymtnts
+  class MutationResult
+    type status = :killed | :survived | :timeout
+    VALID_STATUSES: Array[status]
+
+    attr_reader mutation: Mutation
+    attr_reader status: status
+    attr_reader duration: Float
+
+    def initialize: (mutation: Mutation, status: status, duration: Float) -> void
+    def killed?: () -> bool
+    def survived?: () -> bool
+    def timeout?: () -> bool
+  end
+
+  class Summary
+    attr_reader total: Integer
+    attr_reader killed: Integer
+    attr_reader survived: Integer
+    attr_reader timeout: Integer
+    attr_reader ignored: Integer
+    attr_reader score: Float
+
+    def initialize: (
+      total: Integer,
+      killed: Integer,
+      survived: Integer,
+      timeout: Integer,
+      ignored: Integer,
+      score: Float
+    ) -> void
+  end
+
+  class RunResult
+    attr_reader results: Array[MutationResult]
+    attr_reader ignored_count: Integer
+    attr_reader baseline_duration: Float?
+    attr_reader timeout: Float?
+
+    def initialize: (
+      results: Array[MutationResult],
+      ?ignored_count: Integer,
+      ?baseline_duration: Float?,
+      ?timeout: Float?
+    ) -> void
+
+    def summary: () -> Summary
+    def unresolved_results: () -> Array[MutationResult]
+    def passed?: () -> bool
+  end
+end

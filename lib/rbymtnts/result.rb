@@ -1,0 +1,80 @@
+# frozen_string_literal: true
+
+module Rbymtnts
+  class MutationResult
+    VALID_STATUSES = %i[killed survived timeout].freeze
+
+    attr_reader :mutation, :status, :duration
+
+    def initialize(mutation:, status:, duration:)
+      unless VALID_STATUSES.include?(status)
+        raise ArgumentError, "Invalid mutation status: #{status.inspect}"
+      end
+
+      @mutation = mutation
+      @status = status
+      @duration = duration
+    end
+
+    def killed?
+      @status == :killed
+    end
+
+    def survived?
+      @status == :survived
+    end
+
+    def timeout?
+      @status == :timeout
+    end
+  end
+
+  class Summary
+    attr_reader :total, :killed, :survived, :timeout, :ignored, :score
+
+    def initialize(total:, killed:, survived:, timeout:, ignored:, score:)
+      @total = total
+      @killed = killed
+      @survived = survived
+      @timeout = timeout
+      @ignored = ignored
+      @score = score
+    end
+  end
+
+  class RunResult
+    attr_reader :results, :ignored_count, :baseline_duration, :timeout
+
+    def initialize(results:, ignored_count: 0, baseline_duration: nil, timeout: nil)
+      @results = results.dup.freeze
+      @ignored_count = ignored_count
+      @baseline_duration = baseline_duration
+      @timeout = timeout
+    end
+
+    def summary
+      killed = @results.count(&:killed?)
+      survived = @results.count(&:survived?)
+      timeout_count = @results.count(&:timeout?)
+      total = @results.size
+      score = total.zero? ? 100.0 : (killed.to_f / total * 100.0).round(2).to_f
+
+      Summary.new(
+        total: total,
+        killed: killed,
+        survived: survived,
+        timeout: timeout_count,
+        ignored: @ignored_count,
+        score: score
+      )
+    end
+
+    def unresolved_results
+      @results.select { |result| result.survived? || result.timeout? }
+    end
+
+    def passed?
+      unresolved_results.empty?
+    end
+  end
+end

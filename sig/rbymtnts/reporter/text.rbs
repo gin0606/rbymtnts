@@ -1,0 +1,14 @@
+module Rbymtnts
+  module Reporter
+    class Text
+      def format: (RunResult run_result) -> String
+      def format_list: (Array[Mutation] mutations) -> String
+
+      private
+
+      def format_unresolved: (MutationResult result) -> String
+      def format_summary: (Summary summary) -> String
+      def single_line: (String text) -> String
+    end
+  end
+end

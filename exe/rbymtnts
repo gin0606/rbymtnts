@@ -1,0 +1,15 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+begin
+  begin
+    require "rbymtnts"
+  rescue LoadError
+    require_relative "../lib/rbymtnts"
+  end
+
+  exit Rbymtnts::CLI.run(ARGV)
+rescue ScriptError, StandardError => e
+  warn "Error: #{e.message}"
+  exit 2
+end

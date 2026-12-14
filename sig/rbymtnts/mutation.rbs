@@ -1,0 +1,98 @@
+module Rbymtnts
+  class Mutation
+    attr_reader file_path: String
+    attr_reader mutator: String
+    attr_reader start_offset: Integer
+    attr_reader end_offset: Integer
+    attr_reader start_line: Integer
+    attr_reader end_line: Integer
+    attr_reader original: String
+    attr_reader replacement: String
+    attr_reader before_lines: Array[String]
+    attr_reader after_lines: Array[String]
+
+    def initialize: (
+      file_path: String,
+      mutator: String,
+      start_offset: Integer,
+      end_offset: Integer,
+      start_line: Integer,
+      end_line: Integer,
+      original: String,
+      replacement: String,
+      before_lines: Array[String],
+      after_lines: Array[String]
+    ) -> void
+
+    def self.replace_bytes: (String source_bytes, Integer start_offset, Integer end_offset, String replacement) -> String
+
+    def apply: (String source_bytes) -> String
+    def location_label: () -> String
+    def ==: (untyped other) -> bool
+    def eql?: (untyped other) -> bool
+    def hash: () -> Integer
+  end
+
+  module Mutators
+    interface _Mutator
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+    end
+
+    class Boolean
+      NAME: String
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+    end
+
+    class Conditional
+      NAME: String
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+
+      private
+
+      def candidates_for: (
+        Prism::Node predicate,
+        before_loc: Prism::Location?,
+        after_loc: Prism::Location?
+      ) -> Array[[Prism::Location, String]]
+      def contains_heredoc?: (Prism::Node root) -> bool
+      def heredoc_node?: (Prism::Node node) -> bool
+      def boolean_literal_value: (Prism::Node node) -> bool?
+    end
+  end
+
+  class Generator
+    PRISM_VERSION: String
+
+    @mutators: Array[Mutators::_Mutator]
+
+    def self.default_mutators: () -> Array[Mutators::_Mutator]
+
+    def initialize: (?mutators: Array[Mutators::_Mutator]) -> void
+    def generate: (String file_path, String source_bytes) -> Array[Mutation]
+
+    private
+
+    def visit: (Prism::Node root) { (Prism::Node) -> void } -> void
+    def build_mutation: (
+      String file_path,
+      String binary,
+      String mutator_name,
+      Prism::Location location,
+      String replacement,
+      Set[String] seen
+    ) -> Mutation?
+    def extract_diff_lines: (
+      String binary,
+      Integer start_offset,
+      Integer end_offset,
+      String replacement_bytes
+    ) -> [Array[String], Array[String]]
+    def split_display_lines: (String chunk) -> Array[String]
+    def utf8_display: (String bytes) -> String
+  end
+end

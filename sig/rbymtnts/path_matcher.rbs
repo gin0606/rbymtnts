@@ -1,0 +1,18 @@
+module Rbymtnts
+  class PathMatcher
+    BASE_FLAGS: Integer
+
+    @patterns: Array[String]
+    @flags: Integer
+
+    def self.normalize: (String pattern) -> String
+
+    def initialize: (Array[String] patterns, ?dotmatch: bool) -> void
+    def match?: (String rel_path, ?directory: bool) -> bool
+    def match_path_or_ancestor?: (String rel_path) -> bool
+
+    private
+
+    def match_pattern?: (String pattern, String rel_path, directory: bool) -> bool
+  end
+end

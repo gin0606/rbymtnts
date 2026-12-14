@@ -1,0 +1,150 @@
+# frozen_string_literal: true
+
+require "yaml"
+
+module Rbymtnts
+  class Config
+    DEFAULT_CONFIG_FILE = ".rbymtnts.yml"
+    DEFAULT_JOBS = 1
+    DEFAULT_COPY_EXCLUDE = %w[.git tmp log node_modules .bundle vendor/bundle .axon].freeze
+    ALLOWED_KEYS = %w[test_command paths exclude jobs timeout copy_exclude].freeze
+
+    attr_reader :test_command, :paths, :exclude, :jobs, :timeout, :copy_exclude, :list
+
+    def self.default_paths(root)
+      %w[lib app].filter_map do |dir|
+        "#{dir}/**/*.rb" if File.directory?(File.join(root, dir))
+      end
+    end
+
+    def self.load(root: Dir.pwd, config_path: nil, test_command: nil, paths: nil, timeout: nil, list: false)
+      data = load_yaml(root: root, config_path: config_path)
+
+      resolved_test_command = test_command.nil? ? data["test_command"] : test_command
+      resolved_paths = resolve_paths(data, paths, root: root)
+      exclude = validate_string_array(data["exclude"], "exclude", default: [])
+      jobs = data.key?("jobs") ? data["jobs"] : DEFAULT_JOBS
+      resolved_timeout = timeout.nil? ? data["timeout"] : timeout
+      user_copy_exclude = validate_string_array(data["copy_exclude"], "copy_exclude", default: [])
+      copy_exclude = (DEFAULT_COPY_EXCLUDE + user_copy_exclude).uniq
+
+      new(
+        test_command: resolved_test_command,
+        paths: resolved_paths,
+        exclude: exclude,
+        jobs: jobs,
+        timeout: resolved_timeout,
+        copy_exclude: copy_exclude,
+        list: list
+      )
+    end
+
+    def self.validate_test_command(value, list:)
+      if value.nil?
+        return nil if list
+        raise ConfigError, "test_command is required (configure test_command in #{DEFAULT_CONFIG_FILE} or pass --test-command)"
+      end
+
+      unless value.is_a?(String) && !value.strip.empty?
+        raise ConfigError, "test_command must be a non-empty string"
+      end
+
+      value.dup.freeze
+    end
+
+    def self.validate_timeout(value)
+      return nil if value.nil?
+
+      if (value.is_a?(Integer) || value.is_a?(Float)) && value.to_f.finite? && value > 0
+        return value.to_f
+      end
+
+      raise ConfigError, "timeout must be a positive number"
+    end
+
+    def self.validate_jobs(value)
+      unless value.is_a?(Integer) && value >= 1
+        raise ConfigError, "jobs must be an integer >= 1"
+      end
+
+      value
+    end
+
+    def self.validate_string_array(value, name, default: nil)
+      return default.map { |item| item.dup.freeze }.freeze if value.nil? && !default.nil?
+
+      unless value.is_a?(Array) && value.all? { |item| item.is_a?(String) && !item.strip.empty? }
+        raise ConfigError, "#{name} must be an array of non-empty strings"
+      end
+
+      value.map { |item| item.dup.freeze }.freeze
+    end
+
+    def self.load_yaml(root:, config_path:)
+      explicit = !config_path.nil?
+      resolved = config_path ? File.expand_path(config_path, root) : File.join(root, DEFAULT_CONFIG_FILE)
+
+      unless File.exist?(resolved) || File.symlink?(resolved)
+        raise ConfigError, "Config file not found: #{config_path}" if explicit
+        return {}
+      end
+
+      unless File.file?(resolved)
+        raise ConfigError, "Config path is not a regular file: #{resolved}"
+      end
+
+      raw = YAML.safe_load_file(resolved)
+      return {} if raw.nil?
+
+      unless raw.is_a?(Hash)
+        raise ConfigError, "Config file must contain a YAML mapping: #{resolved}"
+      end
+
+      validate_keys(raw)
+      raw
+    rescue Psych::Exception, SystemCallError, IOError, ArgumentError => e
+      raise ConfigError, "Failed to load config file #{resolved || config_path}: #{e.message}"
+    end
+    private_class_method :load_yaml
+
+    def self.validate_keys(raw)
+      unknown = raw.keys.reject { |key| key.is_a?(String) && ALLOWED_KEYS.include?(key) }
+      return if unknown.empty?
+
+      formatted = unknown.map(&:to_s).sort.join(", ")
+      raise ConfigError, "Unknown configuration key(s): #{formatted}"
+    end
+    private_class_method :validate_keys
+
+    def self.resolve_paths(data, override_paths, root:)
+      if override_paths && !override_paths.empty?
+        return override_paths
+      end
+
+      if data.key?("paths")
+        return data["paths"]
+      end
+
+      default_paths(root)
+    end
+    private_class_method :resolve_paths
+
+    def initialize(test_command:, paths:, exclude:, jobs:, timeout:, copy_exclude:, list: false)
+      unless list == true || list == false
+        raise ConfigError, "list must be a boolean"
+      end
+
+      @list = list
+      @test_command = self.class.validate_test_command(test_command, list: list)
+      @paths = self.class.validate_string_array(paths, "paths")
+      @exclude = self.class.validate_string_array(exclude, "exclude")
+      @jobs = self.class.validate_jobs(jobs)
+      @timeout = self.class.validate_timeout(timeout)
+      @copy_exclude = self.class.validate_string_array(copy_exclude, "copy_exclude")
+    end
+
+    def list?
+      @list
+    end
+  end
+end

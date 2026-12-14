@@ -19,10 +19,13 @@ Gem::Specification.new do |spec|
   spec.metadata["changelog_uri"] = "#{spec.homepage}/blob/main/CHANGELOG.md"
   spec.metadata["rubygems_mfa_required"] = "true"
 
-  spec.files = IO.popen(%w[git ls-files -z], chdir: __dir__, err: IO::NULL) do |ls|
-    ls.readlines("\x0", chomp: true).select do |f|
-      f.start_with?("lib/", "sig/", "exe/") || %w[README.md LICENSE.txt CHANGELOG.md].include?(f)
-    end
+  spec.files = Dir.chdir(__dir__) do
+    (
+      Dir.glob("lib/**/*.rb") +
+      Dir.glob("sig/**/*.rbs") +
+      Dir.glob("exe/*") +
+      %w[README.md LICENSE.txt CHANGELOG.md]
+    ).select { |f| File.file?(f) }.uniq.sort
   end
   spec.bindir = "exe"
   spec.executables = spec.files.grep(%r{\Aexe/}) { |f| File.basename(f) }

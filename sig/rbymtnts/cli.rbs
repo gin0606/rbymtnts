@@ -1,0 +1,45 @@
+module Rbymtnts
+  class CLI
+    EXIT_OK: Integer
+    EXIT_UNRESOLVED: Integer
+    EXIT_ERROR: Integer
+
+    interface _Output
+      def write: (*_ToS) -> Integer
+      def puts: (*untyped) -> nil
+    end
+
+    class Options
+      attr_reader config_path: String?
+      attr_reader test_command: String?
+      attr_reader timeout: Float?
+      attr_reader list: bool
+      attr_reader paths: Array[String]
+      attr_reader early_output: String?
+
+      def initialize: (
+        config_path: String?,
+        test_command: String?,
+        timeout: Float?,
+        list: bool,
+        paths: Array[String],
+        early_output: String?
+      ) -> void
+    end
+
+    @stdout: _Output
+    @stderr: _Output
+    @root: String
+
+    def self.run: (Array[String] argv, ?stdout: _Output, ?stderr: _Output, ?root: String) -> Integer
+
+    def initialize: (?stdout: _Output, ?stderr: _Output, ?root: String) -> void
+    def run: (Array[String] argv) -> Integer
+
+    private
+
+    def execute: (Config config) -> Integer
+    def parse_options: (Array[String] argv) -> Options
+    def parse_timeout: (String value) -> Float
+  end
+end

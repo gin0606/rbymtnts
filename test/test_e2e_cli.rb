@@ -1,0 +1,301 @@
+# frozen_string_literal: true
+
+require "test_helper"
+require "open3"
+require "rbconfig"
+require "stringio"
+require "tmpdir"
+require "fileutils"
+
+class TestE2ECLI < Minitest::Test
+  REPO_ROOT = File.expand_path("..", __dir__)
+  EXE_PATH = File.join(REPO_ROOT, "exe/rbymtnts")
+
+  def test_all_killed_exits_0_and_leaves_source_tree_untouched
+    with_sample_project do |dir|
+      before = snapshot_tree(dir)
+      stdout, stderr, status = run_cli([], chdir: dir)
+      after = snapshot_tree(dir)
+
+      assert_equal 0, status.exitstatus, "stderr: #{stderr}\nstdout: #{stdout}"
+      assert_equal "", stderr
+      assert_includes stdout, "Summary: total=4 killed=4 survived=0 timeout=0 ignored=0 score=100.00%"
+      assert_equal before, after, "Original working tree must not be modified"
+    end
+  end
+
+  def test_survived_mutant_exits_1_with_diff_text_output
+    with_sample_project(include_untested_flag: true) do |dir|
+      before = snapshot_tree(dir)
+      stdout, stderr, status = run_cli([], chdir: dir)
+      after = snapshot_tree(dir)
+
+      assert_equal 1, status.exitstatus, "stderr: #{stderr}\nstdout: #{stdout}"
+      assert_equal "", stderr
+      assert_includes stdout, "SURVIVED [boolean] lib/sample.rb:"
+      assert_includes stdout, "  -  true"
+      assert_includes stdout, "  +  false"
+      assert_includes stdout, "survived=1"
+      assert_equal before, after
+    end
+  end
+
+  def test_timeout_mutant_exits_1_and_respects_cli_timeout_override
+    Dir.mktmpdir do |dir|
+      write_file(dir, "lib/looper.rb", <<~RUBY)
+        class Looper
+          def self.run(flag, delay)
+            if flag
+              sleep delay
+              :waited
+            else
+              :skipped
+            end
+          end
+        end
+      RUBY
+      write_file(dir, "test/looper_test.rb", <<~RUBY)
+        require "minitest/autorun"
+        require "looper"
+
+        class LooperTest < Minitest::Test
+          def test_waited
+            assert_equal :waited, Looper.run(true, 0.0)
+          end
+
+          def test_skipped
+            assert_equal :skipped, Looper.run(false, 4.0)
+          end
+        end
+      RUBY
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        test_command: "#{RbConfig.ruby} -Ilib:test test/looper_test.rb"
+        timeout: 30
+      YAML
+
+      stdout, stderr, status = run_cli(["--timeout", "2.0"], chdir: dir)
+
+      assert_equal 1, status.exitstatus, "stderr: #{stderr}\nstdout: #{stdout}"
+      assert_equal "", stderr
+      assert_includes stdout, "TIMEOUT [conditional] lib/looper.rb:3"
+      assert_includes stdout, "  -    if flag"
+      assert_includes stdout, "  +    if true"
+      assert_includes stdout, "Summary: total=2 killed=1 survived=0 timeout=1 ignored=0 score=50.00%"
+    end
+  end
+
+  def test_baseline_failure_exits_2
+    with_sample_project(failing_baseline: true) do |dir|
+      stdout, stderr, status = run_cli([], chdir: dir)
+
+      assert_equal 2, status.exitstatus
+      assert_equal "", stdout
+      assert_match(/Baseline test command failed/, stderr)
+    end
+  end
+
+  def test_config_and_argument_errors_exit_2
+    Dir.mktmpdir do |dir|
+      _out, err, status = run_cli([], chdir: dir)
+      assert_equal 2, status.exitstatus
+      assert_match(/test_command/, err)
+
+      _out, err, status = run_cli(["--unknown-flag"], chdir: dir)
+      assert_equal 2, status.exitstatus
+      assert_match(/invalid option/, err)
+
+      _out, err, status = run_cli(["--timeout", "abc"], chdir: dir)
+      assert_equal 2, status.exitstatus
+      assert_match(/timeout/, err)
+
+      write_file(dir, ".rbymtnts.yml", "test_command: ok\nunknown_key: 1\n")
+      _out, err, status = run_cli([], chdir: dir)
+      assert_equal 2, status.exitstatus
+      assert_match(/unknown_key/, err)
+
+      File.delete(File.join(dir, ".rbymtnts.yml"))
+
+      # Nonexistent executable triggers SystemCallError (Errno::ENOENT) -> exit 2
+      write_file(dir, "lib/sample.rb", "true\n")
+      out, err, status = run_cli(["--test-command", "/nonexistent_rbymtnts_bin_xyz", "lib/sample.rb"], chdir: dir)
+      assert_equal 2, status.exitstatus
+      assert_equal "", out
+      assert_match(/Error:/, err)
+
+      # Invalid ~user in -c surfaces config_path in ConfigError -> exit 2
+      out, err, status = run_cli(["-c", "~nonexistent_rbymtnts_user_xyz/config.yml"], chdir: dir)
+      assert_equal 2, status.exitstatus
+      assert_equal "", out
+      assert_match(/~nonexistent_rbymtnts_user_xyz\/config\.yml/, err)
+
+      # Unwrapped ArgumentError from FileFinder reaches CLI#run rescue -> exit 2 (direct API & exe)
+      out_io = StringIO.new
+      err_io = StringIO.new
+      direct_exit = Rbymtnts::CLI.run(
+        ["--list", "~nonexistent_rbymtnts_user_xyz/a.rb"],
+        stdout: out_io,
+        stderr: err_io,
+        root: dir
+      )
+      assert_equal 2, direct_exit
+      assert_equal "", out_io.string
+      assert_match(/Error:/, err_io.string)
+
+      out, err, status = run_cli(["--list", "~nonexistent_rbymtnts_user_xyz/a.rb"], chdir: dir)
+      assert_equal 2, status.exitstatus
+      assert_equal "", out
+      assert_match(/Error:/, err)
+
+      # ScriptError (e.g. SyntaxError during boot require) exits 2 via exe/rbymtnts
+      broken_lib = File.join(dir, "broken_lib")
+      write_file(broken_lib, "rbymtnts.rb", "def broken(\n")
+      out, err, status = Open3.capture3(RbConfig.ruby, "-I#{broken_lib}", EXE_PATH, "--version", chdir: dir)
+      assert_equal 2, status.exitstatus
+      assert_equal "", out
+      assert_match(/Error:/, err)
+
+      # Syntax error in target Ruby file -> exit 2
+      write_file(dir, "lib/broken.rb", "if true\n")
+      out, err, status = run_cli(["--list", "lib/broken.rb"], chdir: dir)
+      assert_equal 2, status.exitstatus
+      assert_equal "", out
+      assert_match(%r{Failed to parse lib/broken\.rb}, err)
+    end
+  end
+
+  def test_list_outputs_mutations_without_running_tests_or_requiring_test_command
+    Dir.mktmpdir do |dir|
+      marker = File.join(dir, "test_ran.marker")
+      write_file(dir, "lib/sample.rb", "def ok\n  true\nend\n")
+      stdout, stderr, status = run_cli(["--list"], chdir: dir)
+
+      assert_equal 0, status.exitstatus, "stderr: #{stderr}"
+      assert_equal "", stderr
+      assert_includes stdout, "lib/sample.rb:2 [boolean] true -> false"
+      assert_includes stdout, "Total: 1 mutations"
+
+      stdout2, stderr2, status2 = run_cli(
+        ["--list", "--test-command", "#{RbConfig.ruby} -e 'File.write(#{marker.inspect}, \"ran\")'"],
+        chdir: dir
+      )
+      assert_equal 0, status2.exitstatus, "stderr: #{stderr2}"
+      assert_includes stdout2, "Total: 1 mutations"
+      refute File.exist?(marker), "--list must not run test_command"
+    end
+  end
+
+  def test_help_and_version_options
+    Dir.mktmpdir do |dir|
+      out_help, err_help, status_help = run_cli(["--help"], chdir: dir)
+      assert_equal 0, status_help.exitstatus
+      assert_equal "", err_help
+      assert_includes out_help, "Usage: rbymtnts"
+      assert_includes out_help, "--test-command"
+
+      out_ver, err_ver, status_ver = run_cli(["--version"], chdir: dir)
+      assert_equal 0, status_ver.exitstatus
+      assert_equal "", err_ver
+      assert_equal "rbymtnts #{Rbymtnts::VERSION}\n", out_ver
+    end
+  end
+
+  def test_cli_overrides_config_path_test_command_paths_and_exclude
+    with_sample_project do |dir|
+      write_file(dir, "lib/untested.rb", "def extra\n  true\nend\n")
+      write_file(dir, "custom.yml", <<~YAML)
+        test_command: "false"
+        exclude:
+          - lib/untested.rb
+      YAML
+
+      # Override broken test_command in custom.yml via --test-command; exclude hides lib/untested.rb
+      test_cmd = "#{RbConfig.ruby} -Ilib:test test/sample_test.rb"
+      stdout, stderr, status = run_cli(
+        ["-c", "custom.yml", "--test-command", test_cmd, "--timeout", "10"],
+        chdir: dir
+      )
+      assert_equal 0, status.exitstatus, "stderr: #{stderr}\nstdout: #{stdout}"
+      assert_includes stdout, "Summary: total=4 killed=4 survived=0 timeout=0 ignored=0 score=100.00%"
+
+      # Positional [PATH ...] targets only lib/untested.rb (which survives when not excluded)
+      stdout2, stderr2, status2 = run_cli(
+        ["--test-command", test_cmd, "lib/untested.rb"],
+        chdir: dir
+      )
+      assert_equal 1, status2.exitstatus, "stderr: #{stderr2}\nstdout: #{stdout2}"
+      assert_includes stdout2, "SURVIVED [boolean] lib/untested.rb:2"
+      assert_includes stdout2, "Summary: total=1 killed=0 survived=1 timeout=0 ignored=0 score=0.00%"
+    end
+  end
+
+  private
+
+  def run_cli(args, chdir:)
+    Open3.capture3(RbConfig.ruby, EXE_PATH, *args, chdir: chdir)
+  end
+
+  def with_sample_project(include_untested_flag: false, failing_baseline: false)
+    Dir.mktmpdir do |dir|
+      extra_method = if include_untested_flag
+        <<~RUBY
+
+          def self.untested_flag
+            true
+          end
+        RUBY
+      else
+        ""
+      end
+
+      write_file(dir, "lib/sample.rb", <<~RUBY)
+        class Sample
+          def self.classify(flag)
+            if flag
+              true
+            else
+              false
+            end
+          end
+        #{extra_method}end
+      RUBY
+
+      write_file(dir, "test/sample_test.rb", <<~RUBY)
+        require "minitest/autorun"
+        require "sample"
+
+        class SampleTest < Minitest::Test
+          def test_classify_true
+            assert_equal true, Sample.classify(true)
+          end
+
+          def test_classify_false
+            assert_equal false, Sample.classify(false)
+          end
+          #{"def test_broken; flunk 'baseline broken'; end" if failing_baseline}
+        end
+      RUBY
+
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        test_command: "#{RbConfig.ruby} -Ilib:test test/sample_test.rb"
+      YAML
+
+      yield dir
+    end
+  end
+
+  def write_file(root, rel_path, content)
+    full = File.join(root, rel_path)
+    FileUtils.mkdir_p(File.dirname(full))
+    File.write(full, content)
+  end
+
+  def snapshot_tree(root)
+    Dir.glob("**/*", File::FNM_DOTMATCH, base: root)
+      .reject { |entry| entry.end_with?("/.", "/..") || entry == "." || entry == ".." }
+      .sort
+      .each_with_object({}) do |rel, map|
+        full = File.join(root, rel)
+        map[rel] = File.directory?(full) ? :dir : File.binread(full)
+      end
+  end
+end

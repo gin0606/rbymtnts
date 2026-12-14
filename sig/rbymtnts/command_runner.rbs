@@ -1,0 +1,48 @@
+module Rbymtnts
+  class CommandRunner
+    DEFAULT_KILL_GRACE: Float
+    POLL_INTERVAL: Float
+
+    class Result
+      attr_reader exit_status: Integer?
+      attr_reader termsig: Integer?
+      attr_reader timed_out: bool
+      attr_reader duration: Float
+      attr_reader stdout: String
+      attr_reader stderr: String
+
+      def initialize: (
+        exit_status: Integer?,
+        timed_out: bool,
+        duration: Float,
+        stdout: String,
+        stderr: String,
+        ?termsig: Integer?
+      ) -> void
+
+      def timed_out?: () -> bool
+      def success?: () -> bool
+    end
+
+    @kill_grace: Float
+
+    def initialize: (?kill_grace: Float | Integer) -> void
+    def run: (String command, chdir: String, ?timeout: Float?, ?env: Hash[String, String?]) -> Result
+
+    private
+
+    def execute: (
+      String command,
+      chdir: String,
+      timeout: Float?,
+      env: Hash[String, String?],
+      out_file: File,
+      err_file: File
+    ) -> Result
+    def terminate_process_group: (Integer pid, Process::Waiter wait_thread) -> void
+    def signal_group: (String signal, Integer pid) -> void
+    def group_alive?: (Integer pid) -> bool
+    def monotonic_time: () -> Float
+    def read_tempfile: (File file) -> String
+  end
+end
