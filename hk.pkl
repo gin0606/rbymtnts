@@ -1,0 +1,22 @@
+amends "hk:/Config.pkl"
+
+// Run the checks of `bundle exec rake` on every commit. The steps have no
+// glob because files such as the Rakefile, Steepfile and gemspec also change
+// their results.
+hooks {
+  ["pre-commit"] {
+    // Check what is staged, not the working tree.
+    stash = "git"
+    steps {
+      ["test"] {
+        check = "bundle exec rake test"
+      }
+      ["standard"] {
+        check = "bundle exec rake standard"
+      }
+      ["steep"] {
+        check = "bundle exec rake steep"
+      }
+    }
+  }
+}
