@@ -5,4 +5,3 @@ set -vx
 
 bundle install
 bundle exec rbs collection install --frozen
-hk install

@@ -1,0 +1,5 @@
+[tools]
+hk = "2.16.0"
+
+[hooks]
+postinstall = "hk install --mise"

@@ -4,10 +4,11 @@ Mutation testing for Ruby. Under early development; not usable yet.
 
 ## Development
 
-Requires Ruby 3.3 or later and [hk](https://hk.jdx.dev/). The versions used for development are pinned in `.tool-versions`.
+Requires Ruby 3.3 or later and [mise](https://mise.jdx.dev/). The Ruby version used for development is pinned in `.tool-versions`.
 
 ```bash
-bin/setup          # install gems and RBS signatures of dependencies, and the Git hooks
+mise install       # install Ruby and hk, and the Git hooks
+bin/setup          # install gems and RBS signatures of dependencies
 bundle exec rake   # run tests, Standard and Steep
 ```
 
