@@ -1,0 +1,6 @@
+module Rbymtnts
+  VERSION: String
+
+  class Error < StandardError
+  end
+end

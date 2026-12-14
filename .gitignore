@@ -1,0 +1,7 @@
+/.bundle/
+/pkg/
+/tmp/
+/coverage/
+/doc/
+/.yardoc/
+/.gem_rbs_collection/

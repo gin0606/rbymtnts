@@ -1,0 +1,21 @@
+sources:
+  - type: git
+    name: ruby/gem_rbs_collection
+    remote: https://github.com/ruby/gem_rbs_collection.git
+    revision: main
+    repo_dir: gems
+
+path: .gem_rbs_collection
+
+gems:
+  # Development-only gems that lib/ never requires.
+  - name: steep
+    ignore: true
+  - name: standard
+    ignore: true
+  - name: minitest
+    ignore: true
+  - name: rake
+    ignore: true
+  - name: irb
+    ignore: true
