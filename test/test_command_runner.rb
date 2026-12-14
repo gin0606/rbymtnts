@@ -9,7 +9,7 @@ class TestCommandRunner < Minitest::Test
 
   def test_runs_successful_and_failing_commands_in_chdir
     Dir.mktmpdir do |dir|
-      runner = Rbymtnts::CommandRunner.new
+      runner = Rbymtnts::CommandRunner.new(kill_grace: 2.0)
 
       ok = runner.run("#{RbConfig.ruby} -e 'puts Dir.pwd; warn \"err\"'", chdir: dir, timeout: nil)
       assert_predicate ok, :success?
@@ -18,6 +18,7 @@ class TestCommandRunner < Minitest::Test
       assert_equal File.realpath(dir), File.realpath(ok.stdout.strip)
       assert_equal "err", ok.stderr.strip
       assert_operator ok.duration, :>=, 0.0
+      assert_operator ok.duration, :<, 1.5, "Fast exit must not wait kill_grace"
 
       fail_res = runner.run("#{RbConfig.ruby} -e 'exit 7'", chdir: dir, timeout: 5.0)
       refute_predicate fail_res, :success?
@@ -81,7 +82,7 @@ class TestCommandRunner < Minitest::Test
       pid_file = File.join(dir, "grandchild.pid")
       term_file = File.join(dir, "got_term.flag")
       script = File.join(dir, "spawn_stubborn.rb")
-      child_code = "trap('TERM') { File.write(#{term_file.inspect}, 'TERM') }; File.write(#{pid_file.inspect}, Process.pid.to_s); sleep 30"
+      child_code = "trap('TERM') { File.write(#{term_file.inspect}, 'TERM') }; File.write(#{pid_file.inspect}, Process.pid.to_s); sleep 4"
       File.write(script, <<~RUBY)
         trap("TERM") {}
         child = Process.spawn(#{RbConfig.ruby.inspect}, "-e", #{child_code.inspect})
@@ -93,6 +94,7 @@ class TestCommandRunner < Minitest::Test
 
       assert_predicate result, :timed_out?
       refute_predicate result, :success?
+      assert_operator result.duration, :<, 2.5, "Stubborn grandchild must be terminated via SIGKILL, not natural sleep exit"
       assert File.file?(pid_file), "Expected grandchild to have started before timeout"
 
       grandchild_pid = Integer(File.read(pid_file).strip)
@@ -128,7 +130,7 @@ class TestCommandRunner < Minitest::Test
   def test_timeout_stops_sigterm_responsive_process_before_full_grace
     Dir.mktmpdir do |dir|
       runner = Rbymtnts::CommandRunner.new(kill_grace: 2.0)
-      result = runner.run("#{RbConfig.ruby} -e 'sleep 30'", chdir: dir, timeout: 0.15)
+      result = runner.run("#{RbConfig.ruby} -e 'sleep 4'", chdir: dir, timeout: 0.15)
 
       assert_predicate result, :timed_out?
       refute_predicate result, :success?
@@ -161,7 +163,7 @@ class TestCommandRunner < Minitest::Test
     Dir.mktmpdir do |dir|
       pid_file = File.join(dir, "orphan.pid")
       script = File.join(dir, "spawn_orphan.rb")
-      child_code = "File.write(#{pid_file.inspect}, Process.pid.to_s); sleep 30"
+      child_code = "trap('TERM') {}; File.write(#{pid_file.inspect}, Process.pid.to_s); sleep 4"
       File.write(script, <<~RUBY)
         child = Process.spawn(#{RbConfig.ruby.inspect}, "-e", #{child_code.inspect})
         Process.detach(child)
@@ -177,6 +179,8 @@ class TestCommandRunner < Minitest::Test
 
       grandchild_pid = Integer(File.read(pid_file).strip)
       begin
+        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 0.5
+        sleep 0.02 while process_alive?(grandchild_pid) && Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
         refute process_alive?(grandchild_pid), "Lingering grandchild #{grandchild_pid} must be terminated on exit"
       ensure
         begin
@@ -200,7 +204,7 @@ class TestCommandRunner < Minitest::Test
           exit 0
         end
         File.write(#{ready_file.inspect}, Process.pid.to_s)
-        sleep 30
+        sleep 4
       RUBY
       File.write(script, <<~RUBY)
         child = Process.spawn(#{RbConfig.ruby.inspect}, "-e", #{child_code.inspect})
@@ -220,12 +224,12 @@ class TestCommandRunner < Minitest::Test
   def test_cancel_terminates_active_process_groups_and_reset_allows_reuse
     Dir.mktmpdir do |dir|
       pid_files = [File.join(dir, "p1.pid"), File.join(dir, "p2.pid")]
-      runner = Rbymtnts::CommandRunner.new(kill_grace: 0.15)
+      runner = Rbymtnts::CommandRunner.new(kill_grace: 0.30)
 
       threads = pid_files.map do |pf|
         Thread.new do
           runner.run(
-            "#{RbConfig.ruby} -e 'trap(\"TERM\") {}; File.write(#{"#{pf}.tmp".inspect}, Process.pid.to_s); File.rename(#{"#{pf}.tmp".inspect}, #{pf.inspect}); sleep 30'",
+            "#{RbConfig.ruby} -e 'trap(\"TERM\") {}; File.write(#{"#{pf}.tmp".inspect}, Process.pid.to_s); File.rename(#{"#{pf}.tmp".inspect}, #{pf.inspect}); sleep 4'",
             chdir: dir,
             timeout: 10.0
           )
@@ -239,9 +243,12 @@ class TestCommandRunner < Minitest::Test
       assert pid_files.all? { |pf| File.file?(pf) }, "Expected both child processes to start"
 
       pids = pid_files.map { |pf| Integer(File.read(pf).strip) }
+      cancel_started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       runner.cancel(signal_name: "TERM")
+      cancel_elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - cancel_started
       results = threads.map(&:value)
 
+      assert_operator cancel_elapsed, :<, 0.52, "Cancelling 2 stubborn processes must share kill_grace in parallel"
       assert_predicate runner, :cancelled?
       results.each do |res|
         assert_instance_of Rbymtnts::InterruptedError, res
@@ -274,7 +281,7 @@ class TestCommandRunner < Minitest::Test
 
       thread = Thread.new do
         runner.run(
-          "#{RbConfig.ruby} -e 'trap(\"TERM\") {}; File.write(#{"#{pid_file}.tmp".inspect}, Process.pid.to_s); File.rename(#{"#{pid_file}.tmp".inspect}, #{pid_file.inspect}); sleep 30'",
+          "#{RbConfig.ruby} -e 'trap(\"TERM\") {}; File.write(#{"#{pid_file}.tmp".inspect}, Process.pid.to_s); File.rename(#{"#{pid_file}.tmp".inspect}, #{pid_file.inspect}); sleep 4'",
           chdir: dir,
           timeout: 10.0
         )
@@ -298,6 +305,92 @@ class TestCommandRunner < Minitest::Test
       assert_equal "INT", res.signal_name
       assert_operator elapsed, :<, 2.0, "Second force cancel should bypass 5s kill_grace"
       refute process_alive?(Integer(File.read(pid_file).strip))
+    end
+  end
+
+  def test_default_cancel_allows_graceful_sigterm_cleanup_across_mixed_processes
+    Dir.mktmpdir do |dir|
+      fast_ready = File.join(dir, "fast.ready")
+      slow_ready = File.join(dir, "slow.ready")
+      slow_cleaned = File.join(dir, "slow.cleaned")
+      runner = Rbymtnts::CommandRunner.new(kill_grace: 0.5)
+
+      fast_thread = Thread.new do
+        runner.run(
+          "#{RbConfig.ruby} -e 'File.write(#{fast_ready.inspect}, Process.pid.to_s); sleep 4'",
+          chdir: dir,
+          timeout: 5.0
+        )
+      rescue Rbymtnts::InterruptedError => e
+        e
+      end
+
+      slow_code = <<~RUBY
+        trap("TERM") do
+          sleep 0.1
+          File.write(#{slow_cleaned.inspect}, "cleaned")
+          exit 0
+        end
+        File.write(#{slow_ready.inspect}, Process.pid.to_s)
+        sleep 4
+      RUBY
+      slow_script = File.join(dir, "slow.rb")
+      File.write(slow_script, slow_code)
+      slow_thread = Thread.new do
+        runner.run("#{RbConfig.ruby} #{slow_script}", chdir: dir, timeout: 5.0)
+      rescue Rbymtnts::InterruptedError => e
+        e
+      end
+
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5.0
+      sleep 0.02 until (File.file?(fast_ready) && File.file?(slow_ready)) || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+      assert File.file?(fast_ready) && File.file?(slow_ready)
+
+      runner.cancel
+      assert_instance_of Rbymtnts::InterruptedError, fast_thread.value
+      assert_instance_of Rbymtnts::InterruptedError, slow_thread.value
+      assert File.file?(slow_cleaned), "Default cancel must send SIGTERM and wait for all groups during kill_grace"
+      assert_equal "cleaned", File.read(slow_cleaned)
+
+      # After force cancel + reset_cancellation, graceful cancel on 2 processes must still wait kill_grace in wait_for_groups_exit
+      runner.cancel(signal_name: "INT", force: true)
+      runner.reset_cancellation
+      reused_fast_ready = File.join(dir, "reused_fast.ready")
+      reused_ready = File.join(dir, "reused.ready")
+      reused_cleaned = File.join(dir, "reused.cleaned")
+      reused_script = File.join(dir, "reused.rb")
+      File.write(reused_script, <<~RUBY)
+        trap("TERM") do
+          sleep 0.1
+          File.write(#{reused_cleaned.inspect}, "reused_cleaned")
+          exit 0
+        end
+        File.write(#{reused_ready.inspect}, Process.pid.to_s)
+        sleep 4
+      RUBY
+      reused_fast_thread = Thread.new do
+        runner.run(
+          "#{RbConfig.ruby} -e 'File.write(#{reused_fast_ready.inspect}, Process.pid.to_s); sleep 4'",
+          chdir: dir,
+          timeout: 5.0
+        )
+      rescue Rbymtnts::InterruptedError => e
+        e
+      end
+      reused_thread = Thread.new do
+        runner.run("#{RbConfig.ruby} #{reused_script}", chdir: dir, timeout: 5.0)
+      rescue Rbymtnts::InterruptedError => e
+        e
+      end
+      deadline2 = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5.0
+      sleep 0.02 until (File.file?(reused_fast_ready) && File.file?(reused_ready)) || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline2
+      assert File.file?(reused_fast_ready) && File.file?(reused_ready)
+
+      runner.cancel(signal_name: "TERM", force: false)
+      assert_instance_of Rbymtnts::InterruptedError, reused_fast_thread.value
+      assert_instance_of Rbymtnts::InterruptedError, reused_thread.value
+      assert File.file?(reused_cleaned), "reset_cancellation must clear @force_kill so subsequent cancel respects kill_grace"
+      assert_equal "reused_cleaned", File.read(reused_cleaned)
     end
   end
 

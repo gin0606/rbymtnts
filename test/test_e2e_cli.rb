@@ -1125,6 +1125,248 @@ class TestE2ECLI < Minitest::Test
     end
   end
 
+  def test_combined_base_json_ignores_and_parallel_jobs_with_env_isolation
+    with_clean_git_env do
+      Dir.mktmpdir do |parent|
+        dir = File.join(parent, "project")
+        tmp_root = File.join(parent, "tmpdir")
+        barrier_dir = File.join(parent, "barrier")
+        log_file = File.join(parent, "invocations.log")
+        FileUtils.mkdir_p([dir, tmp_root, barrier_dir])
+
+        init_git_repo(dir)
+
+        write_file(dir, "lib/main_only.rb", <<~RUBY)
+          class MainOnly
+            def self.flag
+              true
+            end
+          end
+        RUBY
+
+        write_file(dir, "lib/combined.rb", <<~RUBY)
+          class Combined
+            def self.unchanged_untested
+              true
+            end
+
+            def self.committed_work(x)
+              x + 1
+            end
+
+            def self.ignored_by_config
+              true
+            end
+
+            def self.ignored_by_comment
+              true
+            end
+
+            def self.uncommitted_work(flag)
+              flag ? 10 : 20
+            end
+          end
+        RUBY
+
+        write_file(dir, "test/combined_test.rb", <<~RUBY)
+          require "minitest/autorun"
+          require "combined"
+          require "untracked_feature"
+
+          worker = ENV["RBYMTNTS_WORKER"]
+          test_env = ENV.key?("TEST_ENV_NUMBER") ? ENV["TEST_ENV_NUMBER"] : "<UNSET>"
+          mutated =
+            (Combined.committed_work(3) != 5) ||
+            (Combined.uncommitted_work(true) != 100) ||
+            (Combined.uncommitted_work(false) != 200) ||
+            (UntrackedFeature.active? != true)
+          overlap = false
+
+          if mutated
+            active_file = File.join(#{barrier_dir.inspect}, "active-\#{worker}")
+            File.write(active_file, Process.pid.to_s)
+            begin
+              deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 3.0
+              while Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
+                if File.file?(File.join(#{barrier_dir.inspect}, "active-1")) &&
+                   File.file?(File.join(#{barrier_dir.inspect}, "active-2"))
+                  overlap = true
+                  break
+                end
+                sleep 0.01
+              end
+            ensure
+              FileUtils.rm_f(active_file)
+            end
+          end
+
+          File.open(#{log_file.inspect}, "a") do |f|
+            f.flock(File::LOCK_EX)
+            f.puts([mutated ? "mutant" : "baseline", worker, test_env, Dir.pwd, overlap].join("|"))
+          end
+
+          class CombinedTest < Minitest::Test
+            def test_active_changes
+              assert_equal 5, Combined.committed_work(3)
+              assert_equal 100, Combined.uncommitted_work(true)
+              assert_equal 200, Combined.uncommitted_work(false)
+              assert_equal true, UntrackedFeature.active?
+            end
+          end
+        RUBY
+
+        test_cmd = "#{RbConfig.ruby} -Ilib:test test/combined_test.rb"
+        write_file(dir, ".rbymtnts.yml", <<~YAML)
+          test_command: "#{test_cmd}"
+          ignore:
+            - path: lib/combined.rb
+              method: Combined.ignored_by_config
+              mutators:
+                - boolean
+                - method_body
+        YAML
+
+        run_git!(dir, "add", ".")
+        run_git!(dir, "commit", "-m", "initial")
+
+        run_git!(dir, "checkout", "-b", "feature")
+
+        # Advance main with an untested change (must be excluded by --base main)
+        run_git!(dir, "checkout", "main")
+        write_file(dir, "lib/main_only.rb", <<~RUBY)
+          class MainOnly
+            def self.flag
+              false
+            end
+          end
+        RUBY
+        run_git!(dir, "add", "lib/main_only.rb")
+        run_git!(dir, "commit", "-m", "advance main")
+
+        # Commit branch changes (active + config-ignored + comment-ignored)
+        run_git!(dir, "checkout", "feature")
+        write_file(dir, "lib/combined.rb", <<~RUBY)
+          class Combined
+            def self.unchanged_untested
+              true
+            end
+
+            def self.committed_work(x)
+              x + 2
+            end
+
+            def self.ignored_by_config
+              false
+            end
+
+            # rbymtnts:disable-next-line method_body -- intentionally untested
+            def self.ignored_by_comment
+              false # rbymtnts:disable boolean -- intentionally untested
+            end
+
+            def self.uncommitted_work(flag)
+              flag ? 10 : 20
+            end
+          end
+        RUBY
+        run_git!(dir, "add", "lib/combined.rb")
+        run_git!(dir, "commit", "-m", "branch changes")
+
+        # Uncommitted change to uncommitted_work + new untracked file
+        write_file(dir, "lib/combined.rb", <<~RUBY)
+          class Combined
+            def self.unchanged_untested
+              true
+            end
+
+            def self.committed_work(x)
+              x + 2
+            end
+
+            def self.ignored_by_config
+              false
+            end
+
+            # rbymtnts:disable-next-line method_body -- intentionally untested
+            def self.ignored_by_comment
+              false # rbymtnts:disable boolean -- intentionally untested
+            end
+
+            def self.uncommitted_work(flag)
+              flag ? 100 : 200
+            end
+          end
+        RUBY
+        write_file(dir, "lib/untracked_feature.rb", <<~RUBY)
+          class UntrackedFeature
+            def self.active?
+              true
+            end
+          end
+        RUBY
+
+        # Verify --list with --base main --format json
+        list_out, list_err, list_status = run_cli(["--base", "main", "--list", "--format", "json"], chdir: dir)
+        assert_equal 0, list_status.exitstatus, "stderr: #{list_err}"
+        assert_equal "", list_err
+        list_json = JSON.parse(list_out)
+        assert_equal 7, list_json["total"]
+        assert_equal 4, list_json["ignored"]
+        assert_equal 7, list_json["mutations"].size
+        assert_equal %w[Combined.committed_work Combined.uncommitted_work UntrackedFeature.active?],
+          list_json["mutations"].map { |m| m["method_scope"] }.uniq.sort
+
+        # Full combined run: --base main --jobs 2 --format json with inherited TEST_ENV_NUMBER
+        before = snapshot_tree(dir)
+        stdout, stderr, status = run_cli(
+          ["--base", "main", "--jobs", "2", "--format", "json"],
+          chdir: dir,
+          env: {"TMPDIR" => tmp_root, "TEST_ENV_NUMBER" => "99"}
+        )
+        after = snapshot_tree(dir)
+
+        assert_equal 0, status.exitstatus, "stderr: #{stderr}\nstdout: #{stdout}"
+        assert_equal before, after, "Original working tree must remain untouched"
+        assert_progress_only_stderr(stderr, expected_total: 7, workers: 2)
+
+        parsed = JSON.parse(stdout)
+        assert_equal(
+          {"total" => 7, "killed" => 7, "survived" => 0, "timeout" => 0, "ignored" => 4, "score" => 100.0},
+          parsed["summary"]
+        )
+        assert_equal 7, parsed["mutations"].size
+        assert_equal Array.new(7, "killed"), parsed["mutations"].map { |m| m["status"] }
+        assert_equal %w[Combined.committed_work Combined.uncommitted_work UntrackedFeature.active?],
+          parsed["mutations"].map { |m| m["method_scope"] }.uniq.sort
+
+        records = File.readlines(log_file, chomp: true).map { |line| line.split("|") }
+        baseline_recs = records.select { |r| r[0] == "baseline" }.sort_by { |r| r[1] }
+        mutant_recs = records.select { |r| r[0] == "mutant" }
+
+        assert_equal 2, baseline_recs.size
+        assert_equal [["1", ""], ["2", "2"]], baseline_recs.map { |r| [r[1], r[2]] }
+
+        assert_equal 7, mutant_recs.size, "Only the 7 active diff mutations should execute"
+        w1_recs = mutant_recs.select { |r| r[1] == "1" }
+        w2_recs = mutant_recs.select { |r| r[1] == "2" }
+        refute_empty w1_recs
+        refute_empty w2_recs
+        assert w1_recs.all? { |r| r[2] == "" }, "Worker 1 must override parent TEST_ENV_NUMBER to ''"
+        assert w2_recs.all? { |r| r[2] == "2" }, "Worker 2 must set TEST_ENV_NUMBER='2'"
+
+        w1_dirs = w1_recs.map { |r| File.expand_path(r[3]) }.uniq
+        w2_dirs = w2_recs.map { |r| File.expand_path(r[3]) }.uniq
+        assert_equal 1, w1_dirs.size
+        assert_equal 1, w2_dirs.size
+        refute_equal w1_dirs.first, w2_dirs.first
+        refute_equal File.realpath(dir), w1_dirs.first
+        refute_equal File.realpath(dir), w2_dirs.first
+        assert mutant_recs.any? { |r| r[4] == "true" }, "Expected concurrent overlap between worker 1 and worker 2"
+        assert_equal [], Dir.children(tmp_root)
+      end
+    end
+  end
+
   private
 
   def run_cli(args, chdir:, env: {})

@@ -238,6 +238,22 @@ class TestGitDiff < Minitest::Test
     # CRLF blank context line (diff.suppressBlankEmpty on CRLF files)
     crlf_blank_ctx = "diff --git a/lib/crlf.rb b/lib/crlf.rb\r\n+++ b/lib/crlf.rb\r\n@@ -1,3 +1,3 @@\r\n+a\r\n\r\n+b\r\n"
     assert_equal({"lib/crlf.rb" => [1..1, 3..3]}, Rbymtnts::GitDiff.parse_diff(crlf_blank_ctx))
+
+    # Truncated hunk followed by unexpected diff header flushes run and parses subsequent file
+    truncated_hunk = <<~DIFF
+      diff --git a/lib/trunc.rb b/lib/trunc.rb
+      +++ b/lib/trunc.rb
+      @@ -1,3 +1,3 @@
+      +only_one_of_three
+      diff --git a/lib/after_trunc.rb b/lib/after_trunc.rb
+      +++ b/lib/after_trunc.rb
+      @@ -2 +2 @@
+      +recovered
+    DIFF
+    assert_equal(
+      {"lib/trunc.rb" => [1..1], "lib/after_trunc.rb" => [2..2]},
+      Rbymtnts::GitDiff.parse_diff(truncated_hunk)
+    )
   end
 
   def test_parse_diff_handles_typechange_and_binary_file_boundary
@@ -328,6 +344,10 @@ class TestGitDiff < Minitest::Test
     refute Rbymtnts::GitDiff.ranges_overlap?([1...3], 3, 3)
     refute Rbymtnts::GitDiff.ranges_overlap?([5..3], 3, 5)
     refute Rbymtnts::GitDiff.ranges_overlap?([1..5], 5, 3)
+    assert Rbymtnts::GitDiff.ranges_overlap?([1..1], 1, 1)
+    assert_nil Rbymtnts::GitDiff.normalize_range(1..)
+    assert_nil Rbymtnts::GitDiff.normalize_range(..5)
+    refute Rbymtnts::GitDiff.ranges_overlap?([1.., ..5], 2, 3)
 
     refute changes.untracked?("lib/a.rb")
     assert changes.untracked?("lib/new.rb")
@@ -479,7 +499,7 @@ class TestGitDiff < Minitest::Test
         assert_match(/Invalid git ref 'nonexistent_branch': .+/, err_ref.message)
 
         err_flag = assert_raises(Rbymtnts::GitError) { diff.collect(base: "--all") }
-        assert_match(/Invalid git ref '--all': .+/, err_flag.message)
+        assert_match(/Invalid git ref '--all': ref cannot start with '-'/, err_flag.message)
 
         # Unrelated history (orphan branch -> merge-base fails with empty stderr)
         run_git!(dir, "checkout", "--orphan", "unrelated_orphan")
@@ -494,6 +514,43 @@ class TestGitDiff < Minitest::Test
         run_git!(dir, "config", "diff.algorithm", "invalid_algo")
         err_diff = assert_raises(Rbymtnts::GitError) { diff.collect(uncommitted: true) }
         assert_match(/git diff failed: .+/, err_diff.message)
+
+        # Empty-string GIT_DIR must be ignored by git_env rather than resolved against Dir.pwd
+        ENV["GIT_DIR"] = ""
+        refute diff.send(:git_env).key?("GIT_DIR")
+
+        # Fallback messages when git exits non-zero with empty stderr vs non-empty stderr
+        ok_status = Struct.new(:exitstatus) { def success? = true }.new(0)
+        fail_status = Struct.new(:exitstatus) { def success? = false }.new(128)
+
+        stub_commit_empty = Rbymtnts::GitDiff.new(root: dir)
+        stub_commit_empty.define_singleton_method(:capture_git) { |*_args| ["", "", fail_status] }
+        err_commit_empty = assert_raises(Rbymtnts::GitError) { stub_commit_empty.send(:resolve_commit, "main") }
+        assert_equal "Invalid git ref 'main': could not resolve commit", err_commit_empty.message
+
+        stub_commit_msg = Rbymtnts::GitDiff.new(root: dir)
+        stub_commit_msg.define_singleton_method(:capture_git) { |*_args| ["", "fatal: bad ref\n", fail_status] }
+        err_commit_msg = assert_raises(Rbymtnts::GitError) { stub_commit_msg.send(:resolve_commit, "main") }
+        assert_equal "Invalid git ref 'main': fatal: bad ref", err_commit_msg.message
+
+        stub_mb_msg = Rbymtnts::GitDiff.new(root: dir)
+        mb_calls = 0
+        stub_mb_msg.define_singleton_method(:capture_git) do |*_args|
+          mb_calls += 1
+          (mb_calls <= 2) ? ["abc123\n", "", ok_status] : ["", "fatal: mb error\n", fail_status]
+        end
+        err_mb_msg = assert_raises(Rbymtnts::GitError) { stub_mb_msg.send(:resolve_merge_base, "main") }
+        assert_equal "Failed to compute merge-base between 'main' and HEAD: fatal: mb error", err_mb_msg.message
+
+        stub_run_empty = Rbymtnts::GitDiff.new(root: dir)
+        stub_run_empty.define_singleton_method(:capture_git) { |*_args| ["", "", fail_status] }
+        err_run_empty = assert_raises(Rbymtnts::GitError) { stub_run_empty.send(:run_git, "diff") }
+        assert_equal "git diff failed: exited with status 128", err_run_empty.message
+
+        stub_run_msg = Rbymtnts::GitDiff.new(root: dir)
+        stub_run_msg.define_singleton_method(:capture_git) { |*_args| ["", "fatal: diff oops\n", fail_status] }
+        err_run_msg = assert_raises(Rbymtnts::GitError) { stub_run_msg.send(:run_git, "diff") }
+        assert_equal "git diff failed: fatal: diff oops", err_run_msg.message
       end
     end
   end

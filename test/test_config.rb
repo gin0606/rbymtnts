@@ -439,6 +439,78 @@ class TestConfig < Minitest::Test
         Rbymtnts::FileFinder.new(root: dir, paths: [outside]).find
       end
       assert_match(/outside project root/, err_abs_outside.message)
+
+      err_rel_missing_outside = assert_raises(Rbymtnts::ConfigError) do
+        Rbymtnts::FileFinder.new(root: dir, paths: ["../nonexistent.rb"]).find
+      end
+      assert_match(/Path is outside project root/, err_rel_missing_outside.message)
+
+      err_abs_glob_outside = assert_raises(Rbymtnts::ConfigError) do
+        Rbymtnts::FileFinder.new(root: dir, paths: [File.join(parent, "*.rb")]).find
+      end
+      assert_match(/Path is outside project root/, err_abs_glob_outside.message)
+    end
+  end
+
+  def test_path_matcher_dotmatch_directory_and_ancestor_semantics
+    default_matcher = Rbymtnts::PathMatcher.new(["*.rb"])
+    refute default_matcher.match?(".hidden.rb")
+
+    dot_matcher = Rbymtnts::PathMatcher.new(["*.rb"], dotmatch: true)
+    assert dot_matcher.match?(".hidden.rb")
+
+    dir_only = Rbymtnts::PathMatcher.new(["tmp/"])
+    refute dir_only.match?("tmp")
+    assert dir_only.match?("tmp", directory: true)
+    assert dir_only.match?("tmp/sub", directory: true)
+    refute dir_only.match_path_or_ancestor?("tmp")
+    assert dir_only.match_path_or_ancestor?("tmp/a.rb")
+
+    plain = Rbymtnts::PathMatcher.new(["tmp"])
+    assert plain.match?("tmp/sub.rb")
+    assert Rbymtnts::PathMatcher.new(["a/b/"]).match_path_or_ancestor?("a/b/c.rb")
+    assert Rbymtnts::PathMatcher.new(["t*p/"]).match_path_or_ancestor?("tmp/a.rb")
+  end
+
+  def test_file_finder_dotmatch_distinction_directory_symlinks_non_files_and_abs_symlink_escape
+    Dir.mktmpdir do |parent|
+      dir = File.join(parent, "project")
+      FileUtils.mkdir_p([File.join(dir, "lib/dir.rb"), File.join(dir, "other")])
+      File.write(File.join(dir, "lib/.hidden.rb"), "true\n")
+      File.write(File.join(dir, "lib/keep.rb"), "true\n")
+      File.write(File.join(dir, "other/target.rb"), "true\n")
+      File.symlink(File.join(dir, "other/target.rb"), File.join(dir, "lib/internal_link.rb"))
+
+      outside = File.join(parent, "outside.rb")
+      File.write(outside, "true\n")
+      File.symlink(outside, File.join(dir, "lib/escape_link.rb"))
+
+      fifo = File.join(dir, "lib/pipe.rb")
+      File.mkfifo(fifo)
+
+      # exclude uses dotmatch: false (lib/*.rb does not exclude lib/.hidden.rb)
+      exclude_finder = Rbymtnts::FileFinder.new(root: dir, paths: ["lib/.hidden.rb"], exclude: ["lib/*.rb"])
+      assert_equal ["lib/.hidden.rb"], exclude_finder.find
+
+      # copy_exclude uses dotmatch: true (lib/*.rb excludes lib/.hidden.rb)
+      copy_exclude_finder = Rbymtnts::FileFinder.new(root: dir, paths: ["lib/.hidden.rb"], copy_exclude: ["lib/*.rb"])
+      assert_equal [], copy_exclude_finder.find
+
+      # Directory literal skips internal symlinks and non-regular files (like directory named dir.rb)
+      dir_finder = Rbymtnts::FileFinder.new(root: dir, paths: ["lib"])
+      assert_equal ["lib/keep.rb"], dir_finder.find
+
+      # Literal FIFO raises Path not found
+      err_fifo = assert_raises(Rbymtnts::ConfigError) do
+        Rbymtnts::FileFinder.new(root: dir, paths: ["lib/pipe.rb"]).find
+      end
+      assert_match(/Path not found/, err_fifo.message)
+
+      # Absolute path lexically inside root that symlinks outside raises "resolves outside"
+      err_abs_escape = assert_raises(Rbymtnts::ConfigError) do
+        Rbymtnts::FileFinder.new(root: dir, paths: [File.join(dir, "lib/escape_link.rb")]).find
+      end
+      assert_match(/Path resolves outside project root/, err_abs_escape.message)
     end
   end
 

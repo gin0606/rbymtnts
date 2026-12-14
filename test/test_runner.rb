@@ -817,7 +817,7 @@ class TestRunner < Minitest::Test
           if ENV["RBYMTNTS_WORKER"] == "2"
             File.write(#{"#{pid_file}.tmp".inspect}, Process.pid.to_s)
             File.rename(#{"#{pid_file}.tmp".inspect}, #{pid_file.inspect})
-            sleep 30
+            sleep 5
           end
         end
       RUBY
@@ -848,7 +848,7 @@ class TestRunner < Minitest::Test
         end
         elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
 
-        assert_operator elapsed, :<, 5.0, "Sibling worker process must be cancelled promptly on worker error"
+        assert_operator elapsed, :<, 3.5, "Sibling worker process must be cancelled promptly on worker error"
         assert File.file?(pid_file), "Expected worker 2 child process to have started"
         worker2_pid = Integer(File.read(pid_file).strip)
         refute process_alive?(worker2_pid), "Worker 2 child process must be killed"
@@ -873,7 +873,7 @@ class TestRunner < Minitest::Test
           tmp_path = "#{pid_file}.\#{Process.pid}.tmp"
           File.write(tmp_path, Process.pid.to_s)
           File.rename(tmp_path, #{pid_file.inspect})
-          sleep 30
+          sleep 5
         end
       RUBY
 
@@ -917,7 +917,7 @@ class TestRunner < Minitest::Test
         if a != true
           File.write(#{"#{pid_file}.tmp".inspect}, Process.pid.to_s)
           File.rename(#{"#{pid_file}.tmp".inspect}, #{pid_file.inspect})
-          sleep 30
+          sleep 5
         end
       RUBY
 
@@ -1028,7 +1028,7 @@ class TestRunner < Minitest::Test
               tmp_path = "#{pid_file}.\#{Process.pid}.tmp"
               File.write(tmp_path, Process.pid.to_s)
               File.rename(tmp_path, #{pid_file.inspect})
-              sleep 30
+              sleep 5
             end
           end
         RUBY
@@ -1053,7 +1053,7 @@ class TestRunner < Minitest::Test
           end
           elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
 
-          assert_operator elapsed, :<, 5.0, "Sibling must be cancelled promptly when worker #{failing_worker} fails"
+          assert_operator elapsed, :<, 3.5, "Sibling must be cancelled promptly when worker #{failing_worker} fails"
           assert File.file?(pid_file), "Expected sibling worker process to start"
           refute process_alive?(Integer(File.read(pid_file).strip)), "Sibling process must be killed on non-StandardError"
           refute_predicate cmd_runner, :cancelled?, "CommandRunner cancellation state must be reset"
@@ -1077,7 +1077,7 @@ class TestRunner < Minitest::Test
           tmp_path = "#{pid_file}.\#{Process.pid}.tmp"
           File.write(tmp_path, Process.pid.to_s)
           File.rename(tmp_path, #{pid_file.inspect})
-          sleep 30
+          sleep 5
         else
           deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5.0
           sleep 0.02 until File.file?(#{pid_file.inspect}) || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
@@ -1098,7 +1098,7 @@ class TestRunner < Minitest::Test
         elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
 
         assert_match(/Baseline test command failed on worker 2/, err.message)
-        assert_operator elapsed, :<, 5.0, "Slow worker 1 baseline must be cancelled promptly when worker 2 baseline fails"
+        assert_operator elapsed, :<, 3.5, "Slow worker 1 baseline must be cancelled promptly when worker 2 baseline fails"
         refute process_alive?(Integer(File.read(pid_file).strip))
         refute_predicate cmd_runner, :cancelled?
         assert_equal [], Dir.children(tmp_root)
@@ -1122,7 +1122,7 @@ class TestRunner < Minitest::Test
           tmp_path = "#{pid_file}.\#{Process.pid}.tmp"
           File.write(tmp_path, Process.pid.to_s)
           File.rename(tmp_path, #{pid_file.inspect})
-          sleep 30
+          sleep 5
         end
       RUBY
 
@@ -1141,20 +1141,139 @@ class TestRunner < Minitest::Test
       begin
         config = Rbymtnts::Config.load(root: dir, test_command: "#{RbConfig.ruby} test_script.rb", jobs: 1, timeout: 10.0)
         cmd_runner = Rbymtnts::CommandRunner.new(kill_grace: 5.0)
+        err_io = StringIO.new
+        progress = Rbymtnts::Reporter::Progress.new(err_io)
         started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         err = assert_raises(Rbymtnts::InterruptedError) do
-          Rbymtnts::Runner.new(config: config, root: dir, command_runner: cmd_runner).run
+          Rbymtnts::Runner.new(config: config, root: dir, command_runner: cmd_runner, progress: progress).run
         end
         sender.join
         elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
 
         assert_equal "INT", err.signal_name
+        assert_includes err_io.string, "Interrupted (SIGINT)"
         assert_operator elapsed, :<, 2.5, "Second SIGINT via Runner must bypass 5s kill_grace"
         refute process_alive?(Integer(File.read(pid_file).strip))
         assert_equal [], Dir.children(tmp_root)
       ensure
         sender.join
         ENV["TMPDIR"] = previous_tmpdir
+      end
+    end
+  end
+
+  def test_parallel_baseline_external_cancel_raises_interrupted_error
+    Dir.mktmpdir do |dir|
+      FileUtils.mkdir_p(File.join(dir, "lib"))
+      File.write(File.join(dir, "lib/sample.rb"), "def a; true; end\ndef b; false; end\n")
+
+      calls = 0
+      mutex = Mutex.new
+      stub = Object.new
+      stub.define_singleton_method(:run) do |_cmd, chdir:, timeout: nil, env: {}|
+        mutex.synchronize { calls += 1 }
+        raise Rbymtnts::InterruptedError.new("TERM")
+      end
+
+      config = Rbymtnts::Config.load(root: dir, test_command: "rake test", jobs: 2)
+      runner = Rbymtnts::Runner.new(config: config, root: dir, command_runner: stub)
+      err = assert_raises(Rbymtnts::InterruptedError) { runner.run }
+      assert_equal "TERM", err.signal_name
+      assert_equal 2, calls, "Must abort after cancelled parallel baselines without running mutations"
+      assert_nil runner.send(:notify_interrupted, "INT")
+    end
+  end
+
+  def test_parallel_run_uses_max_baseline_duration_for_auto_timeout
+    Dir.mktmpdir do |dir|
+      FileUtils.mkdir_p(File.join(dir, "lib"))
+      File.write(File.join(dir, "lib/sample.rb"), "def a; true; end\ndef b; false; end\n")
+
+      stub = Object.new
+      stub.define_singleton_method(:run) do |_cmd, chdir:, timeout: nil, env: {}|
+        content = File.read(File.join(chdir, "lib/sample.rb"))
+        if content == "def a; true; end\ndef b; false; end\n"
+          duration = (env["RBYMTNTS_WORKER"] == "1") ? 2.0 : 10.0
+          Rbymtnts::CommandRunner::Result.new(exit_status: 0, timed_out: false, duration: duration, stdout: "", stderr: "")
+        else
+          Rbymtnts::CommandRunner::Result.new(exit_status: 1, timed_out: false, duration: 0.05, stdout: "", stderr: "")
+        end
+      end
+
+      config = Rbymtnts::Config.load(root: dir, test_command: "rake test", jobs: 2)
+      run_result = Rbymtnts::Runner.new(config: config, root: dir, command_runner: stub).run
+
+      assert_in_delta 10.0, run_result.baseline_duration, 0.001
+      assert_in_delta 50.0, run_result.timeout, 0.001
+    end
+  end
+
+  def test_parallel_normal_completion_with_real_command_runner_does_not_cancel_slower_sibling
+    Dir.mktmpdir do |dir|
+      FileUtils.mkdir_p(File.join(dir, "lib"))
+      File.write(File.join(dir, "lib/sample.rb"), "def a; true; end\ndef b; false; end\n")
+      File.write(File.join(dir, "test_script.rb"), <<~RUBY)
+        require_relative "lib/sample"
+        if a != true || b != false
+          sleep 0.15 if ENV["RBYMTNTS_WORKER"] == "2"
+          exit 1
+        end
+      RUBY
+
+      config = Rbymtnts::Config.load(root: dir, test_command: "#{RbConfig.ruby} test_script.rb", jobs: 2, timeout: 10.0)
+      run_result = Rbymtnts::Runner.new(config: config, root: dir, command_runner: Rbymtnts::CommandRunner.new).run
+
+      assert_predicate run_result, :passed?
+      assert_equal 4, run_result.summary.killed
+    end
+  end
+
+  def test_parallel_baseline_non_standard_error_on_any_worker_cancels_sibling_and_propagates
+    %w[1 2].each do |failing_worker|
+      sibling_worker = (failing_worker == "1") ? "2" : "1"
+      Dir.mktmpdir do |parent|
+        dir = File.join(parent, "project")
+        tmp_root = File.join(parent, "tmpdir")
+        pid_file = File.join(parent, "baseline_sibling.pid")
+        FileUtils.mkdir_p([File.join(dir, "lib"), tmp_root])
+        File.write(File.join(dir, "lib/sample.rb"), "def a; true; end\ndef b; false; end\n")
+        File.write(File.join(dir, "test_script.rb"), <<~RUBY)
+          if ENV["RBYMTNTS_WORKER"] == #{sibling_worker.inspect}
+            tmp_path = "#{pid_file}.\#{Process.pid}.tmp"
+            File.write(tmp_path, Process.pid.to_s)
+            File.rename(tmp_path, #{pid_file.inspect})
+            sleep 5
+          end
+        RUBY
+
+        cmd_runner = Rbymtnts::CommandRunner.new(kill_grace: 0.2)
+        cmd_runner.define_singleton_method(:run) do |command, chdir:, timeout: nil, env: {}|
+          if env["RBYMTNTS_WORKER"] == failing_worker
+            deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5.0
+            sleep 0.02 until File.file?(pid_file) || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+            raise SecurityError, "simulated baseline non-StandardError on worker #{failing_worker}"
+          end
+          super(command, chdir: chdir, timeout: timeout, env: env)
+        end
+
+        previous_tmpdir = ENV["TMPDIR"]
+        ENV["TMPDIR"] = tmp_root
+        begin
+          config = Rbymtnts::Config.load(root: dir, test_command: "#{RbConfig.ruby} test_script.rb", jobs: 2, timeout: 10.0)
+          started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          assert_raises(SecurityError) do
+            Rbymtnts::Runner.new(config: config, root: dir, command_runner: cmd_runner).run
+          end
+          elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+
+          assert_operator elapsed, :<, 3.5, "Sibling baseline must be cancelled promptly on worker #{failing_worker} SecurityError"
+          assert File.file?(pid_file), "Expected sibling baseline process to start"
+          refute process_alive?(Integer(File.read(pid_file).strip)), "Sibling baseline process must be killed"
+          refute_predicate cmd_runner, :cancelled?, "CommandRunner cancellation state must be reset"
+          assert_equal [], Dir.children(tmp_root)
+        ensure
+          ENV["TMPDIR"] = previous_tmpdir
+        end
       end
     end
   end

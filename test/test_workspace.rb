@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "test_helper"
+require "socket"
 require "tmpdir"
 require "fileutils"
 
@@ -113,10 +114,16 @@ class TestWorkspace < Minitest::Test
       File.write(outside_file, "true\n")
 
       create_file(src, "lib/real.rb", "true\n")
+      File.symlink("real.rb", File.join(src, "lib/internal_link.rb"))
       File.symlink(outside_file, File.join(src, "lib/abs_link.rb"))
       File.symlink(outside_dir, File.join(src, "lib/ext_dir"))
 
       Rbymtnts::Workspace.open(src) do |ws|
+        err_internal = assert_raises(Rbymtnts::ExecutionError) do
+          ws.with_mutation("lib/internal_link.rb", "false\n".b) {}
+        end
+        assert_match(/Refusing to mutate symlink target/, err_internal.message)
+
         assert_raises(Rbymtnts::ExecutionError) do
           ws.with_mutation("lib/abs_link.rb", "false\n".b) {}
         end
@@ -126,6 +133,24 @@ class TestWorkspace < Minitest::Test
       end
 
       assert_equal "true\n", File.read(outside_file)
+    end
+  end
+
+  def test_copy_tree_applies_dotmatch_copy_exclude_and_skips_special_files
+    Dir.mktmpdir do |src|
+      create_file(src, "lib/keep.rb", "true\n")
+      create_file(src, "lib/.secret.rb", "true\n")
+      sock_path = File.join(src, "lib/named.sock")
+      server = UNIXServer.new(sock_path)
+      begin
+        Rbymtnts::Workspace.open(src, copy_exclude: ["lib/*.rb"]) do |ws|
+          refute File.exist?(File.join(ws.dir, "lib/keep.rb"))
+          refute File.exist?(File.join(ws.dir, "lib/.secret.rb")), "copy_exclude must match dotfiles via dotmatch: true"
+          refute File.exist?(File.join(ws.dir, "lib/named.sock")), "Non-regular special files (socket) must be skipped"
+        end
+      ensure
+        server.close
+      end
     end
   end
 

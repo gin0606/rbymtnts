@@ -828,5 +828,73 @@ class TestMutators < Minitest::Test
       Rbymtnts::Generator.new.generate("lib/bad.rb", "if true\n")
     end
     assert_match(%r{Failed to parse lib/bad\.rb}, error.message)
+
+    many_errors_source = "def a(\nend\ndef b(\nend\ndef c(\nend\ndef d(\nend\n"
+    many_err = assert_raises(Rbymtnts::ExecutionError) do
+      Rbymtnts::Generator.parse_source(many_errors_source, file_path: "lib/many.rb")
+    end
+    assert_includes many_err.message, "line 2:"
+    refute_includes many_err.message, "line 8:"
+  end
+
+  def test_mutation_zero_length_offsets_and_utf8_display_encoding_edge_cases
+    m = Rbymtnts::Mutation.new(
+      file_path: "lib/a.rb",
+      mutator: "boolean",
+      start_offset: 0,
+      end_offset: 0,
+      start_line: 1,
+      end_line: 1,
+      original: "",
+      replacement: "x",
+      before_lines: [""],
+      after_lines: ["x"]
+    )
+    assert_equal "xabc".b, m.apply("abc".b)
+    assert_equal "aXbc".b, Rbymtnts::Mutation.replace_bytes("abc".b, 1, 1, "X")
+
+    # Binary bytes containing valid UTF-8 sequences must decode as UTF-8 rather than replacing each byte
+    assert_equal "é", Rbymtnts::Mutation.utf8_display("\xC3\xA9".b)
+
+    # Invalid UTF-8 bytes must be scrubbed to a valid UTF-8 string
+    invalid_utf8 = "a\xFFb".dup.force_encoding(Encoding::UTF_8)
+    scrubbed = Rbymtnts::Mutation.utf8_display(invalid_utf8)
+    assert_equal Encoding::UTF_8, scrubbed.encoding
+    assert_predicate scrubbed, :valid_encoding?
+    assert_equal "a\uFFFDb", scrubbed
+  end
+
+  def test_method_body_skips_empty_parens_and_empty_begin_statements_nil_only_bodies
+    source = <<~RUBY
+      def empty_parens
+        ()
+      end
+
+      def empty_statements_ensure_nil
+      ensure
+        nil
+      end
+    RUBY
+
+    generator = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::MethodBody.new])
+    assert_equal [], generator.generate("lib/nil_only.rb", source)
+
+    # Non-nil statement followed by empty parens or empty-statements begin must NOT be treated as nil-only
+    non_nil_source = <<~RUBY
+      def side_effect_then_empty_parens
+        1
+        ()
+      end
+
+      def side_effect_then_empty_begin
+        1
+        begin
+        ensure
+          nil
+        end
+      end
+    RUBY
+    mutations = generator.generate("lib/non_nil.rb", non_nil_source)
+    assert_equal %w[#side_effect_then_empty_parens #side_effect_then_empty_begin], mutations.map(&:method_scope)
   end
 end
