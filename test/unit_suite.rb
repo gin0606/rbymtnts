@@ -6,15 +6,19 @@ $LOAD_PATH.unshift File.expand_path(__dir__)
 require "minitest"
 
 SLOW_TEST_FILES = %w[
+  test_cli.rb
   test_command_runner.rb
   test_git_diff.rb
   test_runner.rb
 ].freeze
 
+# Run TestCommandRunner before TestCLI/TestRunner so CommandRunner mutations
+# fail fast without compounding kill_grace delays across higher-level tests.
 SLOW_TEST_CLASSES = %w[
   TestGitDiff
-  TestRunner
   TestCommandRunner
+  TestCLI
+  TestRunner
 ].freeze
 
 test_files = Dir.glob(File.expand_path("test_*.rb", __dir__))
