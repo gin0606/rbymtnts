@@ -49,7 +49,7 @@ module Rbymtnts
         jobs: parsed.jobs,
         timeout: parsed.timeout,
         format: parsed.format || Config::DEFAULT_FORMAT,
-        paths: parsed.paths.empty? ? nil : parsed.paths,
+        paths: parsed.paths.empty? ? nil : parsed.paths, # rbymtnts:disable conditional -- false branch equivalent: Config.resolve_paths treats [] and nil identically
         list: parsed.list,
         base: parsed.base,
         uncommitted: parsed.uncommitted
@@ -65,7 +65,7 @@ module Rbymtnts
     private
 
     def execute(config)
-      progress = config.list? ? nil : Reporter::Progress.new(@stderr)
+      progress = config.list? ? nil : Reporter::Progress.new(@stderr) # rbymtnts:disable conditional -- false branch equivalent: Runner#list never emits progress
       runner = Runner.new(config: config, root: @root, progress: progress)
       reporter = build_reporter(config.format)
 

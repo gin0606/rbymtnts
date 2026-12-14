@@ -14,7 +14,7 @@ module Rbymtnts
       def mutate(node)
         case node
         when Prism::IfNode
-          after_loc = node.if_keyword_loc.nil? ? node.then_keyword_loc : nil
+          after_loc = node.if_keyword_loc.nil? ? node.then_keyword_loc : nil # rbymtnts:disable conditional -- true branch wraps adjacent then_keyword_loc on if/elsif; v1 only wraps ternary ?
           candidates_for(node.predicate, before_loc: node.if_keyword_loc, after_loc: after_loc)
         when Prism::UnlessNode
           candidates_for(node.predicate, before_loc: node.keyword_loc, after_loc: nil)
@@ -72,8 +72,8 @@ module Rbymtnts
         when Prism::ParenthesesNode
           body = node.body
           if body.is_a?(Prism::StatementsNode) && body.body.size == 1
-            first = body.body.first
-            first ? boolean_literal_value(first) : nil
+            first = body.body.first # rbymtnts:disable method_call -- size == 1 makes first and last identical
+            first ? boolean_literal_value(first) : nil # rbymtnts:disable conditional -- invariant guard (size == 1 guarantees non-nil element)
           end
         end
       end

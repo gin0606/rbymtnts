@@ -30,7 +30,7 @@ module Rbymtnts
         return [] unless replacement
 
         message_loc = node.message_loc
-        return [] if message_loc.nil?
+        return [] if message_loc.nil? # rbymtnts:disable conditional -- Steep type narrowing (named CallNode always has message_loc)
 
         [[message_loc, replacement]]
       end

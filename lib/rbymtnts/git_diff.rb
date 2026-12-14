@@ -175,7 +175,9 @@ module Rbymtnts
         elsif (hunk = parse_hunk_header(line))
           new_start, new_count = hunk
           new_line = new_start
-          new_remaining = (new_start > 0 && new_count > 0) ? new_count : 0
+          has_new_lines = new_start > 0 &&
+            new_count > 0 # rbymtnts:disable comparison -- new_count >= 0 still yields 0 when new_count == 0
+          new_remaining = has_new_lines ? new_count : 0
           run_start = nil
         end
       end
@@ -221,7 +223,7 @@ module Rbymtnts
           return out
         elsif byte == 92 # '\\'
           i += 1
-          break unless raw.getbyte(i)
+          break unless raw.getbyte(i) # rbymtnts:disable conditional -- loop terminates cleanly and returns nil at EOF
 
           esc = raw.byteslice(i, 1) || "".b
           if (mapped = SIMPLE_ESCAPES[esc])
@@ -352,7 +354,7 @@ module Rbymtnts
     end
 
     def capture_git(*args)
-      Open3.capture3(git_env, "git", "-C", @real_root, *args, binmode: true)
+      Open3.capture3(git_env, "git", "-C", @real_root, *args, binmode: true) # rbymtnts:disable boolean -- cross-platform CRLF/encoding safety (equivalent under default UTF-8 external / nil internal encoding)
     rescue SystemCallError => e
       raise GitError, "Failed to run git: #{e.message}"
     end

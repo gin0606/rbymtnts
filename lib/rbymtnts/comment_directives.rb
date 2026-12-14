@@ -25,7 +25,7 @@ module Rbymtnts
           inline_comments << comment
         else
           loc = comment.location
-          end_line = (loc.end_column == 0) ? loc.end_line - 1 : loc.end_line
+          end_line = (loc.end_column == 0) ? loc.end_line - 1 : loc.end_line # rbymtnts:disable conditional -- =end inside a def body always ends with a newline
           (loc.start_line..end_line).each { |ln| non_code_lines.add(ln) }
         end
       end

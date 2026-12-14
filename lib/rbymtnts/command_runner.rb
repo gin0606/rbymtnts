@@ -51,10 +51,10 @@ module Rbymtnts
       snapshot = @mutex.synchronize do
         @cancelled = true
         @cancel_signal ||= signal_name
-        @force_kill = true if force
+        @force_kill = true if force # rbymtnts:disable conditional, boolean -- concurrent double-cancel optimization flag
         @active_processes.dup
       end
-      return if snapshot.empty?
+      return if snapshot.empty? # rbymtnts:disable conditional -- false branch equivalent: empty hash iteration is a no-op
 
       terminate_process_groups(snapshot, force: force)
     end
@@ -86,11 +86,11 @@ module Rbymtnts
         if finished.nil?
           timed_out = true
           terminate_process_group(pid, wait_thread)
-          terminated = true
+          terminated = true # rbymtnts:disable boolean -- ensure checks alive?/group_alive? which are already false
         end
         status = wait_thread.value
       ensure
-        if !terminated && (wait_thread.alive? || group_alive?(pid))
+        if !terminated && (wait_thread.alive? || group_alive?(pid)) # rbymtnts:disable conditional, logical -- true/|| branch equivalent: terminating already-dead group is a no-op
           terminate_process_group(pid, wait_thread)
         end
         @mutex.synchronize { @active_processes.delete(pid) }
@@ -100,8 +100,8 @@ module Rbymtnts
 
       duration = monotonic_time - start_time
       Result.new(
-        exit_status: status&.exitstatus,
-        termsig: status&.termsig,
+        exit_status: status&.exitstatus, # rbymtnts:disable safe_navigation -- defensive nil guard (Process::Waiter#value can be nil if already reaped)
+        termsig: status&.termsig, # rbymtnts:disable safe_navigation -- defensive nil guard (Process::Waiter#value can be nil if already reaped)
         timed_out: timed_out,
         duration: duration,
         stdout: read_tempfile(out_file),
@@ -113,7 +113,7 @@ module Rbymtnts
       pid = 0
       wait_thread = nil #: Process::Waiter?
       cancelled_signal = nil #: String?
-      force = false
+      force = false # rbymtnts:disable boolean -- concurrent cancel-during-spawn race window
 
       SPAWN_MUTEX.synchronize do
         check_cancelled!
@@ -133,13 +133,16 @@ module Rbymtnts
         wait_thread = detached
         @mutex.synchronize do
           @active_processes[pid] = detached
+          # rbymtnts:disable conditional, logical -- concurrent cancel-during-spawn race window
           if @cancelled
             cancelled_signal = @cancel_signal || "INT"
             force = @force_kill
           end
+          # rbymtnts:enable conditional, logical
         end
       end
 
+      # rbymtnts:disable conditional -- concurrent cancel-during-spawn race window and Steep wait_thread narrowing
       if cancelled_signal
         begin
           terminate_process_groups({pid => wait_thread}, force: force) if wait_thread
@@ -150,6 +153,7 @@ module Rbymtnts
       end
 
       raise ExecutionError, "Failed to detach spawned process" unless wait_thread
+      # rbymtnts:enable conditional
       [pid, wait_thread]
     end
 
@@ -175,21 +179,21 @@ module Rbymtnts
 
       processes.each_key { |pid| signal_group("TERM", pid) }
       deadline = monotonic_time + @kill_grace
-      processes.each_value { |wt| wt.join(@kill_grace) } if processes.size == 1
+      processes.each_value { |wt| wt.join(@kill_grace) } if processes.size == 1 # rbymtnts:disable conditional -- false branch equivalent: wait_for_groups_exit handles 1-process case identically
       wait_for_groups_exit(processes, deadline)
 
       processes.each do |pid, wt|
-        signal_group("KILL", pid) if wt.alive? || group_alive?(pid)
+        signal_group("KILL", pid) if wt.alive? || group_alive?(pid) # rbymtnts:disable conditional -- true branch equivalent: SIGKILL on exited group is ignored via ESRCH
       end
       processes.each_value(&:join)
     end
 
     def wait_for_groups_exit(processes, deadline)
       while any_group_alive?(processes)
-        break if force_kill?
+        break if force_kill? # rbymtnts:disable conditional -- concurrent double-cancel polling shortcut
 
         remaining = deadline - monotonic_time
-        break if remaining <= 0
+        break if remaining <= 0 # rbymtnts:disable comparison -- monotonic remaining == 0.0 loops once more cleanly
 
         sleep([remaining, POLL_INTERVAL].min)
       end

@@ -53,12 +53,12 @@ module Rbymtnts
       end
 
       prefix = binary.byteslice(0, start_offset) || "".b
-      suffix = binary.byteslice(end_offset, binary.bytesize - end_offset) || "".b
+      suffix = binary.byteslice(end_offset, binary.bytesize - end_offset) || "".b # rbymtnts:disable arithmetic -- byteslice clamps length past bytesize
       prefix + replacement.b + suffix
     end
 
     def self.utf8_display(text)
-      if text.encoding == Encoding::UTF_8 && text.valid_encoding?
+      if text.encoding == Encoding::UTF_8 && text.valid_encoding? # rbymtnts:disable conditional -- fast path equivalent to encode(UTF_8)
         text.dup
       elsif text.encoding != Encoding::ASCII_8BIT && text.valid_encoding?
         begin

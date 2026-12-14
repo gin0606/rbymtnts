@@ -61,13 +61,15 @@ module Rbymtnts
       loop do
         if File.exist?(current)
           resolved_base = File.realpath(current)
-          return trailing.empty? ? resolved_base : File.join(resolved_base, *trailing.reverse)
+          return trailing.empty? ? resolved_base : File.join(resolved_base, *trailing.reverse) # rbymtnts:disable conditional -- false branch equivalent: File.join(base, *[]) equals base
         end
 
         parent = File.dirname(current)
+        # rbymtnts:disable conditional -- true branch unreachable on POSIX (if false equivalent; root always exists before parent == current)
         if parent == current
           return trailing.empty? ? current : File.join(current, *trailing.reverse)
         end
+        # rbymtnts:enable conditional
 
         trailing << File.basename(current)
         current = parent

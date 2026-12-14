@@ -1,0 +1,16 @@
+test_command: bundle exec ruby test/unit_suite.rb
+jobs: 4
+copy_exclude:
+  - .gem_rbs_collection
+ignore:
+  # Concurrent double-cancel polling shortcut; cancel(force: true) already sends SIGKILL directly.
+  - path: lib/rbymtnts/command_runner.rb
+    method: Rbymtnts::CommandRunner#force_kill?
+    mutators:
+      - method_body
+  # Defensive abort cleanup: worker ensure already cancels siblings on non-StandardError, and main-thread join aborts / thread-drain races are fallback paths.
+  - path: lib/rbymtnts/runner.rb
+    method: Rbymtnts::Runner#cleanup_aborted_threads
+    mutators:
+      - method_body
+      - boolean

@@ -11,11 +11,23 @@ module Rbymtnts
         @root ||= new(namespace: [], singleton: false, resolvable: true, in_def: false, method_scope: nil)
       end
 
-      def self.unresolvable(method_scope: nil, in_def: false)
-        if method_scope.nil? && !in_def
-          @unresolvable ||= new(namespace: [], singleton: false, resolvable: false, in_def: false, method_scope: nil)
+      def self.unresolvable(method_scope: nil, in_def: false) # rbymtnts:disable boolean -- resolvable: false makes singleton/in_def unused
+        if method_scope.nil? && !in_def # rbymtnts:disable conditional, logical -- memoization fast path for equivalent immutable Scope
+          @unresolvable ||= new(
+            namespace: [],
+            singleton: false, # rbymtnts:disable boolean -- resolvable: false makes singleton unused
+            resolvable: false,
+            in_def: false, # rbymtnts:disable boolean -- resolvable: false makes in_def unused
+            method_scope: nil
+          )
         else
-          new(namespace: [], singleton: false, resolvable: false, in_def: in_def, method_scope: method_scope)
+          new(
+            namespace: [],
+            singleton: false, # rbymtnts:disable boolean -- resolvable: false makes singleton unused
+            resolvable: false,
+            in_def: in_def,
+            method_scope: method_scope
+          )
         end
       end
 
@@ -45,14 +57,20 @@ module Rbymtnts
 
       def enter_singleton(expression)
         target = unwrap_parens(expression)
-        resolved = target ? resolve_singleton_namespace(target) : nil
+        resolved = target ? resolve_singleton_namespace(target) : nil # rbymtnts:disable conditional -- Steep type narrowing (resolve_singleton_namespace returns nil for nil)
         return Scope.unresolvable(method_scope: @method_scope) unless resolved
 
-        Scope.new(namespace: resolved, singleton: true, resolvable: true, in_def: false, method_scope: @method_scope)
+        Scope.new(
+          namespace: resolved,
+          singleton: true,
+          resolvable: true,
+          in_def: false, # rbymtnts:disable boolean -- singleton: true makes in_def unused
+          method_scope: @method_scope
+        )
       end
 
       def enter_block
-        Scope.unresolvable(method_scope: @method_scope, in_def: true)
+        Scope.unresolvable(method_scope: @method_scope, in_def: true) # rbymtnts:disable boolean -- resolvable: false makes in_def unused
       end
 
       def enter_def(def_node)
@@ -78,7 +96,7 @@ module Rbymtnts
         end
 
         target = unwrap_parens(receiver)
-        resolved = target ? resolve_singleton_namespace(target) : nil
+        resolved = target ? resolve_singleton_namespace(target) : nil # rbymtnts:disable conditional -- Steep type narrowing (resolve_singleton_namespace returns nil for nil)
         resolved ? format_scope(resolved, ".", method_name) : nil
       end
 
@@ -107,13 +125,13 @@ module Rbymtnts
 
       def extract_constant_segments(node)
         return [:relative, [Mutation.utf8_display(node.name.to_s)]] if node.is_a?(Prism::ConstantReadNode)
-        return [:dynamic, []] unless node.is_a?(Prism::ConstantPathNode)
+        return [:dynamic, []] unless node.is_a?(Prism::ConstantPathNode) # rbymtnts:disable conditional -- early return equivalent to else branch returning [:dynamic, []]
 
         segments = [] #: Array[String]
         current = node #: Prism::Node?
         while current.is_a?(Prism::ConstantPathNode)
           name = current.name
-          return [:dynamic, []] if name.nil?
+          return [:dynamic, []] if name.nil? # rbymtnts:disable conditional -- error-recovery AST guard (valid ConstantPathNode always has name)
 
           segments.unshift(Mutation.utf8_display(name.to_s))
           current = current.parent
@@ -136,7 +154,7 @@ module Rbymtnts
           if body.is_a?(Prism::StatementsNode)
             return nil unless body.body.size == 1
 
-            current = body.body.first
+            current = body.body.first # rbymtnts:disable method_call -- size == 1 makes first and last identical
           else
             current = body
           end

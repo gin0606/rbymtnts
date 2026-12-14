@@ -35,7 +35,7 @@ module Rbymtnts
     end
 
     def populate(check_cancelled: nil)
-      real_dir = Dir.exist?(@dir) ? File.realpath(@dir) : nil
+      real_dir = Dir.exist?(@dir) ? File.realpath(@dir) : nil # rbymtnts:disable conditional -- populate requires existing target directory
       copy_tree(@source_root, @dir, nil, real_dir, check_cancelled)
       self
     end
@@ -46,21 +46,21 @@ module Rbymtnts
       original_mode = File.stat(target).mode & 0o777
       was_readonly = (original_mode & 0o200) == 0
 
-      File.chmod(original_mode | 0o200, target) if was_readonly
+      File.chmod(original_mode | 0o200, target) if was_readonly # rbymtnts:disable conditional -- true branch equivalent: chmod with unchanged mode is a no-op
       begin
         File.binwrite(target, mutated_bytes)
         yield
       ensure
         File.binwrite(target, original_bytes)
-        File.chmod(original_mode, target) if was_readonly
+        File.chmod(original_mode, target) if was_readonly # rbymtnts:disable conditional -- true branch equivalent: chmod with unchanged mode is a no-op
       end
     end
 
     def cleanup
-      return if @cleaned_up
+      return if @cleaned_up # rbymtnts:disable conditional -- false branch equivalent: idempotent cleanup guard
 
-      @cleaned_up = true
-      FileUtils.rm_rf(@dir) if Dir.exist?(@dir)
+      @cleaned_up = true # rbymtnts:disable boolean -- idempotent cleanup guard
+      FileUtils.rm_rf(@dir) if Dir.exist?(@dir) # rbymtnts:disable conditional -- true branch equivalent: rm_rf on missing directory is a no-op
     end
 
     private
