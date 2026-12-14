@@ -7,13 +7,17 @@ module Rbymtnts
   class Workspace
     attr_reader :dir, :source_root
 
-    def self.open(source_root, copy_exclude: Config::DEFAULT_COPY_EXCLUDE)
+    def self.open(source_root, copy_exclude: Config::DEFAULT_COPY_EXCLUDE, check_cancelled: nil)
       dir = Dir.mktmpdir("rbymtnts-")
       workspace = new(source_root: source_root, dir: dir, copy_exclude: copy_exclude)
       populated = false
 
       begin
-        workspace.populate
+        if check_cancelled
+          workspace.populate(check_cancelled: check_cancelled)
+        else
+          workspace.populate
+        end
         populated = true
         return workspace unless block_given?
 
@@ -30,9 +34,9 @@ module Rbymtnts
       @cleaned_up = false
     end
 
-    def populate
+    def populate(check_cancelled: nil)
       real_dir = Dir.exist?(@dir) ? File.realpath(@dir) : nil
-      copy_tree(@source_root, @dir, nil, real_dir)
+      copy_tree(@source_root, @dir, nil, real_dir, check_cancelled)
       self
     end
 
@@ -61,8 +65,9 @@ module Rbymtnts
 
     private
 
-    def copy_tree(src_dir, dst_dir, rel_prefix, real_workspace_dir)
+    def copy_tree(src_dir, dst_dir, rel_prefix, real_workspace_dir, check_cancelled)
       Dir.children(src_dir).sort.each do |entry|
+        check_cancelled&.call
         rel_path = rel_prefix ? "#{rel_prefix}/#{entry}" : entry
         src_path = File.join(src_dir, entry)
         stat = File.lstat(src_path)
@@ -76,7 +81,7 @@ module Rbymtnts
           next if real_workspace_dir && File.realpath(src_path) == real_workspace_dir
 
           Dir.mkdir(dst_path)
-          copy_tree(src_path, dst_path, rel_path, real_workspace_dir)
+          copy_tree(src_path, dst_path, rel_path, real_workspace_dir, check_cancelled)
         elsif stat.file?
           FileUtils.copy_file(src_path, dst_path)
           File.chmod(stat.mode & 0o777, dst_path)

@@ -1,0 +1,22 @@
+module Rbymtnts
+  module Reporter
+    class Progress
+      interface _Output
+        def write: (*_ToS) -> Integer
+      end
+
+      @io: _Output
+      @mutex: Thread::Mutex
+
+      def initialize: (_Output io) -> void
+      def baseline_started: () -> void
+      def baseline_finished: (duration: Float, timeout: Float, total_mutations: Integer, workers: Integer) -> void
+      def mutation_finished: (completed: Integer, total: Integer, result: MutationResult) -> void
+      def interrupted: (String signal_name) -> void
+
+      private
+
+      def emit: (String line) -> void
+    end
+  end
+end

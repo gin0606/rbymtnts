@@ -27,6 +27,7 @@ class TestConfig < Minitest::Test
       assert_equal ["lib/generated/**/*.rb"], config.exclude
       assert_equal 2, config.jobs
       assert_equal 45.0, config.timeout
+      assert_equal "text", config.format
       assert_equal Rbymtnts::Config::DEFAULT_COPY_EXCLUDE + ["coverage"], config.copy_exclude
       refute_predicate config, :list?
     end
@@ -74,6 +75,7 @@ class TestConfig < Minitest::Test
         test_command: original cmd
         paths:
           - lib/a.rb
+        jobs: 4
         timeout: 10
       YAML
 
@@ -81,12 +83,31 @@ class TestConfig < Minitest::Test
         root: dir,
         test_command: "override cmd",
         paths: ["lib/b.rb"],
-        timeout: 2.5
+        jobs: 2,
+        timeout: 2.5,
+        format: "json"
       )
 
       assert_equal "override cmd", config.test_command
       assert_equal ["lib/b.rb"], config.paths
+      assert_equal 2, config.jobs
       assert_equal 2.5, config.timeout
+      assert_equal "json", config.format
+      assert_predicate config.format, :frozen?
+    end
+  end
+
+  def test_validates_format_option
+    Dir.mktmpdir do |dir|
+      assert_equal "text", Rbymtnts::Config.load(root: dir, list: true).format
+      assert_equal "json", Rbymtnts::Config.load(root: dir, list: true, format: +"json").format
+
+      ["xml", "", "JSON", :json, 123, nil].each do |bad_format|
+        error = assert_raises(Rbymtnts::ConfigError, "Expected ConfigError for format=#{bad_format.inspect}") do
+          Rbymtnts::Config.load(root: dir, list: true, format: bad_format)
+        end
+        assert_match(/format must be one of text, json/, error.message)
+      end
     end
   end
 

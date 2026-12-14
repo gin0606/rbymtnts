@@ -1,0 +1,13 @@
+module Rbymtnts
+  module Reporter
+    class Json
+      def format: (RunResult run_result) -> String
+      def format_list: (Array[Mutation] mutations, ?ignored_count: Integer) -> String
+
+      private
+
+      def serialize_result: (MutationResult result) -> Hash[String, untyped]
+      def serialize_mutation: (Mutation mutation) -> Hash[String, untyped]
+    end
+  end
+end

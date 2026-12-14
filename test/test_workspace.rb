@@ -196,6 +196,31 @@ class TestWorkspace < Minitest::Test
     end
   end
 
+  def test_open_aborts_copy_and_cleans_up_when_check_cancelled_raises
+    Dir.mktmpdir do |src|
+      create_file(src, "lib/a.rb", "true\n")
+      create_file(src, "lib/b.rb", "false\n")
+
+      Dir.mktmpdir do |tmp_root|
+        previous_tmpdir = ENV["TMPDIR"]
+        ENV["TMPDIR"] = tmp_root
+        begin
+          calls = 0
+          assert_raises(Rbymtnts::InterruptedError) do
+            Rbymtnts::Workspace.open(src, check_cancelled: -> {
+              calls += 1
+              raise Rbymtnts::InterruptedError.new("TERM") if calls >= 2
+            }) {}
+          end
+
+          assert_equal [], Dir.children(tmp_root)
+        ensure
+          ENV["TMPDIR"] = previous_tmpdir
+        end
+      end
+    end
+  end
+
   private
 
   def create_file(root, rel_path, content, mode: nil)

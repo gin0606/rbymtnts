@@ -14,6 +14,23 @@ module Rbymtnts
   class ExecutionError < Error; end
 
   class GitError < Error; end
+
+  class InterruptedError < Error
+    attr_reader :signal_name
+
+    def initialize(signal_name = "INT", message = nil)
+      @signal_name = signal_name.to_s.freeze
+      super(message || "Interrupted by SIG#{@signal_name}")
+    end
+
+    def signal_number
+      Signal.list[@signal_name] || 2
+    end
+
+    def exit_status
+      128 + signal_number
+    end
+  end
 end
 
 require_relative "rbymtnts/path_matcher"
@@ -40,4 +57,6 @@ require_relative "rbymtnts/command_runner"
 require_relative "rbymtnts/result"
 require_relative "rbymtnts/runner"
 require_relative "rbymtnts/reporter/text"
+require_relative "rbymtnts/reporter/json"
+require_relative "rbymtnts/reporter/progress"
 require_relative "rbymtnts/cli"

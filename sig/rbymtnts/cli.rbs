@@ -9,10 +9,17 @@ module Rbymtnts
       def puts: (*untyped) -> nil
     end
 
+    interface _Reporter
+      def format: (RunResult run_result) -> String
+      def format_list: (Array[Mutation] mutations, ?ignored_count: Integer) -> String
+    end
+
     class Options
       attr_reader config_path: String?
       attr_reader test_command: String?
+      attr_reader jobs: Integer?
       attr_reader timeout: Float?
+      attr_reader format: String?
       attr_reader list: bool
       attr_reader base: String?
       attr_reader uncommitted: bool
@@ -22,7 +29,9 @@ module Rbymtnts
       def initialize: (
         config_path: String?,
         test_command: String?,
+        jobs: Integer?,
         timeout: Float?,
+        format: String?,
         list: bool,
         base: String?,
         uncommitted: bool,
@@ -43,7 +52,9 @@ module Rbymtnts
     private
 
     def execute: (Config config) -> Integer
+    def build_reporter: (String format) -> _Reporter
     def parse_options: (Array[String] argv) -> Options
+    def parse_jobs: (String value) -> Integer
     def parse_timeout: (String value) -> Float
   end
 end

@@ -64,3 +64,14 @@ module GitTestHelper
     run_git!(dir, "config", "core.attributesFile", File::NULL)
   end
 end
+
+module ProcessTestHelper
+  def process_alive?(pid)
+    Process.kill(0, pid)
+    true
+  rescue Errno::ESRCH
+    false
+  rescue Errno::EPERM
+    true
+  end
+end

@@ -4,12 +4,17 @@ module Rbymtnts
   class Runner
     AUTO_TIMEOUT_MULTIPLIER = 5.0
     MIN_AUTO_TIMEOUT = 30.0
+    SIGNAL_BYTES = {"INT" => "I", "TERM" => "T"}.freeze
 
-    def initialize(config:, root: Dir.pwd, generator: Generator.new, command_runner: CommandRunner.new)
+    def initialize(config:, root: Dir.pwd, generator: Generator.new, command_runner: CommandRunner.new, progress: nil)
       @config = config
       @root = File.expand_path(root)
       @generator = generator
       @command_runner = command_runner
+      @progress = progress
+      @signal_mutex = Mutex.new
+      @interrupted_signal = nil #: String?
+      @pending_signal = nil #: String?
     end
 
     def list
@@ -21,24 +26,46 @@ module Rbymtnts
       test_command = @config.test_command
       raise ConfigError, "test_command is required" if test_command.nil?
 
-      sources, mutations, ignored_count = discover_mutations
-      if mutations.empty?
-        return RunResult.new(results: [], ignored_count: ignored_count, baseline_duration: nil, timeout: @config.timeout)
-      end
-
-      Workspace.open(@root, copy_exclude: @config.copy_exclude) do |workspace|
-        baseline = run_baseline(test_command, workspace)
-        effective_timeout = compute_timeout(baseline.duration)
-        results = mutations.map do |mutation|
-          run_mutation(mutation, sources.fetch(mutation.file_path), test_command, workspace, effective_timeout)
+      with_signal_handling do
+        sources, mutations, ignored_count = discover_mutations
+        check_cancelled!
+        if mutations.empty?
+          return RunResult.new(results: [], ignored_count: ignored_count, baseline_duration: nil, timeout: @config.timeout)
         end
 
-        RunResult.new(
-          results: results,
-          ignored_count: ignored_count,
-          baseline_duration: baseline.duration,
-          timeout: effective_timeout
-        )
+        worker_count = [@config.jobs, mutations.size].min
+        workspaces = [] #: Array[Workspace]
+        begin
+          workspaces << open_workspace(@root, copy_exclude: @config.copy_exclude)
+          (worker_count - 1).times do
+            check_cancelled!
+            workspaces << open_workspace(workspaces[0].dir, copy_exclude: [])
+          end
+
+          @progress&.baseline_started
+          baseline_duration = run_baselines(test_command, workspaces)
+          check_cancelled!
+
+          effective_timeout = compute_timeout(baseline_duration)
+          @progress&.baseline_finished(
+            duration: baseline_duration,
+            timeout: effective_timeout,
+            total_mutations: mutations.size,
+            workers: worker_count
+          )
+
+          results = execute_mutations(mutations, sources, test_command, workspaces, effective_timeout)
+          check_cancelled!
+
+          RunResult.new(
+            results: results,
+            ignored_count: ignored_count,
+            baseline_duration: baseline_duration,
+            timeout: effective_timeout
+          )
+        ensure
+          workspaces.each(&:cleanup)
+        end
       end
     end
 
@@ -59,6 +86,7 @@ module Rbymtnts
       ignored_count = 0
 
       files.each do |rel_path|
+        check_cancelled!
         source_bytes = File.binread(File.join(@root, rel_path))
         sources[rel_path] = source_bytes
         directives = CommentDirectives.parse(source_bytes, file_path: rel_path)
@@ -82,8 +110,79 @@ module Rbymtnts
       GitDiff.new(root: @root).collect(base: @config.base, uncommitted: @config.uncommitted?)
     end
 
-    def run_baseline(test_command, workspace)
-      result = @command_runner.run(test_command, chdir: workspace.dir, timeout: @config.timeout)
+    def run_baselines(test_command, workspaces)
+      if workspaces.size == 1
+        return run_baseline(test_command, workspaces[0], worker_number: 1, multi_worker: false).duration
+      end
+
+      durations = Array.new(workspaces.size) #: Array[Float?]
+      worker_error = nil #: Exception?
+      interrupted_error = nil #: InterruptedError?
+      aborted = false
+      state_mutex = Mutex.new
+      threads = [] #: Array[Thread]
+      joined = false
+
+      begin
+        workspaces.each_with_index do |workspace, idx|
+          thread = Thread.new do
+            handled = false
+            begin
+              result = run_baseline(test_command, workspace, worker_number: idx + 1, multi_worker: true)
+              state_mutex.synchronize { durations[idx] = result.duration }
+              handled = true
+            rescue InterruptedError => e
+              state_mutex.synchronize { interrupted_error ||= e }
+              handled = true
+            rescue StandardError, ScriptError => e
+              first_error = state_mutex.synchronize do
+                if worker_error.nil?
+                  worker_error = e
+                  true
+                else
+                  false
+                end
+              end
+              cancel_command_runner(signal_name: "TERM", force: false) if first_error
+              handled = true
+            ensure
+              unless handled
+                first_abort = state_mutex.synchronize do
+                  if !aborted && worker_error.nil?
+                    aborted = true
+                    true
+                  else
+                    false
+                  end
+                end
+                cancel_command_runner(signal_name: "TERM", force: false) if first_abort
+              end
+            end
+          end
+          thread.report_on_exception = false
+          threads << thread
+        end
+
+        threads.each(&:join)
+        joined = true
+      ensure
+        cleanup_aborted_threads(threads) unless joined
+      end
+
+      check_cancelled!
+      raise worker_error if worker_error
+      raise interrupted_error if interrupted_error
+
+      durations.compact.max || 0.0
+    end
+
+    def run_baseline(test_command, workspace, worker_number:, multi_worker:)
+      result = @command_runner.run(
+        test_command,
+        chdir: workspace.dir,
+        timeout: @config.timeout,
+        env: worker_env(worker_number)
+      )
       return result if result.success?
 
       reason = if result.timed_out?
@@ -95,7 +194,8 @@ module Rbymtnts
       end
 
       details = [result.stderr.strip, result.stdout.strip].reject(&:empty?).join("\n")
-      message = "Baseline test command failed (#{reason}): #{test_command}"
+      worker_suffix = multi_worker ? " on worker #{worker_number}" : ""
+      message = "Baseline test command failed#{worker_suffix} (#{reason}): #{test_command}"
       message = "#{message}\n#{details}" unless details.empty?
       raise BaselineError, message
     end
@@ -104,10 +204,133 @@ module Rbymtnts
       @config.timeout || [baseline_duration * AUTO_TIMEOUT_MULTIPLIER, MIN_AUTO_TIMEOUT].max
     end
 
-    def run_mutation(mutation, source_bytes, test_command, workspace, timeout)
+    def open_workspace(source_root, copy_exclude:)
+      Workspace.open(source_root, copy_exclude: copy_exclude, check_cancelled: -> { check_cancelled! })
+    end
+
+    def worker_env(worker_number)
+      env = {"RBYMTNTS_WORKER" => worker_number.to_s}
+      if @config.jobs > 1
+        env["TEST_ENV_NUMBER"] = (worker_number == 1) ? "" : worker_number.to_s
+      end
+      env
+    end
+
+    def execute_mutations(mutations, sources, test_command, workspaces, timeout)
+      if workspaces.size == 1
+        execute_sequential(mutations, sources, test_command, workspaces[0], timeout)
+      else
+        execute_parallel(mutations, sources, test_command, workspaces, timeout)
+      end
+    end
+
+    def execute_sequential(mutations, sources, test_command, workspace, timeout)
+      env = worker_env(1)
+      total = mutations.size
+      mutations.each_with_index.map do |mutation, index|
+        check_cancelled!
+        result = run_mutation(mutation, sources.fetch(mutation.file_path), test_command, workspace, timeout, env)
+        @progress&.mutation_finished(completed: index + 1, total: total, result: result)
+        result
+      end
+    end
+
+    def execute_parallel(mutations, sources, test_command, workspaces, timeout)
+      queue = Thread::Queue.new #: Thread::Queue[[Integer, Mutation]]
+      mutations.each_with_index { |mutation, index| queue << [index, mutation] }
+      queue.close
+
+      total = mutations.size
+      results = Array.new(total) #: Array[MutationResult?]
+      completed = 0
+      worker_error = nil #: Exception?
+      interrupted_error = nil #: InterruptedError?
+      aborted = false
+      state_mutex = Mutex.new
+      threads = [] #: Array[Thread]
+      joined = false
+
+      begin
+        workspaces.each_with_index do |workspace, idx|
+          env = worker_env(idx + 1)
+          thread = Thread.new do
+            handled = false
+            begin
+              while (item = queue.pop)
+                break if cancelled? || state_mutex.synchronize { aborted || !worker_error.nil? || !interrupted_error.nil? }
+
+                index, mutation = item
+                result = run_mutation(mutation, sources.fetch(mutation.file_path), test_command, workspace, timeout, env)
+                state_mutex.synchronize do
+                  results[index] = result
+                  completed += 1
+                  @progress&.mutation_finished(completed: completed, total: total, result: result)
+                end
+              end
+              handled = true
+            rescue InterruptedError => e
+              state_mutex.synchronize { interrupted_error ||= e }
+              handled = true
+            rescue StandardError, ScriptError => e
+              first_error = state_mutex.synchronize do
+                if worker_error.nil?
+                  worker_error = e
+                  true
+                else
+                  false
+                end
+              end
+              if first_error
+                queue.clear
+                cancel_command_runner(signal_name: "TERM", force: false)
+              end
+              handled = true
+            ensure
+              unless handled
+                first_abort = state_mutex.synchronize do
+                  if !aborted && worker_error.nil?
+                    aborted = true
+                    true
+                  else
+                    false
+                  end
+                end
+                if first_abort
+                  queue.clear
+                  cancel_command_runner(signal_name: "TERM", force: false)
+                end
+              end
+            end
+          end
+          thread.report_on_exception = false
+          threads << thread
+        end
+
+        threads.each(&:join)
+        joined = true
+      ensure
+        cleanup_aborted_threads(threads, queue: queue) unless joined
+      end
+
+      check_cancelled!
+      raise worker_error if worker_error
+      raise interrupted_error if interrupted_error
+
+      results.map { |result| result || raise(ExecutionError, "Missing mutation result") }
+    end
+
+    def cleanup_aborted_threads(threads, queue: nil)
+      queue&.clear
+      cancel_command_runner(signal_name: "TERM", force: false)
+      threads.each do |thread|
+        sleep(CommandRunner::POLL_INTERVAL) while thread.alive?
+      end
+    end
+
+    def run_mutation(mutation, source_bytes, test_command, workspace, timeout, env)
       mutated_bytes = mutation.apply(source_bytes)
       cmd_result = workspace.with_mutation(mutation.file_path, mutated_bytes) do
-        @command_runner.run(test_command, chdir: workspace.dir, timeout: timeout)
+        @command_runner.run(test_command, chdir: workspace.dir, timeout: timeout, env: env)
       end
 
       MutationResult.new(
@@ -115,6 +338,127 @@ module Rbymtnts
         status: classify(cmd_result),
         duration: cmd_result.duration
       )
+    end
+
+    def with_signal_handling
+      reset_signal_state
+      reset_command_runner_cancellation
+
+      read_io, write_io = IO.pipe
+      monitor = nil #: Thread?
+      previous_handlers = {} #: Hash[String, untyped]
+      begin
+        monitor = start_signal_monitor(read_io)
+        SIGNAL_BYTES.each do |sig_name, byte|
+          prev = Signal.trap(sig_name) do
+            @pending_signal ||= sig_name
+            write_io.write_nonblock(byte)
+          rescue IO::WaitWritable, IOError, Errno::EPIPE
+            nil
+          end
+          case prev
+          when "IGNORE", nil
+            Signal.trap(sig_name, prev)
+          else
+            previous_handlers[sig_name] = prev
+          end
+        end
+
+        begin
+          result = yield
+          check_cancelled!
+          result
+        rescue => e
+          check_cancelled!
+          raise e
+        end
+      ensure
+        begin
+          previous_handlers.each do |sig_name, handler|
+            Signal.trap(sig_name, handler)
+          end
+        ensure
+          begin
+            write_io.close unless write_io.closed?
+            begin
+              monitor&.join
+            rescue
+              nil
+            end
+          ensure
+            read_io.close unless read_io.closed?
+            reset_signal_state
+            reset_command_runner_cancellation
+          end
+        end
+      end
+    end
+
+    def start_signal_monitor(read_io)
+      thread = Thread.new do
+        cancel_thread = nil #: Thread?
+        first = true
+        while (byte = read_io.read(1))
+          sig = (byte == "T") ? "TERM" : "INT"
+          if first
+            first = false
+            @signal_mutex.synchronize { @interrupted_signal ||= sig }
+            cancel_thread = begin
+              t = Thread.new { cancel_command_runner(signal_name: sig, force: false) }
+              t.report_on_exception = false
+              t
+            rescue ThreadError
+              cancel_command_runner(signal_name: sig, force: false)
+              nil
+            end
+            notify_interrupted(sig)
+          else
+            cancel_command_runner(signal_name: sig, force: true)
+          end
+        end
+      ensure
+        begin
+          cancel_thread&.join
+        rescue
+          nil
+        end
+      end
+      thread.report_on_exception = false
+      thread
+    end
+
+    def notify_interrupted(sig)
+      @progress&.interrupted(sig)
+    rescue IOError, SystemCallError
+      nil
+    end
+
+    def reset_signal_state
+      @pending_signal = nil
+      @signal_mutex.synchronize { @interrupted_signal = nil }
+    end
+
+    def cancelled?
+      !@pending_signal.nil? || @signal_mutex.synchronize { !@interrupted_signal.nil? }
+    end
+
+    def check_cancelled!
+      sig = @signal_mutex.synchronize { @interrupted_signal } || @pending_signal
+      raise InterruptedError.new(sig) if sig
+    end
+
+    def cancel_command_runner(signal_name:, force:)
+      case (runner = @command_runner)
+      when CommandRunner
+        runner.cancel(signal_name: signal_name, force: force)
+      end
+    end
+
+    def reset_command_runner_cancellation
+      case (runner = @command_runner)
+      when CommandRunner
+        runner.reset_cancellation
+      end
     end
 
     def classify(cmd_result)

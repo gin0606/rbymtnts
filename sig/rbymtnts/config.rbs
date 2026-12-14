@@ -2,6 +2,8 @@ module Rbymtnts
   class Config
     DEFAULT_CONFIG_FILE: String
     DEFAULT_JOBS: Integer
+    DEFAULT_FORMAT: String
+    VALID_FORMATS: Array[String]
     DEFAULT_COPY_EXCLUDE: Array[String]
     ALLOWED_KEYS: Array[String]
 
@@ -16,6 +18,7 @@ module Rbymtnts
     attr_reader list: bool
     attr_reader base: String?
     attr_reader uncommitted: bool
+    attr_reader format: String
 
     def self.default_paths: (String root) -> Array[String]
     def self.load: (
@@ -23,16 +26,19 @@ module Rbymtnts
       ?config_path: String?,
       ?test_command: String?,
       ?paths: Array[String]?,
+      ?jobs: Integer?,
       ?timeout: Float?,
       ?list: bool,
       ?base: String?,
-      ?uncommitted: bool
+      ?uncommitted: bool,
+      ?format: String
     ) -> Config
 
     def self.validate_base: (untyped value) -> String?
     def self.validate_test_command: (untyped value, list: bool) -> String?
     def self.validate_timeout: (untyped value) -> Float?
     def self.validate_jobs: (untyped value) -> Integer
+    def self.validate_format: (untyped value) -> String
     def self.validate_string_array: (untyped value, String name, ?default: Array[String]?) -> Array[String]
     def self.validate_mutator_names: (untyped value, String name, ?allow_empty: bool, ?default: Array[String]?) -> Array[String]
     def self.validate_ignore_rules: (untyped value, ?default: Array[IgnoreRule]?) -> Array[IgnoreRule]
@@ -52,7 +58,8 @@ module Rbymtnts
       ?ignore: Array[IgnoreRule],
       ?list: bool,
       ?base: String?,
-      ?uncommitted: bool
+      ?uncommitted: bool,
+      ?format: String
     ) -> void
 
     def list?: () -> bool

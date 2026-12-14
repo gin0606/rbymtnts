@@ -1,11 +1,14 @@
 # frozen_string_literal: true
 
 require "test_helper"
+require "json"
+require "stringio"
 require "tmpdir"
 require "fileutils"
 
 class TestRunner < Minitest::Test
   include GitTestHelper
+  include ProcessTestHelper
 
   class StubCommandRunner
     attr_reader :calls
@@ -531,6 +534,698 @@ class TestRunner < Minitest::Test
         assert_equal 0, run_result.summary.total
         assert_equal 100.0, run_result.summary.score
       end
+    end
+  end
+
+  def test_sequential_run_sets_worker_1_without_test_env_number_and_emits_progress
+    Dir.mktmpdir do |dir|
+      create_sample_file(dir)
+      stub = StubCommandRunner.new([
+        cmd_result(exit_status: 0, duration: 0.12), # baseline
+        cmd_result(exit_status: 1, duration: 0.05), # method_body -> killed
+        cmd_result(exit_status: 0, duration: 0.08)  # boolean -> survived
+      ])
+      err_io = StringIO.new
+      progress = Rbymtnts::Reporter::Progress.new(err_io)
+      config = Rbymtnts::Config.load(root: dir, test_command: "rake test", jobs: 1)
+      run_result = Rbymtnts::Runner.new(config: config, root: dir, command_runner: stub, progress: progress).run
+
+      assert_equal 3, stub.calls.size
+      stub.calls.each do |call|
+        assert_equal({"RBYMTNTS_WORKER" => "1"}, call[:env])
+      end
+      assert_equal [:killed, :survived], run_result.results.map(&:status)
+
+      lines = err_io.string.lines.map(&:chomp)
+      assert_equal "Running baseline...", lines[0]
+      assert_match(/\ABaseline passed in 0\.12s \(timeout: 30\.00s\)\. Running 2 mutations with 1 worker\.\.\.\z/, lines[1])
+      assert_equal "[1/2] KILLED lib/sample.rb:2 (method_body) 0.05s", lines[2]
+      assert_equal "[2/2] SURVIVED lib/sample.rb:2 (boolean) 0.08s", lines[3]
+
+      progress.interrupted("INT")
+      assert_includes err_io.string, "Interrupted (SIGINT), stopping workers and cleaning up..."
+    end
+  end
+
+  def test_parallel_run_uses_distinct_workspaces_sets_worker_envs_and_preserves_order
+    Dir.mktmpdir do |dir|
+      FileUtils.mkdir_p(File.join(dir, "lib"))
+      File.write(File.join(dir, "lib/sample.rb"), <<~RUBY)
+        def a
+          true
+        end
+
+        def b
+          false
+        end
+      RUBY
+
+      mutex = Mutex.new
+      recorded = []
+      mutant_calls = 0
+      parallel_stub = Object.new
+      parallel_stub.define_singleton_method(:run) do |_cmd, chdir:, timeout: nil, env: {}|
+        content = File.read(File.join(chdir, "lib/sample.rb"))
+        call_num = mutex.synchronize do
+          recorded << {chdir: chdir, env: env.dup, content: content}
+          mutant_calls += 1
+        end
+
+        # Baselines are calls 1..2 (one per worker); make worker 1 slower on mutants so worker 2 finishes first
+        if call_num <= 2
+          Rbymtnts::CommandRunner::Result.new(exit_status: 0, timed_out: false, duration: 0.1, stdout: "", stderr: "")
+        else
+          sleep 0.08 if env["RBYMTNTS_WORKER"] == "1"
+          # Make mutations of `def b` survive (content contains `def b\n  nil` or `def b\n  true`)
+          survived = content.include?("def b\n  nil") || content.include?("def b\n  true")
+          Rbymtnts::CommandRunner::Result.new(
+            exit_status: survived ? 0 : 1,
+            timed_out: false,
+            duration: 0.05,
+            stdout: "",
+            stderr: ""
+          )
+        end
+      end
+
+      err_io = StringIO.new
+      progress = Rbymtnts::Reporter::Progress.new(err_io)
+      config = Rbymtnts::Config.load(root: dir, test_command: "rake test", jobs: 2)
+      run_result = Rbymtnts::Runner.new(config: config, root: dir, command_runner: parallel_stub, progress: progress).run
+
+      # Baselines run on both workers with their respective worker envs
+      baseline_envs = recorded[0, 2].map { |r| r[:env] }.sort_by { |e| e["RBYMTNTS_WORKER"] }
+      assert_equal(
+        [
+          {"RBYMTNTS_WORKER" => "1", "TEST_ENV_NUMBER" => ""},
+          {"RBYMTNTS_WORKER" => "2", "TEST_ENV_NUMBER" => "2"}
+        ],
+        baseline_envs
+      )
+
+      mutant_records = recorded[2..]
+      assert_equal 4, mutant_records.size
+      worker_envs = mutant_records.map { |r| r[:env] }.uniq.sort_by { |e| e["RBYMTNTS_WORKER"] }
+      assert_equal(
+        [
+          {"RBYMTNTS_WORKER" => "1", "TEST_ENV_NUMBER" => ""},
+          {"RBYMTNTS_WORKER" => "2", "TEST_ENV_NUMBER" => "2"}
+        ],
+        worker_envs
+      )
+
+      dirs_by_worker = mutant_records.group_by { |r| r[:env]["RBYMTNTS_WORKER"] }.transform_values { |rs| rs.map { |r| r[:chdir] }.uniq }
+      assert_equal 1, dirs_by_worker["1"].size
+      assert_equal 1, dirs_by_worker["2"].size
+      refute_equal dirs_by_worker["1"].first, dirs_by_worker["2"].first
+
+      # All temporary worker workspaces must be cleaned up
+      recorded.map { |r| r[:chdir] }.uniq.each do |ws_dir|
+        refute Dir.exist?(ws_dir), "Worker workspace #{ws_dir} must be removed"
+      end
+
+      # Results preserve deterministic mutation order regardless of completion order
+      assert_equal [2, 2, 6, 6], run_result.results.map { |r| r.mutation.start_line }
+      assert_equal %w[method_body boolean method_body boolean], run_result.results.map { |r| r.mutation.mutator }
+      assert_equal [:killed, :killed, :survived, :survived], run_result.results.map(&:status)
+
+      # Progress lines have monotonic [1/4]..[4/4] counters and mention 2 workers
+      progress_lines = err_io.string.lines.map(&:chomp)
+      assert_includes progress_lines[1], "Running 4 mutations with 2 workers..."
+      assert_equal ["[1/4]", "[2/4]", "[3/4]", "[4/4]"], progress_lines[2..5].map { |l| l.split.first }
+
+      # Parallel run also works cleanly when progress is nil (default)
+      recorded.clear
+      mutant_calls = 0
+      quiet_result = Rbymtnts::Runner.new(config: config, root: dir, command_runner: parallel_stub).run
+      assert_equal [:killed, :killed, :survived, :survived], quiet_result.results.map(&:status)
+    end
+  end
+
+  def test_jobs_gt_1_with_single_mutation_still_sets_test_env_number_and_caps_workers
+    Dir.mktmpdir do |dir|
+      FileUtils.mkdir_p(File.join(dir, "lib"))
+      File.write(File.join(dir, "lib/one.rb"), "true\n")
+
+      stub = StubCommandRunner.new([
+        cmd_result(exit_status: 0, duration: 0.1),
+        cmd_result(exit_status: 1, duration: 0.05)
+      ])
+      err_io = StringIO.new
+      progress = Rbymtnts::Reporter::Progress.new(err_io)
+      config = Rbymtnts::Config.load(root: dir, test_command: "rake test", jobs: 4)
+      run_result = Rbymtnts::Runner.new(config: config, root: dir, command_runner: stub, progress: progress).run
+
+      assert_equal 1, run_result.results.size
+      assert_equal 2, stub.calls.size
+      stub.calls.each do |call|
+        assert_equal({"RBYMTNTS_WORKER" => "1", "TEST_ENV_NUMBER" => ""}, call[:env])
+      end
+      assert_includes err_io.string, "Running 1 mutation with 1 worker..."
+    end
+  end
+
+  def test_parallel_worker_error_propagates_and_cleans_up_all_workspaces
+    Dir.mktmpdir do |dir|
+      FileUtils.mkdir_p(File.join(dir, "lib"))
+      File.write(File.join(dir, "lib/sample.rb"), <<~RUBY)
+        def a; true; end
+        def b; false; end
+        def c; true; end
+        def d; false; end
+        def e; true; end
+      RUBY
+
+      mutex = Mutex.new
+      seen_dirs = []
+      calls = 0
+      failing_stub = Object.new
+      failing_stub.define_singleton_method(:run) do |_cmd, chdir:, timeout: nil, env: {}|
+        n = mutex.synchronize do
+          seen_dirs << chdir
+          calls += 1
+        end
+        if n <= 2
+          Rbymtnts::CommandRunner::Result.new(exit_status: 0, timed_out: false, duration: 0.1, stdout: "", stderr: "")
+        elsif n == 3
+          raise Errno::EIO, "worker disk failure"
+        else
+          sleep 0.05
+          Rbymtnts::CommandRunner::Result.new(exit_status: 1, timed_out: false, duration: 0.05, stdout: "", stderr: "")
+        end
+      end
+
+      config = Rbymtnts::Config.load(root: dir, test_command: "rake test", jobs: 2)
+      runner = Rbymtnts::Runner.new(config: config, root: dir, command_runner: failing_stub)
+
+      assert_raises(Errno::EIO) { runner.run }
+      assert_operator calls, :<, 7, "Worker error should abort remaining queued mutations"
+      seen_dirs.uniq.each do |ws_dir|
+        refute Dir.exist?(ws_dir), "Workspace #{ws_dir} must be removed after worker error"
+      end
+    end
+  end
+
+  def test_parallel_baseline_failure_on_worker_2_raises_and_cleans_up_workspaces
+    Dir.mktmpdir do |parent|
+      dir = File.join(parent, "project")
+      tmp_root = File.join(parent, "tmpdir")
+      FileUtils.mkdir_p([File.join(dir, "lib"), tmp_root])
+      File.write(File.join(dir, "lib/sample.rb"), "def a; true; end\ndef b; false; end\n")
+
+      calls = 0
+      mutex = Mutex.new
+      stub = Object.new
+      stub.define_singleton_method(:run) do |_cmd, chdir:, timeout: nil, env: {}|
+        mutex.synchronize { calls += 1 }
+        if env["TEST_ENV_NUMBER"] == "2"
+          Rbymtnts::CommandRunner::Result.new(
+            exit_status: 1,
+            timed_out: false,
+            duration: 0.05,
+            stdout: "",
+            stderr: "missing test2 db"
+          )
+        else
+          Rbymtnts::CommandRunner::Result.new(
+            exit_status: 0,
+            timed_out: false,
+            duration: 0.05,
+            stdout: "",
+            stderr: ""
+          )
+        end
+      end
+
+      previous_tmpdir = ENV["TMPDIR"]
+      ENV["TMPDIR"] = tmp_root
+      begin
+        config = Rbymtnts::Config.load(root: dir, test_command: "rake test", jobs: 2)
+        error = assert_raises(Rbymtnts::BaselineError) do
+          Rbymtnts::Runner.new(config: config, root: dir, command_runner: stub).run
+        end
+        assert_match(/Baseline test command failed on worker 2/, error.message)
+        assert_match(/missing test2 db/, error.message)
+        assert_equal 2, calls, "Must not run any mutations when worker 2 baseline fails"
+        assert_equal [], Dir.children(tmp_root)
+      ensure
+        ENV["TMPDIR"] = previous_tmpdir
+      end
+    end
+  end
+
+  def test_parallel_workspaces_do_not_copy_sibling_workspaces_when_tmpdir_is_inside_root
+    Dir.mktmpdir do |dir|
+      FileUtils.mkdir_p(File.join(dir, "lib"))
+      File.write(File.join(dir, "lib/sample.rb"), "def a; true; end\ndef b; false; end\ndef c; true; end\n")
+      nested_tmp = File.join(dir, ".cache/tmp")
+      FileUtils.mkdir_p(nested_tmp)
+
+      observed_entries = []
+      mutex = Mutex.new
+      inspector = Object.new
+      inspector.define_singleton_method(:run) do |_cmd, chdir:, timeout: nil, env: {}|
+        cache_tmp = File.join(chdir, ".cache/tmp")
+        entries = Dir.exist?(cache_tmp) ? Dir.children(cache_tmp) : []
+        mutex.synchronize { observed_entries << entries }
+        Rbymtnts::CommandRunner::Result.new(exit_status: 0, timed_out: false, duration: 0.01, stdout: "", stderr: "")
+      end
+
+      previous_tmpdir = ENV["TMPDIR"]
+      ENV["TMPDIR"] = nested_tmp
+      begin
+        config = Rbymtnts::Config.load(root: dir, test_command: "rake test", jobs: 3)
+        Rbymtnts::Runner.new(config: config, root: dir, command_runner: inspector).run
+        assert observed_entries.all?(&:empty?), "No workspace should contain sibling rbymtnts-* dirs: #{observed_entries.inspect}"
+        assert_equal [], Dir.children(nested_tmp)
+      ensure
+        ENV["TMPDIR"] = previous_tmpdir
+      end
+    end
+  end
+
+  def test_parallel_worker_error_with_real_command_runner_cancels_sibling_and_resets_state
+    Dir.mktmpdir do |parent|
+      dir = File.join(parent, "project")
+      tmp_root = File.join(parent, "tmpdir")
+      pid_file = File.join(parent, "worker2.pid")
+      FileUtils.mkdir_p([File.join(dir, "lib"), tmp_root])
+      File.write(File.join(dir, "lib/sample.rb"), "def a; true; end\ndef b; false; end\n")
+      File.write(File.join(dir, "test_script.rb"), <<~RUBY)
+        require_relative "lib/sample"
+        if a != true || b != false
+          if ENV["RBYMTNTS_WORKER"] == "2"
+            File.write(#{"#{pid_file}.tmp".inspect}, Process.pid.to_s)
+            File.rename(#{"#{pid_file}.tmp".inspect}, #{pid_file.inspect})
+            sleep 30
+          end
+        end
+      RUBY
+
+      # Override run on a real CommandRunner instance so super executes real child processes
+      failing_cmd_runner = Rbymtnts::CommandRunner.new(kill_grace: 0.2)
+      failing_cmd_runner.define_singleton_method(:run) do |command, chdir:, timeout: nil, env: {}|
+        if env["RBYMTNTS_WORKER"] == "1" && File.read(File.join(chdir, "lib/sample.rb")) != "def a; true; end\ndef b; false; end\n"
+          deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5.0
+          sleep 0.02 until File.file?(pid_file) || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+          raise Errno::EIO, "simulated worker 1 failure"
+        end
+        super(command, chdir: chdir, timeout: timeout, env: env)
+      end
+
+      previous_tmpdir = ENV["TMPDIR"]
+      ENV["TMPDIR"] = tmp_root
+      begin
+        config = Rbymtnts::Config.load(
+          root: dir,
+          test_command: "#{RbConfig.ruby} test_script.rb",
+          jobs: 2,
+          timeout: 10.0
+        )
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        assert_raises(Errno::EIO) do
+          Rbymtnts::Runner.new(config: config, root: dir, command_runner: failing_cmd_runner).run
+        end
+        elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+
+        assert_operator elapsed, :<, 5.0, "Sibling worker process must be cancelled promptly on worker error"
+        assert File.file?(pid_file), "Expected worker 2 child process to have started"
+        worker2_pid = Integer(File.read(pid_file).strip)
+        refute process_alive?(worker2_pid), "Worker 2 child process must be killed"
+        refute_predicate failing_cmd_runner, :cancelled?, "CommandRunner cancellation state must be reset"
+        assert_equal [], Dir.children(tmp_root), "All temporary directories and tempfiles must be cleaned up"
+      ensure
+        ENV["TMPDIR"] = previous_tmpdir
+      end
+    end
+  end
+
+  def test_parallel_external_cancel_propagates_interrupted_error_and_allows_subsequent_list
+    Dir.mktmpdir do |parent|
+      dir = File.join(parent, "project")
+      tmp_root = File.join(parent, "tmpdir")
+      pid_file = File.join(parent, "running.pid")
+      FileUtils.mkdir_p([File.join(dir, "lib"), tmp_root])
+      File.write(File.join(dir, "lib/sample.rb"), "def a; true; end\ndef b; false; end\n")
+      File.write(File.join(dir, "test_script.rb"), <<~RUBY)
+        require_relative "lib/sample"
+        if a != true || b != false
+          tmp_path = "#{pid_file}.\#{Process.pid}.tmp"
+          File.write(tmp_path, Process.pid.to_s)
+          File.rename(tmp_path, #{pid_file.inspect})
+          sleep 30
+        end
+      RUBY
+
+      cmd_runner = Rbymtnts::CommandRunner.new(kill_grace: 0.2)
+      canceller = Thread.new do
+        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5.0
+        sleep 0.02 until File.file?(pid_file) || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+        cmd_runner.cancel(signal_name: "TERM")
+      end
+
+      previous_tmpdir = ENV["TMPDIR"]
+      ENV["TMPDIR"] = tmp_root
+      begin
+        config = Rbymtnts::Config.load(root: dir, test_command: "#{RbConfig.ruby} test_script.rb", jobs: 2, timeout: 10.0)
+        runner = Rbymtnts::Runner.new(config: config, root: dir, command_runner: cmd_runner)
+
+        err = assert_raises(Rbymtnts::InterruptedError) { runner.run }
+        canceller.join
+        assert_equal "TERM", err.signal_name
+        assert_equal [], Dir.children(tmp_root)
+
+        # Reusing the same Runner instance for #list after interruption must succeed
+        list_result = runner.list
+        assert_equal 4, list_result.mutations.size
+      ensure
+        canceller.join
+        ENV["TMPDIR"] = previous_tmpdir
+      end
+    end
+  end
+
+  def test_signal_interrupt_with_closed_stderr_pipe_still_cancels_and_resets_runner
+    Dir.mktmpdir do |parent|
+      dir = File.join(parent, "project")
+      tmp_root = File.join(parent, "tmpdir")
+      pid_file = File.join(parent, "child.pid")
+      FileUtils.mkdir_p([File.join(dir, "lib"), tmp_root])
+      File.write(File.join(dir, "lib/sample.rb"), "def a; true; end\n")
+      File.write(File.join(dir, "test_script.rb"), <<~RUBY)
+        require_relative "lib/sample"
+        if a != true
+          File.write(#{"#{pid_file}.tmp".inspect}, Process.pid.to_s)
+          File.rename(#{"#{pid_file}.tmp".inspect}, #{pid_file.inspect})
+          sleep 30
+        end
+      RUBY
+
+      r_err, w_err = IO.pipe
+      r_err.close # Force Errno::EPIPE on any progress write
+
+      sender = Thread.new do
+        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5.0
+        sleep 0.02 until File.file?(pid_file) || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+        Process.kill("TERM", Process.pid) if File.file?(pid_file)
+      end
+
+      previous_tmpdir = ENV["TMPDIR"]
+      ENV["TMPDIR"] = tmp_root
+      begin
+        config = Rbymtnts::Config.load(root: dir, test_command: "#{RbConfig.ruby} test_script.rb", jobs: 1, timeout: 10.0)
+        cmd_runner = Rbymtnts::CommandRunner.new(kill_grace: 0.2)
+        progress = Rbymtnts::Reporter::Progress.new(w_err)
+        runner = Rbymtnts::Runner.new(config: config, root: dir, command_runner: cmd_runner, progress: progress)
+
+        err = assert_raises(Rbymtnts::InterruptedError) { runner.run }
+        sender.join
+        assert_equal "TERM", err.signal_name
+        refute process_alive?(Integer(File.read(pid_file).strip))
+        assert_equal [], Dir.children(tmp_root)
+        assert_equal 2, runner.list.mutations.size
+      ensure
+        sender.join
+        w_err.close unless w_err.closed?
+        ENV["TMPDIR"] = previous_tmpdir
+      end
+    end
+  end
+
+  def test_signal_handlers_are_restored_and_ignore_and_nil_are_preserved
+    Dir.mktmpdir do |dir|
+      create_sample_file(dir)
+      config = Rbymtnts::Config.load(root: dir, test_command: "rake test")
+      custom_int = proc {}
+
+      ["IGNORE", nil].each do |ignored_handler|
+        term_sent = false
+        stub = Object.new
+        stub.define_singleton_method(:run) do |_cmd, chdir:, timeout: nil, env: {}|
+          unless term_sent
+            term_sent = true
+            Process.kill("TERM", Process.pid)
+          end
+          Rbymtnts::CommandRunner::Result.new(exit_status: 0, timed_out: false, duration: 0.05, stdout: "", stderr: "")
+        end
+
+        orig_int = Signal.trap("INT", custom_int)
+        orig_term = Signal.trap("TERM", ignored_handler)
+        begin
+          runner = Rbymtnts::Runner.new(config: config, root: dir, command_runner: stub)
+          result = runner.run
+          assert_equal 2, result.results.size
+
+          after_int = Signal.trap("INT", orig_int)
+          after_term = Signal.trap("TERM", orig_term)
+          assert_same custom_int, after_int
+          if ignored_handler.nil?
+            assert_nil after_term
+          else
+            assert_equal ignored_handler, after_term
+          end
+
+          # After restoration, subsequent #list remains unaffected
+          assert_equal 2, runner.list.mutations.size
+        ensure
+          Signal.trap("INT", orig_int)
+          Signal.trap("TERM", orig_term)
+        end
+      end
+    end
+  end
+
+  def test_signal_during_error_in_run_raises_interrupted_error
+    Dir.mktmpdir do |dir|
+      create_sample_file(dir)
+      stub = Object.new
+      stub.define_singleton_method(:run) do |_cmd, chdir:, timeout: nil, env: {}|
+        Process.kill("INT", Process.pid)
+        raise Rbymtnts::GitError, "simulated git failure on SIGINT"
+      end
+
+      config = Rbymtnts::Config.load(root: dir, test_command: "rake test")
+      err = assert_raises(Rbymtnts::InterruptedError) do
+        Rbymtnts::Runner.new(config: config, root: dir, command_runner: stub).run
+      end
+      assert_equal "INT", err.signal_name
+    end
+  end
+
+  def test_parallel_non_standard_error_on_any_worker_cancels_sibling_and_cleans_up_workspaces
+    %w[1 2].each do |failing_worker|
+      sibling_worker = (failing_worker == "1") ? "2" : "1"
+      Dir.mktmpdir do |parent|
+        dir = File.join(parent, "project")
+        tmp_root = File.join(parent, "tmpdir")
+        pid_file = File.join(parent, "sibling.pid")
+        FileUtils.mkdir_p([File.join(dir, "lib"), tmp_root])
+        File.write(File.join(dir, "lib/sample.rb"), "def a; true; end\ndef b; false; end\n")
+        File.write(File.join(dir, "test_script.rb"), <<~RUBY)
+          require_relative "lib/sample"
+          if a != true || b != false
+            if ENV["RBYMTNTS_WORKER"] == #{sibling_worker.inspect}
+              tmp_path = "#{pid_file}.\#{Process.pid}.tmp"
+              File.write(tmp_path, Process.pid.to_s)
+              File.rename(tmp_path, #{pid_file.inspect})
+              sleep 30
+            end
+          end
+        RUBY
+
+        cmd_runner = Rbymtnts::CommandRunner.new(kill_grace: 0.2)
+        cmd_runner.define_singleton_method(:run) do |command, chdir:, timeout: nil, env: {}|
+          if env["RBYMTNTS_WORKER"] == failing_worker && File.read(File.join(chdir, "lib/sample.rb")) != "def a; true; end\ndef b; false; end\n"
+            deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5.0
+            sleep 0.02 until File.file?(pid_file) || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+            raise SecurityError, "simulated non-StandardError failure on worker #{failing_worker}"
+          end
+          super(command, chdir: chdir, timeout: timeout, env: env)
+        end
+
+        previous_tmpdir = ENV["TMPDIR"]
+        ENV["TMPDIR"] = tmp_root
+        begin
+          config = Rbymtnts::Config.load(root: dir, test_command: "#{RbConfig.ruby} test_script.rb", jobs: 2, timeout: 10.0)
+          started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          assert_raises(SecurityError) do
+            Rbymtnts::Runner.new(config: config, root: dir, command_runner: cmd_runner).run
+          end
+          elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+
+          assert_operator elapsed, :<, 5.0, "Sibling must be cancelled promptly when worker #{failing_worker} fails"
+          assert File.file?(pid_file), "Expected sibling worker process to start"
+          refute process_alive?(Integer(File.read(pid_file).strip)), "Sibling process must be killed on non-StandardError"
+          refute_predicate cmd_runner, :cancelled?, "CommandRunner cancellation state must be reset"
+          assert_equal [], Dir.children(tmp_root), "All temporary directories and tempfiles must be cleaned up"
+        ensure
+          ENV["TMPDIR"] = previous_tmpdir
+        end
+      end
+    end
+  end
+
+  def test_parallel_baseline_failure_cancels_sibling_baseline_promptly
+    Dir.mktmpdir do |parent|
+      dir = File.join(parent, "project")
+      tmp_root = File.join(parent, "tmpdir")
+      pid_file = File.join(parent, "baseline_w1.pid")
+      FileUtils.mkdir_p([File.join(dir, "lib"), tmp_root])
+      File.write(File.join(dir, "lib/sample.rb"), "def a; true; end\ndef b; false; end\n")
+      File.write(File.join(dir, "test_script.rb"), <<~RUBY)
+        if ENV["RBYMTNTS_WORKER"] == "1"
+          tmp_path = "#{pid_file}.\#{Process.pid}.tmp"
+          File.write(tmp_path, Process.pid.to_s)
+          File.rename(tmp_path, #{pid_file.inspect})
+          sleep 30
+        else
+          deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5.0
+          sleep 0.02 until File.file?(#{pid_file.inspect}) || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+          warn "worker 2 db missing"
+          exit 1
+        end
+      RUBY
+
+      cmd_runner = Rbymtnts::CommandRunner.new(kill_grace: 0.2)
+      previous_tmpdir = ENV["TMPDIR"]
+      ENV["TMPDIR"] = tmp_root
+      begin
+        config = Rbymtnts::Config.load(root: dir, test_command: "#{RbConfig.ruby} test_script.rb", jobs: 2, timeout: 10.0)
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        err = assert_raises(Rbymtnts::BaselineError) do
+          Rbymtnts::Runner.new(config: config, root: dir, command_runner: cmd_runner).run
+        end
+        elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+
+        assert_match(/Baseline test command failed on worker 2/, err.message)
+        assert_operator elapsed, :<, 5.0, "Slow worker 1 baseline must be cancelled promptly when worker 2 baseline fails"
+        refute process_alive?(Integer(File.read(pid_file).strip))
+        refute_predicate cmd_runner, :cancelled?
+        assert_equal [], Dir.children(tmp_root)
+      ensure
+        ENV["TMPDIR"] = previous_tmpdir
+      end
+    end
+  end
+
+  def test_second_signal_escalates_to_force_kill_via_runner
+    Dir.mktmpdir do |parent|
+      dir = File.join(parent, "project")
+      tmp_root = File.join(parent, "tmpdir")
+      pid_file = File.join(parent, "stubborn.pid")
+      FileUtils.mkdir_p([File.join(dir, "lib"), tmp_root])
+      File.write(File.join(dir, "lib/sample.rb"), "def a; true; end\n")
+      File.write(File.join(dir, "test_script.rb"), <<~RUBY)
+        require_relative "lib/sample"
+        if a != true
+          trap("TERM") {}
+          tmp_path = "#{pid_file}.\#{Process.pid}.tmp"
+          File.write(tmp_path, Process.pid.to_s)
+          File.rename(tmp_path, #{pid_file.inspect})
+          sleep 30
+        end
+      RUBY
+
+      sender = Thread.new do
+        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5.0
+        sleep 0.02 until File.file?(pid_file) || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+        if File.file?(pid_file)
+          Process.kill("INT", Process.pid)
+          sleep 0.08
+          Process.kill("INT", Process.pid)
+        end
+      end
+
+      previous_tmpdir = ENV["TMPDIR"]
+      ENV["TMPDIR"] = tmp_root
+      begin
+        config = Rbymtnts::Config.load(root: dir, test_command: "#{RbConfig.ruby} test_script.rb", jobs: 1, timeout: 10.0)
+        cmd_runner = Rbymtnts::CommandRunner.new(kill_grace: 5.0)
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        err = assert_raises(Rbymtnts::InterruptedError) do
+          Rbymtnts::Runner.new(config: config, root: dir, command_runner: cmd_runner).run
+        end
+        sender.join
+        elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+
+        assert_equal "INT", err.signal_name
+        assert_operator elapsed, :<, 2.5, "Second SIGINT via Runner must bypass 5s kill_grace"
+        refute process_alive?(Integer(File.read(pid_file).strip))
+        assert_equal [], Dir.children(tmp_root)
+      ensure
+        sender.join
+        ENV["TMPDIR"] = previous_tmpdir
+      end
+    end
+  end
+
+  def test_json_reporter_formats_run_result_and_list_with_all_fields
+    Dir.mktmpdir do |dir|
+      FileUtils.mkdir_p(File.join(dir, "lib"))
+      File.write(File.join(dir, "lib/sample.rb"), <<~RUBY)
+        class Sample
+          def run(x)
+            if x
+              true # rbymtnts:disable boolean
+            end
+          end
+        end
+      RUBY
+
+      stub = StubCommandRunner.new([
+        cmd_result(exit_status: 0, duration: 0.25), # baseline
+        cmd_result(exit_status: 1, duration: 0.10), # method_body -> killed
+        cmd_result(exit_status: 0, duration: 0.15), # conditional true -> survived
+        cmd_result(exit_status: nil, timed_out: true, duration: 2.0) # conditional false -> timeout
+      ])
+      config = Rbymtnts::Config.load(root: dir, test_command: "rake test", timeout: 2.0)
+      runner = Rbymtnts::Runner.new(config: config, root: dir, command_runner: stub)
+
+      list_result = runner.list
+      list_json = JSON.parse(Rbymtnts::Reporter::Json.new.format_list(list_result.mutations, ignored_count: list_result.ignored_count))
+      assert_equal 3, list_json["total"]
+      assert_equal 1, list_json["ignored"]
+      assert_equal 3, list_json["mutations"].size
+      assert_equal "Sample#run", list_json["mutations"].first["method_scope"]
+      assert_equal "lib/sample.rb", list_json["mutations"].first["file_path"]
+
+      run_result = runner.run
+      run_json = JSON.parse(Rbymtnts::Reporter::Json.new.format(run_result))
+      assert_equal(
+        {
+          "total" => 3,
+          "killed" => 1,
+          "survived" => 1,
+          "timeout" => 1,
+          "ignored" => 1,
+          "score" => 33.33
+        },
+        run_json["summary"]
+      )
+      assert_in_delta 0.25, run_json["baseline_duration"], 0.001
+      assert_in_delta 2.0, run_json["timeout_seconds"], 0.001
+      assert_equal %w[killed survived timeout], run_json["mutations"].map { |m| m["status"] }
+      assert_equal %w[method_body conditional conditional], run_json["mutations"].map { |m| m["mutator"] }
+      assert_equal ["    if x"], run_json["mutations"][1]["before_lines"]
+      assert_equal ["    if true"], run_json["mutations"][1]["after_lines"]
+      assert_equal "Sample#run", run_json["mutations"][1]["method_scope"]
+      assert_in_delta 0.15, run_json["mutations"][1]["duration"], 0.001
+
+      # Non-UTF-8 file_path bytes must be scrubbed so JSON generation never fails
+      bad_path_mut = Rbymtnts::Mutation.new(
+        file_path: "lib/bad_\xFF.rb".b,
+        mutator: "boolean",
+        start_offset: 0,
+        end_offset: 4,
+        start_line: 1,
+        end_line: 1,
+        original: "true",
+        replacement: "false",
+        before_lines: ["true"],
+        after_lines: ["false"]
+      )
+      bad_path_json = JSON.parse(Rbymtnts::Reporter::Json.new.format_list([bad_path_mut]))
+      assert_equal "lib/bad_\uFFFD.rb", bad_path_json["mutations"].first["file_path"]
     end
   end
 

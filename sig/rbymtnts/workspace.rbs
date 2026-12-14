@@ -8,17 +8,17 @@ module Rbymtnts
     attr_reader dir: String
     attr_reader source_root: String
 
-    def self.open: (String source_root, ?copy_exclude: Array[String]) -> Workspace
-                 | [T] (String source_root, ?copy_exclude: Array[String]) { (Workspace) -> T } -> T
+    def self.open: (String source_root, ?copy_exclude: Array[String], ?check_cancelled: (^() -> void)?) -> Workspace
+                 | [T] (String source_root, ?copy_exclude: Array[String], ?check_cancelled: (^() -> void)?) { (Workspace) -> T } -> T
 
     def initialize: (source_root: String, dir: String, ?copy_exclude: Array[String]) -> void
-    def populate: () -> Workspace
+    def populate: (?check_cancelled: (^() -> void)?) -> Workspace
     def with_mutation: [T] (String relative_path, String mutated_bytes) { () -> T } -> T
     def cleanup: () -> void
 
     private
 
-    def copy_tree: (String src_dir, String dst_dir, String? rel_prefix, String? real_workspace_dir) -> void
+    def copy_tree: (String src_dir, String dst_dir, String? rel_prefix, String? real_workspace_dir, (^() -> void)? check_cancelled) -> void
     def resolve_target: (String relative_path) -> String
   end
 end

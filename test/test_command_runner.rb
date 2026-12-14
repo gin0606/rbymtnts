@@ -5,6 +5,8 @@ require "rbconfig"
 require "tmpdir"
 
 class TestCommandRunner < Minitest::Test
+  include ProcessTestHelper
+
   def test_runs_successful_and_failing_commands_in_chdir
     Dir.mktmpdir do |dir|
       runner = Rbymtnts::CommandRunner.new
@@ -215,14 +217,117 @@ class TestCommandRunner < Minitest::Test
     end
   end
 
-  private
+  def test_cancel_terminates_active_process_groups_and_reset_allows_reuse
+    Dir.mktmpdir do |dir|
+      pid_files = [File.join(dir, "p1.pid"), File.join(dir, "p2.pid")]
+      runner = Rbymtnts::CommandRunner.new(kill_grace: 0.15)
 
-  def process_alive?(pid)
-    Process.kill(0, pid)
-    true
-  rescue Errno::ESRCH
-    false
-  rescue Errno::EPERM
-    true
+      threads = pid_files.map do |pf|
+        Thread.new do
+          runner.run(
+            "#{RbConfig.ruby} -e 'trap(\"TERM\") {}; File.write(#{"#{pf}.tmp".inspect}, Process.pid.to_s); File.rename(#{"#{pf}.tmp".inspect}, #{pf.inspect}); sleep 30'",
+            chdir: dir,
+            timeout: 10.0
+          )
+        rescue Rbymtnts::InterruptedError => e
+          e
+        end
+      end
+
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5.0
+      sleep 0.02 until pid_files.all? { |pf| File.file?(pf) } || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+      assert pid_files.all? { |pf| File.file?(pf) }, "Expected both child processes to start"
+
+      pids = pid_files.map { |pf| Integer(File.read(pf).strip) }
+      runner.cancel(signal_name: "TERM")
+      results = threads.map(&:value)
+
+      assert_predicate runner, :cancelled?
+      results.each do |res|
+        assert_instance_of Rbymtnts::InterruptedError, res
+        assert_equal "TERM", res.signal_name
+        assert_equal 128 + Signal.list["TERM"], res.exit_status
+      end
+      pids.each do |pid|
+        refute process_alive?(pid), "Cancelled process #{pid} must be terminated"
+      end
+
+      # Calling run while cancelled immediately raises without spawning
+      err = assert_raises(Rbymtnts::InterruptedError) do
+        runner.run("#{RbConfig.ruby} -e 'exit 0'", chdir: dir, timeout: 5.0)
+      end
+      assert_equal "TERM", err.signal_name
+
+      # Reset clears cancellation so runner can be reused
+      runner.reset_cancellation
+      refute_predicate runner, :cancelled?
+      ok = runner.run("#{RbConfig.ruby} -e 'puts :reused'", chdir: dir, timeout: 5.0)
+      assert_predicate ok, :success?
+      assert_equal "reused", ok.stdout.strip
+    end
+  end
+
+  def test_force_cancel_skips_kill_grace_for_stubborn_process
+    Dir.mktmpdir do |dir|
+      pid_file = File.join(dir, "stubborn.pid")
+      runner = Rbymtnts::CommandRunner.new(kill_grace: 5.0)
+
+      thread = Thread.new do
+        runner.run(
+          "#{RbConfig.ruby} -e 'trap(\"TERM\") {}; File.write(#{"#{pid_file}.tmp".inspect}, Process.pid.to_s); File.rename(#{"#{pid_file}.tmp".inspect}, #{pid_file.inspect}); sleep 30'",
+          chdir: dir,
+          timeout: 10.0
+        )
+      rescue Rbymtnts::InterruptedError => e
+        e
+      end
+
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5.0
+      sleep 0.02 until File.file?(pid_file) || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+      assert File.file?(pid_file), "Expected stubborn process to start"
+
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      graceful_thread = Thread.new { runner.cancel(signal_name: "INT", force: false) }
+      sleep 0.05
+      runner.cancel(signal_name: "INT", force: true)
+      graceful_thread.join
+      res = thread.value
+      elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+
+      assert_instance_of Rbymtnts::InterruptedError, res
+      assert_equal "INT", res.signal_name
+      assert_operator elapsed, :<, 2.0, "Second force cancel should bypass 5s kill_grace"
+      refute process_alive?(Integer(File.read(pid_file).strip))
+    end
+  end
+
+  def test_concurrent_runs_preserve_unbundled_env_without_corrupting_parent_env
+    Dir.mktmpdir do |dir|
+      previous = ENV["BUNDLE_GEMFILE"]
+      sentinel = File.join(dir, "Gemfile")
+      ENV["BUNDLE_GEMFILE"] = sentinel
+      begin
+        runner = Rbymtnts::CommandRunner.new
+        threads = 6.times.map do |i|
+          Thread.new do
+            runner.run(
+              "#{RbConfig.ruby} -e 'puts [ENV.key?(\"BUNDLE_GEMFILE\"), ENV[\"RBYMTNTS_WORKER\"]].join(\":\")'",
+              chdir: dir,
+              timeout: 5.0,
+              env: {"RBYMTNTS_WORKER" => (i + 1).to_s}
+            )
+          end
+        end
+
+        results = threads.map(&:value)
+        results.each_with_index do |res, i|
+          assert_predicate res, :success?
+          assert_equal "false:#{i + 1}", res.stdout.strip
+        end
+        assert_equal sentinel, ENV["BUNDLE_GEMFILE"]
+      ensure
+        ENV["BUNDLE_GEMFILE"] = previous
+      end
+    end
   end
 end

@@ -6,11 +6,13 @@ module Rbymtnts
   class Config
     DEFAULT_CONFIG_FILE = ".rbymtnts.yml"
     DEFAULT_JOBS = 1
+    DEFAULT_FORMAT = "text"
+    VALID_FORMATS = %w[text json].freeze
     DEFAULT_COPY_EXCLUDE = %w[.git tmp log node_modules .bundle vendor/bundle .axon].freeze
     ALLOWED_KEYS = %w[test_command paths exclude jobs timeout copy_exclude disabled_mutators ignore].freeze
 
     attr_reader :test_command, :paths, :exclude, :jobs, :timeout, :copy_exclude, :disabled_mutators, :ignore, :list,
-      :base, :uncommitted
+      :base, :uncommitted, :format
 
     def self.default_paths(root)
       %w[lib app].filter_map do |dir|
@@ -23,17 +25,23 @@ module Rbymtnts
       config_path: nil,
       test_command: nil,
       paths: nil,
+      jobs: nil,
       timeout: nil,
       list: false,
       base: nil,
-      uncommitted: false
+      uncommitted: false,
+      format: DEFAULT_FORMAT
     )
       data = load_yaml(root: root, config_path: config_path)
 
       resolved_test_command = test_command.nil? ? data["test_command"] : test_command
       resolved_paths = resolve_paths(data, paths, root: root)
       exclude = validate_string_array(data["exclude"], "exclude", default: [])
-      jobs = data.key?("jobs") ? data["jobs"] : DEFAULT_JOBS
+      resolved_jobs = if jobs.nil?
+        data.key?("jobs") ? data["jobs"] : DEFAULT_JOBS
+      else
+        jobs
+      end
       resolved_timeout = timeout.nil? ? data["timeout"] : timeout
       user_copy_exclude = validate_string_array(data["copy_exclude"], "copy_exclude", default: [])
       copy_exclude = (DEFAULT_COPY_EXCLUDE + user_copy_exclude).uniq
@@ -44,14 +52,15 @@ module Rbymtnts
         test_command: resolved_test_command,
         paths: resolved_paths,
         exclude: exclude,
-        jobs: jobs,
+        jobs: resolved_jobs,
         timeout: resolved_timeout,
         copy_exclude: copy_exclude,
         disabled_mutators: disabled_mutators,
         ignore: ignore,
         list: list,
         base: base,
-        uncommitted: uncommitted
+        uncommitted: uncommitted,
+        format: format
       )
     end
 
@@ -94,6 +103,14 @@ module Rbymtnts
       end
 
       value
+    end
+
+    def self.validate_format(value)
+      if value.is_a?(String) && VALID_FORMATS.include?(value)
+        return value.dup.freeze
+      end
+
+      raise ConfigError, "format must be one of #{VALID_FORMATS.join(", ")}: #{value.inspect}"
     end
 
     def self.validate_string_array(value, name, default: nil)
@@ -194,7 +211,8 @@ module Rbymtnts
       ignore: [],
       list: false,
       base: nil,
-      uncommitted: false
+      uncommitted: false,
+      format: DEFAULT_FORMAT
     )
       unless list == true || list == false
         raise ConfigError, "list must be a boolean"
@@ -211,6 +229,7 @@ module Rbymtnts
       @list = list
       @base = validated_base
       @uncommitted = uncommitted
+      @format = self.class.validate_format(format)
       @test_command = self.class.validate_test_command(test_command, list: list)
       @paths = self.class.validate_string_array(paths, "paths")
       @exclude = self.class.validate_string_array(exclude, "exclude")

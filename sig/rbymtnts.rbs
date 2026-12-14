@@ -18,4 +18,12 @@ module Rbymtnts
 
   class GitError < Error
   end
+
+  class InterruptedError < Error
+    attr_reader signal_name: String
+
+    def initialize: (?String signal_name, ?String? message) -> void
+    def signal_number: () -> Integer
+    def exit_status: () -> Integer
+  end
 end

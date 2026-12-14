@@ -7,6 +7,7 @@ module Rbymtnts
   class CommandRunner
     DEFAULT_KILL_GRACE = 1.0
     POLL_INTERVAL = 0.02
+    SPAWN_MUTEX = Mutex.new
 
     class Result
       attr_reader :exit_status, :termsig, :timed_out, :duration, :stdout, :stderr
@@ -31,9 +32,39 @@ module Rbymtnts
 
     def initialize(kill_grace: DEFAULT_KILL_GRACE)
       @kill_grace = kill_grace.to_f
+      @mutex = Mutex.new
+      @active_processes = {} #: Hash[Integer, Process::Waiter]
+      @cancelled = false
+      @force_kill = false
+      @cancel_signal = nil #: String?
+    end
+
+    def reset_cancellation
+      @mutex.synchronize do
+        @cancelled = false
+        @force_kill = false
+        @cancel_signal = nil
+      end
+    end
+
+    def cancel(signal_name: "INT", force: false)
+      snapshot = @mutex.synchronize do
+        @cancelled = true
+        @cancel_signal ||= signal_name
+        @force_kill = true if force
+        @active_processes.dup
+      end
+      return if snapshot.empty?
+
+      terminate_process_groups(snapshot, force: force)
+    end
+
+    def cancelled?
+      @mutex.synchronize { @cancelled }
     end
 
     def run(command, chdir:, timeout: nil, env: {})
+      check_cancelled!
       Tempfile.create("rbymtnts-out-") do |out_file|
         Tempfile.create("rbymtnts-err-") do |err_file|
           execute(command, chdir: chdir, timeout: timeout, env: env, out_file: out_file, err_file: err_file)
@@ -47,18 +78,7 @@ module Rbymtnts
       start_time = monotonic_time
       timed_out = false
 
-      pid, wait_thread = Bundler.with_unbundled_env do
-        spawned_pid = Kernel.spawn(
-          env,
-          command,
-          chdir: chdir,
-          pgroup: true,
-          in: File::NULL,
-          out: out_file,
-          err: err_file
-        )
-        [spawned_pid, Process.detach(spawned_pid)]
-      end
+      pid, wait_thread = spawn_process(command, chdir: chdir, env: env, out_file: out_file, err_file: err_file)
 
       terminated = false
       begin
@@ -73,7 +93,10 @@ module Rbymtnts
         if !terminated && (wait_thread.alive? || group_alive?(pid))
           terminate_process_group(pid, wait_thread)
         end
+        @mutex.synchronize { @active_processes.delete(pid) }
       end
+
+      check_cancelled!
 
       duration = monotonic_time - start_time
       Result.new(
@@ -86,20 +109,94 @@ module Rbymtnts
       )
     end
 
-    def terminate_process_group(pid, wait_thread)
-      signal_group("TERM", pid)
-      deadline = monotonic_time + @kill_grace
-      wait_thread.join(@kill_grace)
+    def spawn_process(command, chdir:, env:, out_file:, err_file:)
+      pid = 0
+      wait_thread = nil #: Process::Waiter?
+      cancelled_signal = nil #: String?
+      force = false
 
-      while group_alive?(pid)
+      SPAWN_MUTEX.synchronize do
+        check_cancelled!
+        spawned_pid, detached = Bundler.with_unbundled_env do
+          child_pid = Kernel.spawn(
+            env,
+            command,
+            chdir: chdir,
+            pgroup: true,
+            in: File::NULL,
+            out: out_file,
+            err: err_file
+          )
+          [child_pid, Process.detach(child_pid)]
+        end
+        pid = spawned_pid
+        wait_thread = detached
+        @mutex.synchronize do
+          @active_processes[pid] = detached
+          if @cancelled
+            cancelled_signal = @cancel_signal || "INT"
+            force = @force_kill
+          end
+        end
+      end
+
+      if cancelled_signal
+        begin
+          terminate_process_groups({pid => wait_thread}, force: force) if wait_thread
+        ensure
+          @mutex.synchronize { @active_processes.delete(pid) }
+        end
+        raise InterruptedError.new(cancelled_signal)
+      end
+
+      raise ExecutionError, "Failed to detach spawned process" unless wait_thread
+      [pid, wait_thread]
+    end
+
+    def check_cancelled!
+      signal_name = @mutex.synchronize { @cancelled ? (@cancel_signal || "INT") : nil }
+      raise InterruptedError.new(signal_name) if signal_name
+    end
+
+    def force_kill?
+      @mutex.synchronize { @force_kill }
+    end
+
+    def terminate_process_group(pid, wait_thread)
+      terminate_process_groups({pid => wait_thread}, force: false)
+    end
+
+    def terminate_process_groups(processes, force:)
+      if force
+        processes.each_key { |pid| signal_group("KILL", pid) }
+        processes.each_value(&:join)
+        return
+      end
+
+      processes.each_key { |pid| signal_group("TERM", pid) }
+      deadline = monotonic_time + @kill_grace
+      processes.each_value { |wt| wt.join(@kill_grace) } if processes.size == 1
+      wait_for_groups_exit(processes, deadline)
+
+      processes.each do |pid, wt|
+        signal_group("KILL", pid) if wt.alive? || group_alive?(pid)
+      end
+      processes.each_value(&:join)
+    end
+
+    def wait_for_groups_exit(processes, deadline)
+      while any_group_alive?(processes)
+        break if force_kill?
+
         remaining = deadline - monotonic_time
         break if remaining <= 0
 
         sleep([remaining, POLL_INTERVAL].min)
       end
+    end
 
-      signal_group("KILL", pid)
-      wait_thread.join
+    def any_group_alive?(processes)
+      processes.any? { |pid, wt| wt.alive? || group_alive?(pid) }
     end
 
     def signal_group(signal, pid)

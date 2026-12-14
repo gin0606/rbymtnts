@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "test_helper"
+require "json"
 require "open3"
 require "rbconfig"
 require "stringio"
@@ -9,6 +10,7 @@ require "fileutils"
 
 class TestE2ECLI < Minitest::Test
   include GitTestHelper
+  include ProcessTestHelper
 
   REPO_ROOT = File.expand_path("..", __dir__)
   EXE_PATH = File.join(REPO_ROOT, "exe/rbymtnts")
@@ -20,7 +22,8 @@ class TestE2ECLI < Minitest::Test
       after = snapshot_tree(dir)
 
       assert_equal 0, status.exitstatus, "stderr: #{stderr}\nstdout: #{stdout}"
-      assert_equal "", stderr
+      assert_progress_only_stderr(stderr, expected_total: 5, workers: 1)
+      refute_includes stdout, "Running baseline"
       assert_includes stdout, "Summary: total=5 killed=5 survived=0 timeout=0 ignored=0 score=100.00%"
       assert_equal before, after, "Original working tree must not be modified"
     end
@@ -33,7 +36,8 @@ class TestE2ECLI < Minitest::Test
       after = snapshot_tree(dir)
 
       assert_equal 1, status.exitstatus, "stderr: #{stderr}\nstdout: #{stdout}"
-      assert_equal "", stderr
+      assert_progress_only_stderr(stderr, expected_total: 7, workers: 1)
+      refute_includes stdout, "Running baseline"
       assert_includes stdout, "SURVIVED [method_body] lib/sample.rb:"
       assert_includes stdout, "SURVIVED [boolean] lib/sample.rb:"
       assert_includes stdout, "  -  true"
@@ -79,7 +83,9 @@ class TestE2ECLI < Minitest::Test
       stdout, stderr, status = run_cli(["--timeout", "2.0"], chdir: dir)
 
       assert_equal 1, status.exitstatus, "stderr: #{stderr}\nstdout: #{stdout}"
-      assert_equal "", stderr
+      assert_progress_only_stderr(stderr, expected_total: 3, workers: 1)
+      assert_includes stderr, "TIMEOUT"
+      refute_includes stdout, "Running baseline"
       assert_includes stdout, "TIMEOUT [conditional] lib/looper.rb:3"
       assert_includes stdout, "  -    if flag"
       assert_includes stdout, "  +    if true"
@@ -210,6 +216,8 @@ class TestE2ECLI < Minitest::Test
       assert_equal "", err_help
       assert_includes out_help, "Usage: rbymtnts"
       assert_includes out_help, "--test-command"
+      assert_includes out_help, "--jobs"
+      assert_includes out_help, "--format"
       assert_includes out_help, "--base"
       assert_includes out_help, "--uncommitted"
 
@@ -474,7 +482,7 @@ class TestE2ECLI < Minitest::Test
       # Run mutation test: only 4 active mutants run (1 baseline + 4 mutants = 5 invocations), all killed, ignored=9, exit 0
       out, err, status = run_cli([], chdir: dir)
       assert_equal 0, status.exitstatus, "stderr: #{err}\nstdout: #{out}"
-      assert_equal "", err
+      assert_progress_only_stderr(err, expected_total: 4, workers: 1)
       assert_includes out, "Summary: total=4 killed=4 survived=0 timeout=0 ignored=9 score=100.00%"
       assert_equal 5, File.readlines(counter_file).size
     end
@@ -575,7 +583,7 @@ class TestE2ECLI < Minitest::Test
 
         out, err, status = run_cli(["--base", "main"], chdir: dir)
         assert_equal 0, status.exitstatus, "stderr: #{err}\nstdout: #{out}"
-        assert_equal "", err
+        assert_progress_only_stderr(err, expected_total: 4, workers: 1)
         assert_includes out, "Summary: total=4 killed=4 survived=0 timeout=0 ignored=0 score=100.00%"
       end
     end
@@ -631,7 +639,7 @@ class TestE2ECLI < Minitest::Test
 
         out, err, status = run_cli(["--uncommitted"], chdir: dir)
         assert_equal 0, status.exitstatus, "stderr: #{err}\nstdout: #{out}"
-        assert_equal "", err
+        assert_progress_only_stderr(err, expected_total: 6, workers: 1)
         assert_includes out, "Summary: total=6 killed=6 survived=0 timeout=0 ignored=0 score=100.00%"
       end
     end
@@ -697,7 +705,7 @@ class TestE2ECLI < Minitest::Test
 
         out, err, status = run_cli(["--uncommitted"], chdir: dir)
         assert_equal 0, status.exitstatus, "stderr: #{err}\nstdout: #{out}"
-        assert_equal "", err
+        assert_progress_only_stderr(err, expected_total: 2, workers: 1)
         assert_includes out, "Summary: total=2 killed=2 survived=0 timeout=0 ignored=0 score=100.00%"
       end
     end
@@ -775,10 +783,370 @@ class TestE2ECLI < Minitest::Test
     end
   end
 
+  def test_parallel_jobs_json_format_stderr_progress_isolation_and_tmpdir_cleanup
+    Dir.mktmpdir do |parent|
+      dir = File.join(parent, "project")
+      tmp_root = File.join(parent, "tmpdir")
+      barrier_dir = File.join(parent, "barrier")
+      log_file = File.join(parent, "invocations.log")
+      FileUtils.mkdir_p([dir, tmp_root, barrier_dir])
+
+      write_file(dir, "lib/sample.rb", <<~RUBY)
+        class Sample
+          def self.first_flag
+            true
+          end
+
+          def self.second_flag
+            true
+          end
+        end
+      RUBY
+
+      write_file(dir, "test/sample_test.rb", <<~RUBY)
+        require "minitest/autorun"
+        require "sample"
+
+        worker = ENV["RBYMTNTS_WORKER"]
+        test_env = ENV.key?("TEST_ENV_NUMBER") ? ENV["TEST_ENV_NUMBER"] : "<UNSET>"
+        mutated = (Sample.first_flag != true) || (Sample.second_flag != true)
+        overlap = false
+
+        if mutated
+          File.write(File.join(#{barrier_dir.inspect}, "started-\#{worker}"), Process.pid.to_s)
+          deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 3.0
+          while Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
+            if File.file?(File.join(#{barrier_dir.inspect}, "started-1")) &&
+               File.file?(File.join(#{barrier_dir.inspect}, "started-2"))
+              overlap = true
+              break
+            end
+            sleep 0.01
+          end
+        end
+
+        File.open(#{log_file.inspect}, "a") do |f|
+          f.flock(File::LOCK_EX)
+          f.puts([mutated ? "mutant" : "baseline", worker, test_env, Dir.pwd, overlap].join("|"))
+        end
+
+        class SampleTest < Minitest::Test
+          def test_flags
+            assert_equal true, Sample.first_flag
+            assert_equal true, Sample.second_flag
+          end
+        end
+      RUBY
+
+      test_cmd = "#{RbConfig.ruby} -Ilib:test test/sample_test.rb"
+      write_file(dir, ".rbymtnts.yml", "test_command: \"#{test_cmd}\"\n")
+
+      stdout, stderr, status = run_cli(
+        ["-j", "2", "--format", "json"],
+        chdir: dir,
+        env: {"TMPDIR" => tmp_root, "TEST_ENV_NUMBER" => "99"}
+      )
+
+      assert_equal 0, status.exitstatus, "stderr: #{stderr}\nstdout: #{stdout}"
+
+      # stdout must be strictly valid JSON unpolluted by progress logs
+      parsed = JSON.parse(stdout)
+      assert_equal(
+        {"total" => 4, "killed" => 4, "survived" => 0, "timeout" => 0, "ignored" => 0, "score" => 100.0},
+        parsed["summary"]
+      )
+      assert_equal 4, parsed["mutations"].size
+      assert_equal %w[killed killed killed killed], parsed["mutations"].map { |m| m["status"] }
+
+      # stderr must carry only progress lines cleanly
+      assert_progress_only_stderr(stderr, expected_total: 4, workers: 2)
+
+      # Verify parallel workers used distinct temp dirs, expected env vars, and overlapped
+      records = File.readlines(log_file, chomp: true).map { |line| line.split("|") }
+      baseline_recs = records.select { |r| r[0] == "baseline" }.sort_by { |r| r[1] }
+      mutant_recs = records.select { |r| r[0] == "mutant" }
+
+      assert_equal 2, baseline_recs.size, "Expected baseline to run on both workers"
+      assert_equal [["1", ""], ["2", "2"]], baseline_recs.map { |r| [r[1], r[2]] }
+
+      assert_equal 4, mutant_recs.size
+      w1_recs = mutant_recs.select { |r| r[1] == "1" }
+      w2_recs = mutant_recs.select { |r| r[1] == "2" }
+      refute_empty w1_recs, "Expected worker 1 to execute at least one mutant"
+      refute_empty w2_recs, "Expected worker 2 to execute at least one mutant"
+
+      assert w1_recs.all? { |r| r[2] == "" }, "Worker 1 must override parent TEST_ENV_NUMBER to ''"
+      assert w2_recs.all? { |r| r[2] == "2" }, "Worker 2 must set TEST_ENV_NUMBER='2'"
+
+      w1_dirs = w1_recs.map { |r| File.expand_path(r[3]) }.uniq
+      w2_dirs = w2_recs.map { |r| File.expand_path(r[3]) }.uniq
+      assert_equal 1, w1_dirs.size
+      assert_equal 1, w2_dirs.size
+      refute_equal w1_dirs.first, w2_dirs.first, "Workers must execute in independent temporary directories"
+      refute_equal File.realpath(dir), w1_dirs.first
+      refute_equal File.realpath(dir), w2_dirs.first
+      assert mutant_recs.any? { |r| r[4] == "true" }, "Expected worker 1 and worker 2 to overlap concurrently"
+
+      # Normal exit must leave zero temporary directories or tempfiles in TMPDIR
+      assert_equal [], Dir.children(tmp_root), "Expected all temporary directories to be removed after normal exit"
+    end
+  end
+
+  def test_json_format_reports_killed_survived_timeout_ignored_and_list
+    Dir.mktmpdir do |dir|
+      write_file(dir, "lib/mix.rb", <<~RUBY)
+        class Mix
+          def self.branch(flag, delay)
+            if flag
+              sleep delay
+              :waited
+            else
+              :skipped
+            end
+          end
+
+          def self.untested
+            true
+          end
+
+          def self.ignored_flag
+            true # rbymtnts:disable boolean
+          end
+        end
+      RUBY
+
+      write_file(dir, "test/mix_test.rb", <<~RUBY)
+        require "minitest/autorun"
+        require "mix"
+
+        class MixTest < Minitest::Test
+          def test_branch
+            assert_equal :waited, Mix.branch(true, 0.0)
+            assert_equal :skipped, Mix.branch(false, 4.0)
+          end
+        end
+      RUBY
+
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        test_command: "#{RbConfig.ruby} -Ilib:test test/mix_test.rb"
+        ignore:
+          - method: Mix.ignored_flag
+            mutators:
+              - method_body
+      YAML
+
+      # --list --format json
+      list_out, list_err, list_status = run_cli(["--list", "--format", "json"], chdir: dir)
+      assert_equal 0, list_status.exitstatus, "stderr: #{list_err}"
+      assert_equal "", list_err
+      list_json = JSON.parse(list_out)
+      assert_equal 5, list_json["total"]
+      assert_equal 2, list_json["ignored"]
+      assert_equal 5, list_json["mutations"].size
+
+      # Full run with --format json: 2 killed, 2 survived (untested), 1 timeout (if flag -> if true), 2 ignored
+      stdout, stderr, status = run_cli(["--timeout", "1.5", "--format", "json"], chdir: dir)
+      assert_equal 1, status.exitstatus, "stderr: #{stderr}\nstdout: #{stdout}"
+      assert_progress_only_stderr(stderr, expected_total: 5, workers: 1)
+
+      parsed = JSON.parse(stdout)
+      assert_equal(
+        {"total" => 5, "killed" => 2, "survived" => 2, "timeout" => 1, "ignored" => 2, "score" => 40.0},
+        parsed["summary"]
+      )
+      assert_in_delta 1.5, parsed["timeout_seconds"], 0.001
+      assert_operator parsed["baseline_duration"], :>=, 0.0
+
+      by_status = parsed["mutations"].group_by { |m| m["status"] }
+      assert_equal 2, by_status["killed"].size
+      assert_equal 2, by_status["survived"].size
+      assert_equal 1, by_status["timeout"].size
+
+      timeout_mut = by_status["timeout"].first
+      assert_equal "lib/mix.rb", timeout_mut["file_path"]
+      assert_equal 3, timeout_mut["start_line"]
+      assert_equal "conditional", timeout_mut["mutator"]
+      assert_equal "Mix.branch", timeout_mut["method_scope"]
+      assert_equal "flag", timeout_mut["original"]
+      assert_equal "true", timeout_mut["replacement"]
+    end
+  end
+
+  def test_invalid_jobs_and_format_exit_2
+    Dir.mktmpdir do |dir|
+      write_file(dir, "lib/sample.rb", "true\n")
+
+      [
+        ["--jobs", "0", "--list"],
+        ["-j", "0", "--list"],
+        ["--jobs", "-2", "--list"],
+        ["--jobs", "abc", "--list"],
+        ["--jobs", "1.5", "--list"]
+      ].each do |args|
+        out, err, status = run_cli(args, chdir: dir)
+        assert_equal 2, status.exitstatus, "Expected exit 2 for #{args.inspect}"
+        assert_equal "", out
+        assert_match(/jobs must be an integer >= 1/, err)
+      end
+
+      [
+        ["--format", "xml", "--list"],
+        ["--format", "JSON", "--list"],
+        ["--format", "", "--list"]
+      ].each do |args|
+        out, err, status = run_cli(args, chdir: dir)
+        assert_equal 2, status.exitstatus, "Expected exit 2 for #{args.inspect}"
+        assert_equal "", out
+        assert_match(/format must be one of text, json/, err)
+      end
+
+      # --help / --version take precedence over invalid --jobs / --format values
+      help_out, help_err, help_status = run_cli(["--help", "--jobs", "0", "--format", "xml"], chdir: dir)
+      assert_equal 0, help_status.exitstatus
+      assert_equal "", help_err
+      assert_includes help_out, "Usage: rbymtnts"
+
+      ver_out, ver_err, ver_status = run_cli(["--version", "--format", "xml"], chdir: dir)
+      assert_equal 0, ver_status.exitstatus
+      assert_equal "", ver_err
+      assert_equal "rbymtnts #{Rbymtnts::VERSION}\n", ver_out
+    end
+  end
+
+  def test_sigint_and_sigterm_terminate_process_groups_and_remove_all_worker_temp_dirs
+    %w[INT TERM].each do |signal_name|
+      Dir.mktmpdir do |parent|
+        dir = File.join(parent, "project")
+        tmp_root = File.join(parent, "tmpdir")
+        pids_dir = File.join(parent, "pids")
+        FileUtils.mkdir_p([dir, tmp_root, pids_dir])
+
+        write_file(dir, "lib/sample.rb", <<~RUBY)
+          class Sample
+            def self.a
+              true
+            end
+
+            def self.b
+              true
+            end
+          end
+        RUBY
+
+        write_file(dir, "test/sample_test.rb", <<~RUBY)
+          require "sample"
+
+          if Sample.a != true || Sample.b != true
+            worker = ENV["RBYMTNTS_WORKER"]
+            gc_pid_file = File.join(#{pids_dir.inspect}, "grandchild-\#{worker}.pid")
+            child_pid_file = File.join(#{pids_dir.inspect}, "child-\#{worker}.pid")
+            gc_code = "trap('TERM') {}; File.write(\#{"\#{gc_pid_file}.tmp".inspect}, Process.pid.to_s); File.rename(\#{"\#{gc_pid_file}.tmp".inspect}, \#{gc_pid_file.inspect}); sleep 30"
+            child = Process.spawn(#{RbConfig.ruby.inspect}, "-e", gc_code)
+            File.write("\#{child_pid_file}.tmp", "\#{Process.pid},\#{child}")
+            File.rename("\#{child_pid_file}.tmp", child_pid_file)
+            Process.wait(child)
+            exit 1
+          end
+          exit 0
+        RUBY
+
+        test_cmd = "#{RbConfig.ruby} -Ilib test/sample_test.rb"
+        write_file(dir, ".rbymtnts.yml", "test_command: \"#{test_cmd}\"\n")
+
+        stdout_r, stdout_w = IO.pipe
+        stderr_r, stderr_w = IO.pipe
+        pid = nil
+        recorded_pids = []
+        begin
+          pid = Process.spawn(
+            {"TMPDIR" => tmp_root},
+            RbConfig.ruby,
+            EXE_PATH,
+            "-j",
+            "2",
+            "--format",
+            "json",
+            chdir: dir,
+            out: stdout_w,
+            err: stderr_w
+          )
+          stdout_w.close
+          stderr_w.close
+
+          # Wait until both workers have spawned their child & stubborn grandchild processes
+          deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 10.0
+          expected_files = %w[child-1.pid child-2.pid grandchild-1.pid grandchild-2.pid].map { |f| File.join(pids_dir, f) }
+          sleep 0.02 until expected_files.all? { |f| File.file?(f) } || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+          assert expected_files.all? { |f| File.file?(f) }, "Expected both workers and grandchildren to start before SIG#{signal_name}"
+
+          # Confirm multiple worker temp dirs exist before sending signal
+          assert_operator Dir.children(tmp_root).count { |e| e.start_with?("rbymtnts-") }, :>=, 2
+
+          recorded_pids = %w[child-1.pid child-2.pid].flat_map do |f|
+            File.read(File.join(pids_dir, f)).strip.split(",").map { |s| Integer(s) }
+          end
+          assert_equal 4, recorded_pids.size, "Expected 2 worker child PIDs and 2 grandchild PIDs"
+
+          Process.kill(signal_name, pid)
+
+          wait_thread = Process.detach(pid)
+          assert wait_thread.join(10.0), "Expected rbymtnts to exit promptly after SIG#{signal_name}"
+          status = wait_thread.value
+          stdout = stdout_r.read
+          stderr = stderr_r.read
+
+          assert_equal 128 + Signal.list[signal_name], status.exitstatus, "stderr: #{stderr}"
+          assert_equal "", stdout, "Interrupted run must not emit partial stdout report"
+          assert_includes stderr, "Interrupted (SIG#{signal_name})"
+
+          # Every worker child and grandchild process must be terminated
+          recorded_pids.each do |child_pid|
+            refute process_alive?(child_pid), "Process #{child_pid} must be terminated on SIG#{signal_name}"
+          end
+
+          # Zero leftover temp directories or tempfiles in TMPDIR
+          assert_equal [], Dir.children(tmp_root), "All worker temp dirs must be removed after SIG#{signal_name}"
+        ensure
+          [stdout_r, stdout_w, stderr_r, stderr_w].each { |io| io.close unless io.closed? }
+          recorded_pids.each do |child_pid|
+            Process.kill("KILL", child_pid)
+          rescue Errno::ESRCH, Errno::EPERM
+            nil
+          end
+          if pid
+            begin
+              Process.kill("KILL", pid)
+            rescue Errno::ESRCH, Errno::EPERM
+              nil
+            end
+          end
+        end
+      end
+    end
+  end
+
   private
 
-  def run_cli(args, chdir:)
-    Open3.capture3(RbConfig.ruby, EXE_PATH, *args, chdir: chdir)
+  def run_cli(args, chdir:, env: {})
+    Open3.capture3(env, RbConfig.ruby, EXE_PATH, *args, chdir: chdir)
+  end
+
+  def assert_progress_only_stderr(stderr, expected_total:, workers:)
+    lines = stderr.lines.map(&:chomp)
+    assert_equal 2 + expected_total, lines.size, "Unexpected stderr lines:\n#{stderr}"
+    assert_equal "Running baseline...", lines[0]
+    worker_label = (workers == 1) ? "1 worker" : "#{workers} workers"
+    mutation_label = (expected_total == 1) ? "1 mutation" : "#{expected_total} mutations"
+    assert_match(
+      /\ABaseline passed in \d+\.\d{2}s \(timeout: \d+\.\d{2}s\)\. Running #{Regexp.escape(mutation_label)} with #{Regexp.escape(worker_label)}\.\.\.\z/,
+      lines[1]
+    )
+    lines[2..].each_with_index do |line, idx|
+      assert_match(
+        /\A\[#{idx + 1}\/#{expected_total}\] (KILLED|SURVIVED|TIMEOUT) \S+ \([a-z_]+\) \d+\.\d{2}s\z/,
+        line
+      )
+    end
   end
 
   def with_sample_project(include_untested_flag: false, failing_baseline: false)

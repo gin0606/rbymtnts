@@ -9,12 +9,14 @@ module Rbymtnts
     EXIT_ERROR = 2
 
     class Options
-      attr_reader :config_path, :test_command, :timeout, :list, :base, :uncommitted, :paths, :early_output
+      attr_reader :config_path, :test_command, :jobs, :timeout, :format, :list, :base, :uncommitted, :paths, :early_output
 
-      def initialize(config_path:, test_command:, timeout:, list:, base:, uncommitted:, paths:, early_output:)
+      def initialize(config_path:, test_command:, jobs:, timeout:, format:, list:, base:, uncommitted:, paths:, early_output:)
         @config_path = config_path
         @test_command = test_command
+        @jobs = jobs
         @timeout = timeout
+        @format = format
         @list = list
         @base = base
         @uncommitted = uncommitted
@@ -44,13 +46,17 @@ module Rbymtnts
         root: @root,
         config_path: parsed.config_path,
         test_command: parsed.test_command,
+        jobs: parsed.jobs,
         timeout: parsed.timeout,
+        format: parsed.format || Config::DEFAULT_FORMAT,
         paths: parsed.paths.empty? ? nil : parsed.paths,
         list: parsed.list,
         base: parsed.base,
         uncommitted: parsed.uncommitted
       )
       execute(config)
+    rescue InterruptedError => e
+      e.exit_status
     rescue => e
       @stderr.puts("Error: #{e.message}")
       EXIT_ERROR
@@ -59,8 +65,9 @@ module Rbymtnts
     private
 
     def execute(config)
-      runner = Runner.new(config: config, root: @root)
-      reporter = Reporter::Text.new
+      progress = config.list? ? nil : Reporter::Progress.new(@stderr)
+      runner = Runner.new(config: config, root: @root, progress: progress)
+      reporter = build_reporter(config.format)
 
       if config.list?
         list_result = runner.list
@@ -73,10 +80,21 @@ module Rbymtnts
       run_result.passed? ? EXIT_OK : EXIT_UNRESOLVED
     end
 
+    def build_reporter(format)
+      case format
+      when "json"
+        Reporter::Json.new
+      else
+        Reporter::Text.new
+      end
+    end
+
     def parse_options(argv)
       config_path = nil #: String?
       test_command = nil #: String?
+      raw_jobs = nil #: String?
       timeout = nil #: Float?
+      raw_format = nil #: String?
       list = false
       base = nil #: String?
       uncommitted = false
@@ -93,8 +111,16 @@ module Rbymtnts
           test_command = command
         end
 
+        opts.on("-j", "--jobs N", "Number of parallel workers (default: #{Config::DEFAULT_JOBS})") do |value|
+          raw_jobs = value
+        end
+
         opts.on("--timeout SECONDS", "Timeout in seconds per mutant") do |value|
           timeout = parse_timeout(value)
+        end
+
+        opts.on("--format FORMAT", "Output format: text or json (default: #{Config::DEFAULT_FORMAT})") do |value|
+          raw_format = value
         end
 
         opts.on("--base REF", "Mutate only lines changed since merge-base with REF (including uncommitted and untracked)") do |ref|
@@ -119,20 +145,39 @@ module Rbymtnts
       end
 
       paths = parser.parse(argv.dup)
-      if early_output.nil? && !base.nil? && uncommitted
-        raise ConfigError, "Cannot specify both --base and --uncommitted"
+      jobs = nil #: Integer?
+      format = nil #: String?
+      if early_output.nil?
+        if !base.nil? && uncommitted
+          raise ConfigError, "Cannot specify both --base and --uncommitted"
+        end
+        jobs = parse_jobs(raw_jobs) unless raw_jobs.nil?
+        format = Config.validate_format(raw_format) unless raw_format.nil?
       end
 
       Options.new(
         config_path: config_path,
         test_command: test_command,
+        jobs: jobs,
         timeout: timeout,
+        format: format,
         list: list,
         base: base,
         uncommitted: uncommitted,
         paths: paths,
         early_output: early_output
       )
+    end
+
+    def parse_jobs(value)
+      parsed = Integer(value, 10)
+      unless parsed >= 1
+        raise ConfigError, "jobs must be an integer >= 1: #{value}"
+      end
+
+      parsed
+    rescue ArgumentError, TypeError
+      raise ConfigError, "jobs must be an integer >= 1: #{value}"
     end
 
     def parse_timeout(value)

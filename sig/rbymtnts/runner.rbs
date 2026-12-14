@@ -2,21 +2,34 @@ module Rbymtnts
   class Runner
     AUTO_TIMEOUT_MULTIPLIER: Float
     MIN_AUTO_TIMEOUT: Float
+    SIGNAL_BYTES: Hash[String, String]
 
     interface _CommandRunner
       def run: (String command, chdir: String, ?timeout: Float?, ?env: Hash[String, String?]) -> CommandRunner::Result
+    end
+
+    interface _Progress
+      def baseline_started: () -> void
+      def baseline_finished: (duration: Float, timeout: Float, total_mutations: Integer, workers: Integer) -> void
+      def mutation_finished: (completed: Integer, total: Integer, result: MutationResult) -> void
+      def interrupted: (String signal_name) -> void
     end
 
     @config: Config
     @root: String
     @generator: Generator
     @command_runner: _CommandRunner
+    @progress: _Progress?
+    @signal_mutex: Thread::Mutex
+    @interrupted_signal: String?
+    @pending_signal: String?
 
     def initialize: (
       config: Config,
       ?root: String,
       ?generator: Generator,
-      ?command_runner: _CommandRunner
+      ?command_runner: _CommandRunner,
+      ?progress: _Progress?
     ) -> void
 
     def list: () -> ListResult
@@ -26,15 +39,49 @@ module Rbymtnts
 
     def discover_mutations: () -> [Hash[String, String], Array[Mutation], Integer]
     def collect_git_diff: () -> GitDiff::Changes?
-    def run_baseline: (String test_command, Workspace workspace) -> CommandRunner::Result
+    def run_baselines: (String test_command, Array[Workspace] workspaces) -> Float
+    def run_baseline: (String test_command, Workspace workspace, worker_number: Integer, multi_worker: bool) -> CommandRunner::Result
     def compute_timeout: (Float baseline_duration) -> Float
+    def open_workspace: (String source_root, copy_exclude: Array[String]) -> Workspace
+    def worker_env: (Integer worker_number) -> Hash[String, String]
+    def execute_mutations: (
+      Array[Mutation] mutations,
+      Hash[String, String] sources,
+      String test_command,
+      Array[Workspace] workspaces,
+      Float timeout
+    ) -> Array[MutationResult]
+    def execute_sequential: (
+      Array[Mutation] mutations,
+      Hash[String, String] sources,
+      String test_command,
+      Workspace workspace,
+      Float timeout
+    ) -> Array[MutationResult]
+    def execute_parallel: (
+      Array[Mutation] mutations,
+      Hash[String, String] sources,
+      String test_command,
+      Array[Workspace] workspaces,
+      Float timeout
+    ) -> Array[MutationResult]
+    def cleanup_aborted_threads: (Array[Thread] threads, ?queue: Thread::Queue[[Integer, Mutation]]?) -> void
     def run_mutation: (
       Mutation mutation,
       String source_bytes,
       String test_command,
       Workspace workspace,
-      Float timeout
+      Float timeout,
+      Hash[String, String] env
     ) -> MutationResult
+    def with_signal_handling: [T] () { () -> T } -> T
+    def start_signal_monitor: (IO read_io) -> Thread
+    def notify_interrupted: (String sig) -> void
+    def reset_signal_state: () -> void
+    def cancelled?: () -> bool
+    def check_cancelled!: () -> void
+    def cancel_command_runner: (signal_name: String, force: bool) -> void
+    def reset_command_runner_cancellation: () -> void
     def classify: (CommandRunner::Result cmd_result) -> MutationResult::status
   end
 end
