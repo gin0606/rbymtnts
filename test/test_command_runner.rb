@@ -133,4 +133,96 @@ class TestCommandRunner < Minitest::Test
       assert_operator result.duration, :<, 1.5
     end
   end
+
+  def test_passes_custom_env_and_overrides_existing_env_with_empty_string
+    Dir.mktmpdir do |dir|
+      previous = ENV["RBYMTNTS_TEST_OVERRIDE"]
+      ENV["RBYMTNTS_TEST_OVERRIDE"] = "parent_value"
+      begin
+        runner = Rbymtnts::CommandRunner.new
+        res = runner.run(
+          "#{RbConfig.ruby} -e 'puts [ENV.key?(\"RBYMTNTS_TEST_OVERRIDE\"), ENV[\"RBYMTNTS_TEST_OVERRIDE\"].inspect, ENV[\"RBYMTNTS_CUSTOM\"]].join(\"|\")'",
+          chdir: dir,
+          timeout: 5.0,
+          env: {"RBYMTNTS_TEST_OVERRIDE" => "", "RBYMTNTS_CUSTOM" => "worker-2"}
+        )
+
+        assert_predicate res, :success?
+        assert_equal 'true|""|worker-2', res.stdout.strip
+      ensure
+        ENV["RBYMTNTS_TEST_OVERRIDE"] = previous
+      end
+    end
+  end
+
+  def test_cleans_up_lingering_grandchild_process_group_after_direct_child_exits
+    Dir.mktmpdir do |dir|
+      pid_file = File.join(dir, "orphan.pid")
+      script = File.join(dir, "spawn_orphan.rb")
+      child_code = "File.write(#{pid_file.inspect}, Process.pid.to_s); sleep 30"
+      File.write(script, <<~RUBY)
+        child = Process.spawn(#{RbConfig.ruby.inspect}, "-e", #{child_code.inspect})
+        Process.detach(child)
+        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 2.0
+        sleep 0.01 until File.file?(#{pid_file.inspect}) || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+      RUBY
+
+      runner = Rbymtnts::CommandRunner.new(kill_grace: 0.2)
+      result = runner.run("#{RbConfig.ruby} #{script}", chdir: dir, timeout: 5.0)
+
+      assert_predicate result, :success?
+      assert File.file?(pid_file), "Expected grandchild to have started before direct child exited"
+
+      grandchild_pid = Integer(File.read(pid_file).strip)
+      begin
+        refute process_alive?(grandchild_pid), "Lingering grandchild #{grandchild_pid} must be terminated on exit"
+      ensure
+        begin
+          Process.kill("KILL", grandchild_pid)
+        rescue Errno::ESRCH, Errno::EPERM
+          nil
+        end
+      end
+    end
+  end
+
+  def test_timeout_gives_grandchild_grace_period_after_direct_child_exits_on_sigterm
+    Dir.mktmpdir do |dir|
+      ready_file = File.join(dir, "grandchild.ready")
+      graceful_file = File.join(dir, "grandchild.graceful")
+      script = File.join(dir, "spawn_graceful.rb")
+      child_code = <<~RUBY
+        trap("TERM") do
+          sleep 0.08
+          File.write(#{graceful_file.inspect}, "cleaned")
+          exit 0
+        end
+        File.write(#{ready_file.inspect}, Process.pid.to_s)
+        sleep 30
+      RUBY
+      File.write(script, <<~RUBY)
+        child = Process.spawn(#{RbConfig.ruby.inspect}, "-e", #{child_code.inspect})
+        Process.wait(child)
+      RUBY
+
+      runner = Rbymtnts::CommandRunner.new(kill_grace: 0.5)
+      result = runner.run("#{RbConfig.ruby} #{script}", chdir: dir, timeout: 0.3)
+
+      assert_predicate result, :timed_out?
+      assert File.file?(ready_file), "Expected grandchild to start before timeout"
+      assert File.file?(graceful_file), "Expected grandchild to finish graceful SIGTERM cleanup during kill_grace"
+      assert_equal "cleaned", File.read(graceful_file)
+    end
+  end
+
+  private
+
+  def process_alive?(pid)
+    Process.kill(0, pid)
+    true
+  rescue Errno::ESRCH
+    false
+  rescue Errno::EPERM
+    true
+  end
 end
