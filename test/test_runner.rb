@@ -5,6 +5,8 @@ require "tmpdir"
 require "fileutils"
 
 class TestRunner < Minitest::Test
+  include GitTestHelper
+
   class StubCommandRunner
     attr_reader :calls
 
@@ -418,6 +420,117 @@ class TestRunner < Minitest::Test
       assert_equal 2, run_result.summary.total
       assert_equal 2, run_result.summary.killed
       assert_equal 4, run_result.summary.ignored
+    end
+  end
+
+  def test_diff_mode_scopes_mutations_and_ignored_counts_to_changed_lines_and_respects_paths_and_exclude
+    with_clean_git_env do
+      Dir.mktmpdir do |dir|
+        init_git_repo(dir)
+        FileUtils.mkdir_p(File.join(dir, "lib"))
+        File.write(File.join(dir, "lib/sample.rb"), <<~RUBY)
+          class Sample
+            def compute(a, b)
+              ignored_unchanged = true # rbymtnts:disable boolean
+              x = a + 1
+              y = b + 2
+              x + y
+            end
+
+            def untouched
+              true
+            end
+          end
+        RUBY
+        File.write(File.join(dir, "lib/excluded.rb"), "def ex\n  true\nend\n")
+        File.write(File.join(dir, "lib/other.rb"), "def other\n  true\nend\n")
+        run_git!(dir, "add", ".")
+        run_git!(dir, "commit", "-m", "initial")
+
+        # Modify lines 5..6 AND line 10 (disjoint hunks) in lib/sample.rb
+        File.write(File.join(dir, "lib/sample.rb"), <<~RUBY)
+          class Sample
+            def compute(a, b)
+              ignored_unchanged = true # rbymtnts:disable boolean
+              x = a + 1
+              y = b + 20
+              x + y # rbymtnts:disable arithmetic
+            end
+
+            def untouched
+              false
+            end
+          end
+        RUBY
+        # Modify excluded file and another file outside explicit paths
+        File.write(File.join(dir, "lib/excluded.rb"), "def ex\n  false\nend\n")
+        File.write(File.join(dir, "lib/other.rb"), "def other\n  false\nend\n")
+        # Add untracked file inside lib/
+        File.write(File.join(dir, "lib/untracked.rb"), "def fresh\n  true\nend\n")
+        File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+          test_command: rake test
+          exclude:
+            - lib/excluded.rb
+        YAML
+
+        config = Rbymtnts::Config.load(
+          root: dir,
+          paths: ["lib/sample.rb", "lib/excluded.rb", "lib/untracked.rb"],
+          uncommitted: true
+        )
+        runner = Rbymtnts::Runner.new(config: config, root: dir)
+        list_result = runner.list
+
+        # lib/sample.rb has two disjoint hunks (lines 5..6 and line 10):
+        #   - method_body (lines 3..6) overlaps 5..6 -> active
+        #   - line 3 (ignored_unchanged) does NOT overlap either hunk -> skipped (NOT in ignored_count)
+        #   - line 4 (a + 1) does NOT overlap either hunk -> skipped
+        #   - line 5 (b + 20) overlaps 5..6 -> active arithmetic
+        #   - line 6 (x + y # rbymtnts:disable arithmetic) overlaps 5..6 -> counted in ignored_count (1)
+        #   - line 10 (false) overlaps 10..10 -> active method_body + boolean
+        # lib/excluded.rb -> excluded by config exclude
+        # lib/other.rb -> excluded by explicit paths intersection
+        # lib/untracked.rb -> untracked, all lines mutated (method_body + boolean)
+        found = list_result.mutations.map { |m| [m.file_path, m.start_line, m.end_line, m.mutator] }
+        assert_equal(
+          [
+            ["lib/sample.rb", 3, 6, "method_body"],
+            ["lib/sample.rb", 5, 5, "arithmetic"],
+            ["lib/sample.rb", 10, 10, "method_body"],
+            ["lib/sample.rb", 10, 10, "boolean"],
+            ["lib/untracked.rb", 2, 2, "method_body"],
+            ["lib/untracked.rb", 2, 2, "boolean"]
+          ],
+          found
+        )
+        assert_equal 1, list_result.ignored_count
+      end
+    end
+  end
+
+  def test_diff_mode_delete_only_and_unchanged_rename_produce_zero_mutations_and_skip_baseline
+    with_clean_git_env do
+      Dir.mktmpdir do |dir|
+        init_git_repo(dir)
+        FileUtils.mkdir_p(File.join(dir, "lib"))
+        File.write(File.join(dir, "lib/shrink.rb"), "def f\n  a = true\n  b = false\n  a\nend\n")
+        File.write(File.join(dir, "lib/move_me.rb"), "def m\n  true\nend\n")
+        run_git!(dir, "add", ".")
+        run_git!(dir, "commit", "-m", "initial")
+
+        # Delete line 3 only (count=0) and rename move_me.rb without edits
+        File.write(File.join(dir, "lib/shrink.rb"), "def f\n  a = true\n  a\nend\n")
+        run_git!(dir, "mv", "lib/move_me.rb", "lib/moved.rb")
+
+        stub = StubCommandRunner.new([])
+        config = Rbymtnts::Config.load(root: dir, test_command: "rake test", uncommitted: true)
+        run_result = Rbymtnts::Runner.new(config: config, root: dir, command_runner: stub).run
+
+        assert_equal 0, stub.calls.size
+        assert_predicate run_result, :passed?
+        assert_equal 0, run_result.summary.total
+        assert_equal 100.0, run_result.summary.score
+      end
     end
   end
 

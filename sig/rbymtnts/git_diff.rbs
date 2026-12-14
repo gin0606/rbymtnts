@@ -1,0 +1,57 @@
+module Rbymtnts
+  class GitDiff
+    HUNK_HEADER: Regexp
+    DIFF_HEADER: String
+    PLUS_HEADER: String
+    DEV_NULL: String
+    B_PREFIX: String
+    OCTAL_PREFIX: Regexp
+    GIT_PATH_ENV_VARS: Array[String]
+    SIMPLE_ESCAPES: Hash[String, String]
+
+    class Changes
+      attr_reader tracked: Hash[String, Array[Range[Integer]]]
+      attr_reader untracked: Set[String]
+
+      @tracked_bytes: Hash[String, Array[Range[Integer]]]
+      @untracked_bytes: Set[String]
+
+      def initialize: (
+        ?tracked: Hash[String, Array[Range[Integer]]],
+        ?untracked: Array[String]
+      ) -> void
+
+      def include_file?: (String rel_path) -> bool
+      def untracked?: (String rel_path) -> bool
+      def ranges_for: (String rel_path) -> (Array[Range[Integer]] | :all | nil)
+      def match_lines?: (String rel_path, Integer start_line, Integer end_line) -> bool
+      def match?: (Mutation mutation) -> bool
+      def empty?: () -> bool
+    end
+
+    @root: String
+    @real_root: String
+
+    def self.normalize_range: (Range[Integer] range) -> Range[Integer]?
+    def self.ranges_overlap?: (Array[Range[Integer]] ranges, Integer start_line, Integer end_line) -> bool
+    def self.parse_diff: (String diff_text) -> Hash[String, Array[Range[Integer]]]
+    private def self.parse_hunk_header: (String line) -> [Integer, Integer]?
+    def self.parse_plus_path: (String line) -> String?
+    private def self.unquote_c_path: (String raw) -> String?
+    def self.decode_path: (String bytes) -> String
+
+    def initialize: (?root: String) -> void
+    def collect: (?base: String?, ?uncommitted: bool) -> Changes
+
+    private
+
+    def ensure_git_work_tree!: () -> void
+    def resolve_commit: (String ref) -> String
+    def resolve_merge_base: (String base) -> String
+    def list_untracked_files: () -> Array[String]
+    def run_git: (String subcommand, *String args, ?git_options: Array[String]) -> String
+    def capture_git: (*String args) -> [String, String, Process::Status]
+    def git_env: () -> Hash[String, String]
+    def format_stderr: (String stderr) -> String
+  end
+end

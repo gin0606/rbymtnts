@@ -38,7 +38,7 @@ module Rbymtnts
       active
     end
 
-    def generate_filtered(file_path, source_bytes)
+    def generate_filtered(file_path, source_bytes, line_ranges: nil)
       binary = source_bytes.b
       parse_result = self.class.parse_source(binary, file_path: file_path)
 
@@ -52,6 +52,8 @@ module Rbymtnts
           def_line = (mutator.name == Mutators::MethodBody::NAME) ? node.location.start_line : nil
 
           mutator.mutate(node).each do |location, replacement|
+            next if line_ranges && !GitDiff.ranges_overlap?(line_ranges, location.start_line, location.end_line)
+
             candidate = build_mutation(
               file_path,
               binary,

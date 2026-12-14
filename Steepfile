@@ -6,6 +6,7 @@ target :lib do
 
   library "digest"
   library "fileutils"
+  library "open3"
   library "optparse"
   library "pathname"
   library "tempfile"

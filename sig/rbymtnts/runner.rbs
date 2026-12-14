@@ -25,6 +25,7 @@ module Rbymtnts
     private
 
     def discover_mutations: () -> [Hash[String, String], Array[Mutation], Integer]
+    def collect_git_diff: () -> GitDiff::Changes?
     def run_baseline: (String test_command, Workspace workspace) -> CommandRunner::Result
     def compute_timeout: (Float baseline_duration) -> Float
     def run_mutation: (

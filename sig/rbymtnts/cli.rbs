@@ -14,6 +14,8 @@ module Rbymtnts
       attr_reader test_command: String?
       attr_reader timeout: Float?
       attr_reader list: bool
+      attr_reader base: String?
+      attr_reader uncommitted: bool
       attr_reader paths: Array[String]
       attr_reader early_output: String?
 
@@ -22,6 +24,8 @@ module Rbymtnts
         test_command: String?,
         timeout: Float?,
         list: bool,
+        base: String?,
+        uncommitted: bool,
         paths: Array[String],
         early_output: String?
       ) -> void

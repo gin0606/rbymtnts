@@ -15,4 +15,7 @@ module Rbymtnts
 
   class ExecutionError < Error
   end
+
+  class GitError < Error
+  end
 end

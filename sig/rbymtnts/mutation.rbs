@@ -160,7 +160,11 @@ module Rbymtnts
 
     def initialize: (?mutators: Array[Mutators::_Mutator]) -> void
     def generate: (String file_path, String source_bytes) -> Array[Mutation]
-    def generate_filtered: (String file_path, String source_bytes) { (Mutation) -> bool } -> [Array[Mutation], Integer]
+    def generate_filtered: (
+      String file_path,
+      String source_bytes,
+      ?line_ranges: Array[Range[Integer]]?
+    ) { (Mutation) -> bool } -> [Array[Mutation], Integer]
 
     private
 

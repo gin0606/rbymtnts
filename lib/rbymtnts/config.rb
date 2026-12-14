@@ -9,7 +9,8 @@ module Rbymtnts
     DEFAULT_COPY_EXCLUDE = %w[.git tmp log node_modules .bundle vendor/bundle .axon].freeze
     ALLOWED_KEYS = %w[test_command paths exclude jobs timeout copy_exclude disabled_mutators ignore].freeze
 
-    attr_reader :test_command, :paths, :exclude, :jobs, :timeout, :copy_exclude, :disabled_mutators, :ignore, :list
+    attr_reader :test_command, :paths, :exclude, :jobs, :timeout, :copy_exclude, :disabled_mutators, :ignore, :list,
+      :base, :uncommitted
 
     def self.default_paths(root)
       %w[lib app].filter_map do |dir|
@@ -17,7 +18,16 @@ module Rbymtnts
       end
     end
 
-    def self.load(root: Dir.pwd, config_path: nil, test_command: nil, paths: nil, timeout: nil, list: false)
+    def self.load(
+      root: Dir.pwd,
+      config_path: nil,
+      test_command: nil,
+      paths: nil,
+      timeout: nil,
+      list: false,
+      base: nil,
+      uncommitted: false
+    )
       data = load_yaml(root: root, config_path: config_path)
 
       resolved_test_command = test_command.nil? ? data["test_command"] : test_command
@@ -39,8 +49,20 @@ module Rbymtnts
         copy_exclude: copy_exclude,
         disabled_mutators: disabled_mutators,
         ignore: ignore,
-        list: list
+        list: list,
+        base: base,
+        uncommitted: uncommitted
       )
+    end
+
+    def self.validate_base(value)
+      return nil if value.nil?
+
+      unless value.is_a?(String) && !value.strip.empty?
+        raise ConfigError, "base must be a non-empty string"
+      end
+
+      value.dup.freeze
     end
 
     def self.validate_test_command(value, list:)
@@ -170,13 +192,25 @@ module Rbymtnts
       copy_exclude:,
       disabled_mutators: [],
       ignore: [],
-      list: false
+      list: false,
+      base: nil,
+      uncommitted: false
     )
       unless list == true || list == false
         raise ConfigError, "list must be a boolean"
       end
+      unless uncommitted == true || uncommitted == false
+        raise ConfigError, "uncommitted must be a boolean"
+      end
+
+      validated_base = self.class.validate_base(base)
+      if !validated_base.nil? && uncommitted
+        raise ConfigError, "Cannot specify both --base and --uncommitted"
+      end
 
       @list = list
+      @base = validated_base
+      @uncommitted = uncommitted
       @test_command = self.class.validate_test_command(test_command, list: list)
       @paths = self.class.validate_string_array(paths, "paths")
       @exclude = self.class.validate_string_array(exclude, "exclude")
@@ -189,6 +223,14 @@ module Rbymtnts
 
     def list?
       @list
+    end
+
+    def uncommitted?
+      @uncommitted
+    end
+
+    def diff_mode?
+      !@base.nil? || @uncommitted
     end
 
     def ignored?(mutation)

@@ -12,6 +12,8 @@ module Rbymtnts
   class BaselineError < Error; end
 
   class ExecutionError < Error; end
+
+  class GitError < Error; end
 end
 
 require_relative "rbymtnts/path_matcher"
@@ -31,6 +33,7 @@ require_relative "rbymtnts/mutators"
 require_relative "rbymtnts/ignore_rule"
 require_relative "rbymtnts/config"
 require_relative "rbymtnts/comment_directives"
+require_relative "rbymtnts/git_diff"
 require_relative "rbymtnts/generator"
 require_relative "rbymtnts/workspace"
 require_relative "rbymtnts/command_runner"

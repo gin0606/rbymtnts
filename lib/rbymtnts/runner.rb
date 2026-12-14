@@ -45,12 +45,15 @@ module Rbymtnts
     private
 
     def discover_mutations
+      diff = collect_git_diff
       files = FileFinder.new(
         root: @root,
         paths: @config.paths,
         exclude: @config.exclude,
         copy_exclude: @config.copy_exclude
       ).find
+      files = files.select { |rel_path| diff.include_file?(rel_path) } if diff
+
       sources = {} #: Hash[String, String]
       mutations = [] #: Array[Mutation]
       ignored_count = 0
@@ -59,7 +62,10 @@ module Rbymtnts
         source_bytes = File.binread(File.join(@root, rel_path))
         sources[rel_path] = source_bytes
         directives = CommentDirectives.parse(source_bytes, file_path: rel_path)
-        active, file_ignored = @generator.generate_filtered(rel_path, source_bytes) do |mutation|
+        ranges = diff&.ranges_for(rel_path)
+        line_ranges = ranges.is_a?(Array) ? ranges : nil
+
+        active, file_ignored = @generator.generate_filtered(rel_path, source_bytes, line_ranges: line_ranges) do |mutation|
           @config.ignored?(mutation) || directives.ignored?(mutation)
         end
 
@@ -68,6 +74,12 @@ module Rbymtnts
       end
 
       [sources, mutations, ignored_count]
+    end
+
+    def collect_git_diff
+      return nil unless @config.diff_mode?
+
+      GitDiff.new(root: @root).collect(base: @config.base, uncommitted: @config.uncommitted?)
     end
 
     def run_baseline(test_command, workspace)

@@ -186,6 +186,9 @@ class TestConfig < Minitest::Test
       copy_exclude: [+".git"]
     )
     refute_predicate config, :list?
+    assert_nil config.base
+    refute_predicate config, :uncommitted?
+    refute_predicate config, :diff_mode?
     assert_predicate config.test_command, :frozen?
     assert_predicate config.paths.first, :frozen?
     assert_predicate config.copy_exclude.first, :frozen?
@@ -626,6 +629,46 @@ class TestConfig < Minitest::Test
     )
     assert_equal ["boolean"], config.disabled_mutators
     assert_equal [rule1], config.ignore
+  end
+
+  def test_diff_mode_options_and_validation
+    Dir.mktmpdir do |dir|
+      base_config = Rbymtnts::Config.load(root: dir, list: true, base: +"main")
+      assert_equal "main", base_config.base
+      assert_predicate base_config.base, :frozen?
+      refute_predicate base_config, :uncommitted?
+      assert_predicate base_config, :diff_mode?
+
+      uncommitted_config = Rbymtnts::Config.load(root: dir, list: true, uncommitted: true)
+      assert_nil uncommitted_config.base
+      assert_predicate uncommitted_config, :uncommitted?
+      assert_predicate uncommitted_config, :diff_mode?
+
+      default_config = Rbymtnts::Config.load(root: dir, list: true)
+      assert_nil default_config.base
+      refute_predicate default_config, :uncommitted?
+      refute_predicate default_config, :diff_mode?
+
+      # Simultaneous --base and --uncommitted raises even when test_command is nil
+      err_both = assert_raises(Rbymtnts::ConfigError) do
+        Rbymtnts::Config.load(root: dir, base: "main", uncommitted: true)
+      end
+      assert_match(/Cannot specify both --base and --uncommitted/, err_both.message)
+
+      # Blank or non-string base raises
+      ["", "   ", 123].each do |bad_base|
+        err_base = assert_raises(Rbymtnts::ConfigError) do
+          Rbymtnts::Config.load(root: dir, list: true, base: bad_base)
+        end
+        assert_match(/base must be a non-empty string/, err_base.message)
+      end
+
+      # Non-boolean uncommitted raises
+      err_uncommitted = assert_raises(Rbymtnts::ConfigError) do
+        Rbymtnts::Config.load(root: dir, list: true, uncommitted: "true")
+      end
+      assert_match(/uncommitted must be a boolean/, err_uncommitted.message)
+    end
   end
 
   private

@@ -14,6 +14,8 @@ module Rbymtnts
     attr_reader disabled_mutators: Array[String]
     attr_reader ignore: Array[IgnoreRule]
     attr_reader list: bool
+    attr_reader base: String?
+    attr_reader uncommitted: bool
 
     def self.default_paths: (String root) -> Array[String]
     def self.load: (
@@ -22,9 +24,12 @@ module Rbymtnts
       ?test_command: String?,
       ?paths: Array[String]?,
       ?timeout: Float?,
-      ?list: bool
+      ?list: bool,
+      ?base: String?,
+      ?uncommitted: bool
     ) -> Config
 
+    def self.validate_base: (untyped value) -> String?
     def self.validate_test_command: (untyped value, list: bool) -> String?
     def self.validate_timeout: (untyped value) -> Float?
     def self.validate_jobs: (untyped value) -> Integer
@@ -45,10 +50,14 @@ module Rbymtnts
       copy_exclude: Array[String],
       ?disabled_mutators: Array[String],
       ?ignore: Array[IgnoreRule],
-      ?list: bool
+      ?list: bool,
+      ?base: String?,
+      ?uncommitted: bool
     ) -> void
 
     def list?: () -> bool
+    def uncommitted?: () -> bool
+    def diff_mode?: () -> bool
     def ignored?: (Mutation mutation) -> bool
   end
 end

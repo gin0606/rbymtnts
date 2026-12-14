@@ -8,6 +8,8 @@ require "tmpdir"
 require "fileutils"
 
 class TestE2ECLI < Minitest::Test
+  include GitTestHelper
+
   REPO_ROOT = File.expand_path("..", __dir__)
   EXE_PATH = File.join(REPO_ROOT, "exe/rbymtnts")
 
@@ -208,6 +210,8 @@ class TestE2ECLI < Minitest::Test
       assert_equal "", err_help
       assert_includes out_help, "Usage: rbymtnts"
       assert_includes out_help, "--test-command"
+      assert_includes out_help, "--base"
+      assert_includes out_help, "--uncommitted"
 
       out_ver, err_ver, status_ver = run_cli(["--version"], chdir: dir)
       assert_equal 0, status_ver.exitstatus
@@ -473,6 +477,301 @@ class TestE2ECLI < Minitest::Test
       assert_equal "", err
       assert_includes out, "Summary: total=4 killed=4 survived=0 timeout=0 ignored=9 score=100.00%"
       assert_equal 5, File.readlines(counter_file).size
+    end
+  end
+
+  def test_git_diff_base_mode_targets_only_merge_base_branch_and_uncommitted_changes
+    with_clean_git_env do
+      Dir.mktmpdir do |dir|
+        init_git_repo(dir)
+        test_cmd = "#{RbConfig.ruby} -Ilib:test test/app_test.rb"
+
+        write_file(dir, "lib/main_only.rb", <<~RUBY)
+          class MainOnly
+            def self.flag
+              true
+            end
+          end
+        RUBY
+        write_file(dir, "lib/feature.rb", <<~RUBY)
+          class Feature
+            def self.alpha
+              true
+            end
+
+            def self.beta
+              true
+            end
+          end
+        RUBY
+        write_file(dir, "test/app_test.rb", <<~RUBY)
+          require "minitest/autorun"
+          require "main_only"
+          require "feature"
+
+          class AppTest < Minitest::Test
+            def test_feature
+              assert_equal false, Feature.alpha
+              assert_equal false, Feature.beta
+            end
+          end
+        RUBY
+        write_file(dir, ".rbymtnts.yml", "test_command: \"#{test_cmd}\"\n")
+        run_git!(dir, "add", ".")
+        run_git!(dir, "commit", "-m", "initial")
+
+        # Branch feature from merge-base
+        run_git!(dir, "checkout", "-b", "feature")
+
+        # Advance main with an untested change (if mutated, it would survive and fail)
+        run_git!(dir, "checkout", "main")
+        write_file(dir, "lib/main_only.rb", <<~RUBY)
+          class MainOnly
+            def self.flag
+              false
+            end
+          end
+        RUBY
+        run_git!(dir, "add", "lib/main_only.rb")
+        run_git!(dir, "commit", "-m", "advance main")
+
+        # Switch back to feature: commit alpha change, leave beta change uncommitted
+        run_git!(dir, "checkout", "feature")
+        write_file(dir, "lib/feature.rb", <<~RUBY)
+          class Feature
+            def self.alpha
+              false
+            end
+
+            def self.beta
+              true
+            end
+          end
+        RUBY
+        run_git!(dir, "add", "lib/feature.rb")
+        run_git!(dir, "commit", "-m", "update alpha")
+
+        write_file(dir, "lib/feature.rb", <<~RUBY)
+          class Feature
+            def self.alpha
+              false
+            end
+
+            def self.beta
+              false
+            end
+          end
+        RUBY
+
+        list_out, list_err, list_status = run_cli(["--base", "main", "--list"], chdir: dir)
+        assert_equal 0, list_status.exitstatus, "stderr: #{list_err}"
+        assert_equal "", list_err
+        assert_includes list_out, "lib/feature.rb:3 [method_body]"
+        assert_includes list_out, "lib/feature.rb:3 [boolean]"
+        assert_includes list_out, "lib/feature.rb:7 [method_body]"
+        assert_includes list_out, "lib/feature.rb:7 [boolean]"
+        refute_includes list_out, "lib/main_only.rb"
+        assert_includes list_out, "Total: 4 mutations (ignored: 0)"
+
+        out, err, status = run_cli(["--base", "main"], chdir: dir)
+        assert_equal 0, status.exitstatus, "stderr: #{err}\nstdout: #{out}"
+        assert_equal "", err
+        assert_includes out, "Summary: total=4 killed=4 survived=0 timeout=0 ignored=0 score=100.00%"
+      end
+    end
+  end
+
+  def test_git_diff_uncommitted_targets_staged_unstaged_untracked_and_excludes_gitignored
+    with_clean_git_env do
+      Dir.mktmpdir do |dir|
+        init_git_repo(dir)
+        test_cmd = "#{RbConfig.ruby} -Ilib:test test/suite_test.rb"
+
+        write_file(dir, ".gitignore", "lib/gitignored.rb\n")
+        write_file(dir, "lib/committed.rb", "class Committed\n  def self.val\n    true\n  end\nend\n")
+        write_file(dir, "lib/staged.rb", "class Staged\n  def self.val\n    true\n  end\nend\n")
+        write_file(dir, "lib/unstaged.rb", "class Unstaged\n  def self.val\n    true\n  end\nend\n")
+        write_file(dir, "test/suite_test.rb", <<~RUBY)
+          require "minitest/autorun"
+          require "staged"
+          require "unstaged"
+          require "untracked"
+
+          class SuiteTest < Minitest::Test
+            def test_changed_files
+              assert_equal false, Staged.val
+              assert_equal false, Unstaged.val
+              assert_equal true, Untracked.val
+            end
+          end
+        RUBY
+        write_file(dir, ".rbymtnts.yml", "test_command: \"#{test_cmd}\"\n")
+        run_git!(dir, "add", ".")
+        run_git!(dir, "commit", "-m", "initial")
+
+        # Staged modification
+        write_file(dir, "lib/staged.rb", "class Staged\n  def self.val\n    false\n  end\nend\n")
+        run_git!(dir, "add", "lib/staged.rb")
+        # Unstaged modification
+        write_file(dir, "lib/unstaged.rb", "class Unstaged\n  def self.val\n    false\n  end\nend\n")
+        # Untracked Ruby file
+        write_file(dir, "lib/untracked.rb", "class Untracked\n  def self.val\n    true\n  end\nend\n")
+        # Gitignored untracked Ruby file (untested; would survive if not ignored)
+        write_file(dir, "lib/gitignored.rb", "class Gitignored\n  def self.val\n    true\n  end\nend\n")
+
+        list_out, list_err, list_status = run_cli(["--uncommitted", "--list"], chdir: dir)
+        assert_equal 0, list_status.exitstatus, "stderr: #{list_err}"
+        assert_equal "", list_err
+        assert_includes list_out, "lib/staged.rb:3 [boolean]"
+        assert_includes list_out, "lib/unstaged.rb:3 [boolean]"
+        assert_includes list_out, "lib/untracked.rb:3 [boolean]"
+        refute_includes list_out, "lib/committed.rb"
+        refute_includes list_out, "lib/gitignored.rb"
+        assert_includes list_out, "Total: 6 mutations (ignored: 0)"
+
+        out, err, status = run_cli(["--uncommitted"], chdir: dir)
+        assert_equal 0, status.exitstatus, "stderr: #{err}\nstdout: #{out}"
+        assert_equal "", err
+        assert_includes out, "Summary: total=6 killed=6 survived=0 timeout=0 ignored=0 score=100.00%"
+      end
+    end
+  end
+
+  def test_git_diff_skips_unrelated_lines_in_changed_method_and_respects_exclude
+    with_clean_git_env do
+      Dir.mktmpdir do |dir|
+        init_git_repo(dir)
+        test_cmd = "#{RbConfig.ruby} -Ilib:test test/calc_test.rb"
+
+        write_file(dir, "lib/calc.rb", <<~RUBY)
+          class Calc
+            def self.compute(a, b)
+              unchanged_branch = a > 0
+              changed_value = b + 1
+              unchanged_branch ? changed_value : 0
+            end
+          end
+        RUBY
+        write_file(dir, "lib/generated.rb", "class Generated\n  def self.val\n    true\n  end\nend\n")
+        write_file(dir, "test/calc_test.rb", <<~RUBY)
+          require "minitest/autorun"
+          require "calc"
+
+          class CalcTest < Minitest::Test
+            def test_changed_line_only
+              # Deliberately weak for line 3 (a > 0): never tests a == 0 or a < 0,
+              # so line 3 mutants would survive if not skipped by diff filtering.
+              assert_equal 12, Calc.compute(5, 2)
+            end
+          end
+        RUBY
+        write_file(dir, ".rbymtnts.yml", <<~YAML)
+          test_command: "#{test_cmd}"
+          exclude:
+            - lib/generated.rb
+        YAML
+        run_git!(dir, "add", ".")
+        run_git!(dir, "commit", "-m", "initial")
+
+        # Change only line 4 of Calc.compute AND modify excluded file lib/generated.rb
+        write_file(dir, "lib/calc.rb", <<~RUBY)
+          class Calc
+            def self.compute(a, b)
+              unchanged_branch = a > 0
+              changed_value = b + 10
+              unchanged_branch ? changed_value : 0
+            end
+          end
+        RUBY
+        write_file(dir, "lib/generated.rb", "class Generated\n  def self.val\n    false\n  end\nend\n")
+
+        list_out, list_err, list_status = run_cli(["--uncommitted", "--list"], chdir: dir)
+        assert_equal 0, list_status.exitstatus, "stderr: #{list_err}"
+        assert_equal "", list_err
+        assert_includes list_out, "lib/calc.rb:3-5 [method_body]"
+        assert_includes list_out, "lib/calc.rb:4 [arithmetic] + -> -"
+        refute_includes list_out, "lib/calc.rb:3 ["
+        refute_includes list_out, "lib/calc.rb:5 ["
+        refute_includes list_out, "lib/generated.rb"
+        assert_includes list_out, "Total: 2 mutations (ignored: 0)"
+
+        out, err, status = run_cli(["--uncommitted"], chdir: dir)
+        assert_equal 0, status.exitstatus, "stderr: #{err}\nstdout: #{out}"
+        assert_equal "", err
+        assert_includes out, "Summary: total=2 killed=2 survived=0 timeout=0 ignored=0 score=100.00%"
+      end
+    end
+  end
+
+  def test_git_diff_errors_exit_2
+    with_clean_git_env do
+      Dir.mktmpdir do |non_git_dir|
+        # Non-git directory -> exit 2 for both --uncommitted and --base
+        out, err, status = run_cli(["--uncommitted", "--list"], chdir: non_git_dir)
+        assert_equal 2, status.exitstatus
+        assert_equal "", out
+        assert_match(/Not a git repository/, err)
+
+        out, err, status = run_cli(["--base", "main", "--list"], chdir: non_git_dir)
+        assert_equal 2, status.exitstatus
+        assert_equal "", out
+        assert_match(/Not a git repository/, err)
+
+        # Simultaneous --base and --uncommitted -> exit 2 before reading missing config
+        out, err, status = run_cli(["--base", "main", "--uncommitted", "-c", "missing.yml"], chdir: non_git_dir)
+        assert_equal 2, status.exitstatus
+        assert_equal "", out
+        assert_match(/Cannot specify both --base and --uncommitted/, err)
+
+        # --help takes precedence over mutually exclusive diff flags
+        out_help, err_help, status_help = run_cli(["--base", "main", "--uncommitted", "--help"], chdir: non_git_dir)
+        assert_equal 0, status_help.exitstatus
+        assert_equal "", err_help
+        assert_includes out_help, "Usage: rbymtnts"
+
+        # Blank --base -> exit 2
+        out, err, status = run_cli(["--base", "   ", "--list"], chdir: non_git_dir)
+        assert_equal 2, status.exitstatus
+        assert_equal "", out
+        assert_match(/base must be a non-empty string/, err)
+      end
+
+      Dir.mktmpdir do |git_dir|
+        init_git_repo(git_dir)
+        write_file(git_dir, "lib/a.rb", "true\n")
+        run_git!(git_dir, "add", ".")
+        run_git!(git_dir, "commit", "-m", "initial")
+
+        # Invalid ref -> exit 2
+        out, err, status = run_cli(["--base", "no_such_ref", "--list"], chdir: git_dir)
+        assert_equal 2, status.exitstatus
+        assert_equal "", out
+        assert_match(/Invalid git ref 'no_such_ref'/, err)
+
+        # Flag-like ref -> exit 2
+        out, err, status = run_cli(["--base", "--all", "--list"], chdir: git_dir)
+        assert_equal 2, status.exitstatus
+        assert_equal "", out
+        assert_match(/Invalid git ref '--all'/, err)
+
+        # Orphan branch (merge-base impossible) -> exit 2
+        run_git!(git_dir, "checkout", "--orphan", "unrelated")
+        write_file(git_dir, "lib/b.rb", "false\n")
+        run_git!(git_dir, "add", "lib/b.rb")
+        run_git!(git_dir, "commit", "-m", "orphan")
+
+        out, err, status = run_cli(["--base", "main", "--list"], chdir: git_dir)
+        assert_equal 2, status.exitstatus
+        assert_equal "", out
+        assert_match(/Failed to compute merge-base/, err)
+
+        # git diff failure after rev-parse succeeds -> exit 2
+        run_git!(git_dir, "config", "diff.algorithm", "invalid_algo")
+        out, err, status = run_cli(["--uncommitted", "--list"], chdir: git_dir)
+        assert_equal 2, status.exitstatus
+        assert_equal "", out
+        assert_match(/git diff failed/, err)
+      end
     end
   end
 
