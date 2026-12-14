@@ -1,15 +1,266 @@
 # rbymtnts
 
-Mutation testing for Ruby. Under early development; not usable yet.
+Runner-agnostic, [Prism](https://ruby.github.io/prism/)-based mutation testing for Ruby (`>= 3.3.0`).
+
+`rbymtnts` mutates Ruby source files in isolated temporary copies of your project and runs your existing test command (Minitest, RSpec, or any shell command) against each mutant—leaving your working tree untouched. It supports full and Git-diff runs, parallel workers, YAML and inline comment ignores, and `text` / `json` output, with only `prism (~> 2.0)` and the Ruby standard library as runtime dependencies.
+
+## Installation
+
+Requires Ruby `>= 3.3.0`.
+
+Add `rbymtnts` to your `Gemfile`:
+
+```ruby
+group :development, :test do
+  gem "rbymtnts", require: false
+end
+```
+
+Or install directly from GitHub:
+
+```ruby
+group :development, :test do
+  gem "rbymtnts", github: "gin0606/rbymtnts", require: false
+end
+```
+
+Then run:
+
+```bash
+bundle install
+```
+
+## Quick Start
+
+Create a `.rbymtnts.yml` at the root of your project:
+
+```yaml
+test_command: bundle exec rake test
+```
+
+Run mutation testing via Bundler:
+
+```bash
+bundle exec rbymtnts
+```
+
+Or pass `--test-command` directly without a configuration file:
+
+```bash
+bundle exec rbymtnts --test-command "bundle exec rspec" app/models/user.rb
+```
+
+Each worker executes `test_command` inside an isolated temporary copy of your project using a clean Bundler environment (`Bundler.with_unbundled_env`), so include `bundle exec` in `test_command` when your project uses Bundler. Before testing mutations, `rbymtnts` runs a baseline test pass on every worker workspace; if the baseline fails or times out, execution stops immediately with exit code `2`.
+
+## Usage
+
+```bash
+# Run all mutations configured in .rbymtnts.yml
+bundle exec rbymtnts
+
+# Target specific files, directories (recursively **/*.rb), or glob patterns
+bundle exec rbymtnts lib/my_gem/parser.rb lib/my_gem/models
+
+# Diff mode: mutate only lines changed since merge-base with main (including uncommitted and untracked files)
+bundle exec rbymtnts --base main
+
+# Diff mode: mutate only uncommitted changes (staged, unstaged, and untracked files)
+bundle exec rbymtnts --uncommitted
+
+# List generated mutations without running tests (test_command not required)
+bundle exec rbymtnts --list
+
+# Output JSON report (also works with --list)
+bundle exec rbymtnts --format json
+bundle exec rbymtnts --list --format json
+
+# Run with 4 parallel workers and a custom timeout
+bundle exec rbymtnts -j 4 --timeout 15
+```
+
+- **`stdout`** receives the final mutation report (`text` or `json`) or `--list` output.
+- **`stderr`** receives real-time progress logs (baseline timing, per-mutant status) and error messages. `--list` does not emit progress logs.
+
+## CLI Options
+
+```text
+Usage: rbymtnts [options] [PATH ...]
+```
+
+Positional `[PATH ...]` arguments accept files, directories (searched recursively for `**/*.rb`), or glob patterns within the project root, overriding `paths` from `.rbymtnts.yml`.
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `-c, --config PATH` | `.rbymtnts.yml` | Path to configuration file. If omitted and `.rbymtnts.yml` does not exist, defaults are used; if explicitly specified and missing, fails with exit code `2`. |
+| `--test-command COMMAND` | — | Command to run tests. Overrides `test_command` in config. Required unless `test_command` is set in config or `--list` is set. |
+| `-j, --jobs N` | `1` | Number of parallel workers (integer `>= 1`). Overrides `jobs` in config. |
+| `--timeout SECONDS` | auto | Timeout in seconds per test command invocation (positive number; also applied to baseline runs when explicitly set). Overrides `timeout` in config. Defaults to `max(baseline_duration * 5.0, 30.0)`. |
+| `--format FORMAT` | `text` | Output format: `text` or `json`. |
+| `--base REF` | — | Mutate only lines changed since `merge-base` with `REF` (including staged, unstaged, and untracked files). Cannot be combined with `--uncommitted`. |
+| `--uncommitted` | `false` | Mutate only uncommitted changes (staged, unstaged, and untracked files). Cannot be combined with `--base`. |
+| `--list` | `false` | List generated mutations without running tests. |
+| `-v, --version` | — | Show version. |
+| `-h, --help` | — | Show help message. |
+
+## Exit Codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | All active mutations were killed (`0` survived, `0` timed out), no active mutations were generated, or `--list` / `--version` / `--help` succeeded. |
+| `1` | One or more mutations survived or timed out. |
+| `2` | Execution error (invalid CLI arguments or configuration, missing `test_command`, invalid comment directive, baseline test failure, or Git error). |
+
+On `SIGINT` or `SIGTERM`, `rbymtnts` terminates active worker process groups, removes temporary workspaces, and exits with `128 + signal_number` (e.g. `130` for `SIGINT`, `143` for `SIGTERM`).
+
+## Configuration (`.rbymtnts.yml`)
+
+Unknown configuration keys are rejected with exit code `2`.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `test_command` | String | — | Shell command run in each worker workspace to execute tests. Required unless `--test-command` or `--list` is given. |
+| `paths` | Array of Strings | `lib/**/*.rb`, `app/**/*.rb` (whichever of `lib/` and `app/` exist) | Target files, directories, or glob patterns to mutate. Overridden by positional `[PATH ...]` arguments. |
+| `exclude` | Array of Strings | `[]` | Path or glob patterns excluded from mutation generation. Excluded files are still copied into worker workspaces. |
+| `jobs` | Integer (`>= 1`) | `1` | Number of parallel worker workspaces/threads (capped at the number of active mutations). Overridden by `-j` / `--jobs`. |
+| `timeout` | Positive Number | auto (`max(baseline * 5.0, 30.0)`) | Timeout in seconds per test command invocation (also applied to baseline runs when explicitly set). Overridden by `--timeout`. |
+| `copy_exclude` | Array of Strings | `[.git, tmp, log, node_modules, .bundle, vendor/bundle, .axon]` | Additional path/glob patterns (matching dotfiles) skipped when copying the project into temporary workspaces. Merged with defaults; matched paths are also excluded from mutation discovery. |
+| `disabled_mutators` | Array of Strings | `[]` | Mutator identifiers disabled globally across all files. |
+| `ignore` | Array of Mappings | `[]` | Fine-grained ignore rules (see below). |
+
+### Ignore Rules (`ignore`)
+
+Each entry in `ignore` is a mapping specifying at least one of the following keys. Keys within a single rule are combined with **AND**; multiple rules are combined with **OR**.
+
+- `path`: Relative file path, directory prefix, or glob pattern within the project root.
+- `method`: Statically resolved method scope—instance method (`Foo::Bar#baz`), singleton/class method (`Foo::Bar.baz`), or top-level method (`#helper`).
+- `mutators`: Non-empty array of valid mutator identifiers.
+
+### Full Example
+
+```yaml
+test_command: bundle exec rspec
+paths:
+  - app/models/**/*.rb
+  - app/services/**/*.rb
+exclude:
+  - app/models/concerns/legacy_*.rb
+jobs: 4
+timeout: 30
+copy_exclude:
+  - storage
+  - public/assets
+disabled_mutators:
+  - safe_navigation
+ignore:
+  - path: app/services/audit_logger.rb
+    mutators:
+      - method_body
+  - path: app/models/user.rb
+    method: User#cache_key
+    mutators:
+      - arithmetic
+      - conditional
+  - method: User.system_account
+```
+
+### Parallel Execution & Rails Databases (`TEST_ENV_NUMBER`)
+
+`rbymtnts` sets the following environment variables for each worker's baseline and mutant runs:
+
+- `RBYMTNTS_WORKER`: 1-based worker number (`"1"`, `"2"`, `"3"`, ...). Always set.
+- `TEST_ENV_NUMBER`: Set **only when `jobs > 1`**, following the `parallel_tests` convention—`""` (empty string) for worker `1`, `"2"` for worker `2`, `"3"` for worker `3`, and so on. Not set when `jobs == 1`.
+
+For a Rails application running parallel workers against separate test databases:
+
+1. Parameterize the test database name in `config/database.yml`:
+
+   ```yaml
+   test:
+     <<: *default
+     database: myapp_test<%= ENV["TEST_ENV_NUMBER"] %>
+   ```
+
+2. Prepare a test database for each worker (example for `jobs: 2`):
+
+   ```bash
+   RAILS_ENV=test bundle exec rails db:prepare
+   TEST_ENV_NUMBER=2 RAILS_ENV=test bundle exec rails db:prepare
+   ```
+
+3. Configure `.rbymtnts.yml`:
+
+   ```yaml
+   test_command: bundle exec rspec
+   paths:
+     - app/models/**/*.rb
+     - app/services/**/*.rb
+   jobs: 2
+   copy_exclude:
+     - storage
+     - public/assets
+   ```
+
+## Ignoring Mutations with Comments
+
+Use `# rbymtnts:` comments to ignore equivalent or intentionally untested mutations directly in source code. Three forms are supported, each accepting optional mutator identifiers and an optional `-- <reason>` suffix:
+
+1. **End-of-line** (applies to that line only):
+
+   ```ruby
+   value = flag ? a : b # rbymtnts:disable conditional -- equivalent fallback
+   ```
+
+2. **Next line** (standalone comment; applies to the immediately following line):
+
+   ```ruby
+   # rbymtnts:disable-next-line method_body -- logging side effect only
+   def log_event(message)
+     logger.info(message)
+   end
+   ```
+
+3. **Block** (standalone comments; disables until re-enabled):
+
+   ```ruby
+   # rbymtnts:disable conditional, logical -- defensive guard
+   if ready? && initialized?
+     start!
+   end
+   # rbymtnts:enable conditional, logical
+   ```
+
+Rules:
+
+- Omit mutator names to apply to **all** mutators (e.g. `# rbymtnts:disable -- equivalent`).
+- Separate multiple mutator names with commas and/or spaces (e.g. `conditional, logical` or `conditional logical`).
+- Reasons start with `--` surrounded by whitespace (or at end of line), e.g. `# rbymtnts:disable boolean -- reason` (`--reason` without a space is rejected as an unknown mutator).
+- `disable-next-line` and `enable` must be on their own comment lines; placing them at the end of a code line raises an error (exit code `2`). Unknown mutator names or malformed directives also fail with exit code `2`.
+- For `method_body`, placing a directive on or directly above the `def` line (or disabling all non-blank, non-comment lines of the body with a block) ignores the mutation.
+
+## Mutators
+
+All 8 v1 mutators are enabled by default. Generated mutations that produce invalid Ruby syntax (as parsed by Prism) or duplicate another mutation on the same file are automatically skipped.
+
+| Identifier | Transformations | Notes |
+| --- | --- | --- |
+| `boolean` | `true` → `false`, `false` → `true` | |
+| `conditional` | `if` / `elsif` / `unless` / `? :` condition → `true`, `false` | Skips redundant replacement when condition is already `true` or `false`, and skips conditions containing heredocs. |
+| `logical` | `&&` ↔ `\|\|`, `and` ↔ `or`, unary `!x` / `not x` → `x` | Preserves `not(x)` parentheses; skips explicit dot-call `x.!`. |
+| `comparison` | `==` ↔ `!=`, `<` → `<=` / `>`, `<=` → `<`, `>` → `>=` / `<`, `>=` → `>` | Binary single-argument calls only (non-splat). |
+| `arithmetic` | `+` ↔ `-`, `*` ↔ `/` | Binary single-argument calls only; excludes unary `+@`/`-@` and compound assignments (`+=`, etc.). |
+| `method_body` | Non-empty `def` body → `nil` | Supports normal `def`, endless `def`, and implicit `begin`/`rescue`/`else`/`ensure`. Skips empty and `nil`-only bodies (`nil`, `return`, `return nil`, `()`). |
+| `method_call` | `select` / `filter` → `reject`, `reject` → `select`, `any?` ↔ `all?`, `first` ↔ `last`, `blank?` ↔ `present?` | Replaces only the method name. |
+| `safe_navigation` | `&.` → `.` | Covers safe-navigation method calls (`a&.b`) and compound writes (`a&.b \|\|= c`, `a&.b &&= c`, `a&.b += c`). |
 
 ## Development
 
-Requires Ruby 3.3 or later and [mise](https://mise.jdx.dev/). The Ruby version used for development is pinned in `.tool-versions`.
+Requires Ruby `>= 3.3.0` and [mise](https://mise.jdx.dev/). The Ruby version used for development is pinned in `.tool-versions`.
 
 ```bash
-mise install       # install Ruby and hk, and the Git hooks
-bin/setup          # install gems and RBS signatures of dependencies
-bundle exec rake   # run tests, Standard and Steep
+mise install               # install Ruby, hk, and Git hooks
+bin/setup                  # install gems and RBS signatures of dependencies
+bundle exec rake           # run Minitest, Standard, and Steep
+bundle exec exe/rbymtnts   # run mutation tests against rbymtnts itself (uses .rbymtnts.yml)
 ```
 
 ## License
