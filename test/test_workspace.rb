@@ -84,6 +84,33 @@ class TestWorkspace < Minitest::Test
     end
   end
 
+  # SUSPECTED_BUG: Workspace#with_mutation writes mutated and restored bytes via File.binwrite
+  # without advancing integer-second mtime. When a same-size mutation (e.g. && -> ||) and its
+  # restore occur within the same integer second, mtime+size compile caches (such as Bootsnap
+  # in Rails apps) serve stale bytecode, causing false survived/killed results.
+  # Expected: each mutation write and restore strictly advances mtime.to_i past the previous value.
+  def test_with_mutation_same_second_keeps_integer_mtime_suspected_bug
+    Dir.mktmpdir do |src|
+      create_file(src, "lib/sample.rb", "a && b\n".b)
+
+      Rbymtnts::Workspace.open(src) do |ws|
+        target = File.join(ws.dir, "lib/sample.rb")
+        sleep 0.25 if Time.now.nsec > 750_000_000
+        File.binwrite(target, "a && b\n".b)
+        initial_mtime = File.stat(target).mtime.to_i
+
+        mutated_mtime = nil
+        ws.with_mutation("lib/sample.rb", "a || b\n".b) do
+          mutated_mtime = File.stat(target).mtime.to_i
+        end
+        restored_mtime = File.stat(target).mtime.to_i
+
+        assert_equal initial_mtime, mutated_mtime
+        assert_equal mutated_mtime, restored_mtime
+      end
+    end
+  end
+
   def test_with_mutation_handles_readonly_file_and_rejects_escape
     Dir.mktmpdir do |src|
       create_file(src, "lib/readonly.rb", "true\n", mode: 0o444)
