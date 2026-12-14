@@ -231,12 +231,58 @@ class TestMutators < Minitest::Test
     assert_raises(ArgumentError) { Rbymtnts::Mutation.replace_bytes("abc", 0, 5, "x") }
   end
 
-  def test_extracts_diff_lines_when_mutation_starts_at_offset_zero
+  def test_mutation_validates_offsets_and_implements_value_equality
+    base_attrs = {
+      file_path: "lib/a.rb",
+      mutator: "boolean",
+      start_offset: 0,
+      end_offset: 4,
+      start_line: 1,
+      end_line: 1,
+      original: "true",
+      replacement: "false",
+      before_lines: ["true"],
+      after_lines: ["false"]
+    }
+
+    assert_raises(ArgumentError) { Rbymtnts::Mutation.new(**base_attrs, start_offset: -1) }
+    assert_raises(ArgumentError) { Rbymtnts::Mutation.new(**base_attrs, start_offset: 5, end_offset: 4) }
+
+    m1 = Rbymtnts::Mutation.new(**base_attrs)
+    m2 = Rbymtnts::Mutation.new(**base_attrs)
+    assert_equal m1, m2
+    assert m1.eql?(m2)
+    assert_equal m1.hash, m2.hash
+    refute_equal m1, "not a mutation"
+
+    {
+      file_path: "lib/b.rb",
+      mutator: "conditional",
+      start_offset: 1,
+      end_offset: 5,
+      replacement: "nil"
+    }.each do |field, value|
+      different = Rbymtnts::Mutation.new(**base_attrs, field => value)
+      refute_equal m1, different, "Expected Mutation#== to differ when #{field} changes"
+    end
+  end
+
+  def test_extracts_diff_lines_for_offset_zero_eof_without_newline_and_crlf
     source = "true\nfalse\n"
-    mutations = Rbymtnts::Generator.new.generate("lib/top.rb", source)
+    mutations = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::Boolean.new]).generate("lib/top.rb", source)
 
     assert_equal ["true"], mutations[0].before_lines
     assert_equal ["false"], mutations[0].after_lines
+
+    no_eof_newline = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::Boolean.new]).generate("lib/eof.rb", "true")
+    assert_equal 1, no_eof_newline.size
+    assert_equal ["true"], no_eof_newline[0].before_lines
+    assert_equal ["false"], no_eof_newline[0].after_lines
+
+    crlf = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::Boolean.new]).generate("lib/crlf.rb", "true\r\n")
+    assert_equal 1, crlf.size
+    assert_equal ["true"], crlf[0].before_lines
+    assert_equal ["false"], crlf[0].after_lines
   end
 
   def test_filters_out_syntax_invalid_mutations_and_handles_invalid_source
