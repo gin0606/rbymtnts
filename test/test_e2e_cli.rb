@@ -129,6 +129,21 @@ class TestE2ECLI < Minitest::Test
       assert_equal "", out
       assert_match(/~nonexistent_rbymtnts_user_xyz\/config\.yml/, err)
 
+      # Invalid numeric timeout boundaries (0, negative, overflow to Infinity) -> exit 2
+      %w[0 -1 1e1000].each do |bad_timeout|
+        out_io = StringIO.new
+        err_io = StringIO.new
+        exit_code = Rbymtnts::CLI.run(
+          ["--timeout", bad_timeout, "--list"],
+          stdout: out_io,
+          stderr: err_io,
+          root: dir
+        )
+        assert_equal 2, exit_code, "Expected exit 2 for --timeout #{bad_timeout}"
+        assert_equal "", out_io.string
+        assert_match(/timeout must be a positive number/, err_io.string)
+      end
+
       # Unwrapped ArgumentError from FileFinder reaches CLI#run rescue -> exit 2 (direct API & exe)
       out_io = StringIO.new
       err_io = StringIO.new

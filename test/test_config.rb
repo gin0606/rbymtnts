@@ -165,6 +165,18 @@ class TestConfig < Minitest::Test
       )
     end
 
+    assert_raises(Rbymtnts::ConfigError) do
+      Rbymtnts::Config.new(
+        test_command: "ok",
+        paths: [],
+        exclude: [],
+        jobs: 1,
+        timeout: nil,
+        copy_exclude: [],
+        list: "true"
+      )
+    end
+
     config = Rbymtnts::Config.new(
       test_command: +"ruby -e true",
       paths: [+"lib/**/*.rb"],
@@ -173,9 +185,20 @@ class TestConfig < Minitest::Test
       timeout: 5,
       copy_exclude: [+".git"]
     )
+    refute_predicate config, :list?
     assert_predicate config.test_command, :frozen?
     assert_predicate config.paths.first, :frozen?
     assert_predicate config.copy_exclude.first, :frozen?
+  end
+
+  def test_raises_on_unexpandable_config_path
+    Dir.mktmpdir do |dir|
+      error = assert_raises(Rbymtnts::ConfigError) do
+        Rbymtnts::Config.load(root: dir, config_path: "~nonexistent_rbymtnts_user_xyz/config.yml", list: true)
+      end
+
+      assert_match(%r{~nonexistent_rbymtnts_user_xyz/config\.yml}, error.message)
+    end
   end
 
   def test_raises_on_missing_explicit_config_path
