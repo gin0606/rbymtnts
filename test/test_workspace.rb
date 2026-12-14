@@ -84,29 +84,64 @@ class TestWorkspace < Minitest::Test
     end
   end
 
-  # SUSPECTED_BUG: Workspace#with_mutation writes mutated and restored bytes via File.binwrite
-  # without advancing integer-second mtime. When a same-size mutation (e.g. && -> ||) and its
-  # restore occur within the same integer second, mtime+size compile caches (such as Bootsnap
-  # in Rails apps) serve stale bytecode, causing false survived/killed results.
-  # Expected: each mutation write and restore strictly advances mtime.to_i past the previous value.
-  def test_with_mutation_same_second_keeps_integer_mtime_suspected_bug
+  def test_with_mutation_advances_integer_mtime_on_write_and_restore
     Dir.mktmpdir do |src|
-      create_file(src, "lib/sample.rb", "a && b\n".b)
+      original_bytes = "a && b\n".b
+      mutated_bytes = "a || b\n".b
+      create_file(src, "lib/sample.rb", original_bytes)
 
       Rbymtnts::Workspace.open(src) do |ws|
         target = File.join(ws.dir, "lib/sample.rb")
-        sleep 0.25 if Time.now.nsec > 750_000_000
-        File.binwrite(target, "a && b\n".b)
-        initial_mtime = File.stat(target).mtime.to_i
-
-        mutated_mtime = nil
-        ws.with_mutation("lib/sample.rb", "a || b\n".b) do
-          mutated_mtime = File.stat(target).mtime.to_i
+        cache = {}
+        cached_read = lambda do
+          stat = File.stat(target)
+          key = [stat.size, stat.mtime.to_i]
+          cache[key] ||= File.binread(target)
         end
-        restored_mtime = File.stat(target).mtime.to_i
 
-        assert_equal initial_mtime, mutated_mtime
-        assert_equal mutated_mtime, restored_mtime
+        initial_mtime = File.stat(target).mtime.to_i
+        assert_equal original_bytes, cached_read.call
+
+        mutated_mtime1 = nil
+        ws.with_mutation("lib/sample.rb", mutated_bytes) do
+          mutated_mtime1 = File.stat(target).mtime.to_i
+          assert_equal mutated_bytes, cached_read.call
+        end
+        restored_mtime1 = File.stat(target).mtime.to_i
+        assert_equal original_bytes, cached_read.call
+
+        assert_operator mutated_mtime1, :>, initial_mtime
+        assert_operator restored_mtime1, :>, mutated_mtime1
+
+        mutated_mtime2 = nil
+        assert_raises(RuntimeError) do
+          ws.with_mutation("lib/sample.rb", mutated_bytes) do
+            mutated_mtime2 = File.stat(target).mtime.to_i
+            raise "boom"
+          end
+        end
+        restored_mtime2 = File.stat(target).mtime.to_i
+
+        assert_operator mutated_mtime2, :>, restored_mtime1
+        assert_operator restored_mtime2, :>, mutated_mtime2
+        assert_equal original_bytes, cached_read.call
+
+        old_sec = Time.now.to_i - 3600
+        File.utime(old_sec, old_sec, target)
+        ws.with_mutation("lib/sample.rb", mutated_bytes) do
+          assert_operator File.stat(target).mtime.to_i, :>=, old_sec + 3500
+        end
+
+        future_sec = Time.now.to_i + 60
+        File.utime(future_sec, future_sec, target)
+        mutated_future = nil
+        ws.with_mutation("lib/sample.rb", mutated_bytes) do
+          mutated_future = File.stat(target).mtime.to_i
+        end
+        restored_future = File.stat(target).mtime.to_i
+
+        assert_operator mutated_future, :>, future_sec
+        assert_operator restored_future, :>, mutated_future
       end
     end
   end

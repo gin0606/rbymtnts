@@ -20,5 +20,6 @@ module Rbymtnts
 
     def copy_tree: (String src_dir, String dst_dir, String? rel_prefix, String? real_workspace_dir, (^() -> void)? check_cancelled) -> void
     def resolve_target: (String relative_path) -> String
+    def write_with_fresh_mtime: (String target, String bytes) -> void
   end
 end

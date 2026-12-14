@@ -48,10 +48,10 @@ module Rbymtnts
 
       File.chmod(original_mode | 0o200, target) if was_readonly # rbymtnts:disable conditional -- true branch equivalent: chmod with unchanged mode is a no-op
       begin
-        File.binwrite(target, mutated_bytes)
+        write_with_fresh_mtime(target, mutated_bytes)
         yield
       ensure
-        File.binwrite(target, original_bytes)
+        write_with_fresh_mtime(target, original_bytes)
         File.chmod(original_mode, target) if was_readonly # rbymtnts:disable conditional -- true branch equivalent: chmod with unchanged mode is a no-op
       end
     end
@@ -106,6 +106,13 @@ module Rbymtnts
       end
 
       real_target
+    end
+
+    def write_with_fresh_mtime(target, bytes)
+      previous_sec = File.stat(target).mtime.to_i
+      File.binwrite(target, bytes)
+      next_sec = [File.stat(target).mtime.to_i, previous_sec + 1].max
+      File.utime(next_sec, next_sec, target)
     end
   end
 end
