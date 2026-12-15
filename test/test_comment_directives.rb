@@ -3,21 +3,6 @@
 require "test_helper"
 
 class TestCommentDirectives < Minitest::Test
-  ALL_MUTATORS = %w[
-    boolean
-    conditional
-    logical
-    comparison
-    arithmetic
-    method_body
-    method_call
-    safe_navigation
-    numeric_literal
-    string_literal
-    alias_swap
-    cardinality_swap
-  ].freeze
-
   def test_inline_disable_applies_only_to_current_line
     source = <<~RUBY
       def check(a, b)
@@ -32,7 +17,7 @@ class TestCommentDirectives < Minitest::Test
 
     directives = Rbymtnts::CommentDirectives.parse(source, file_path: "lib/sample.rb")
 
-    ALL_MUTATORS.each do |mutator|
+    Rbymtnts::Mutators::NAMES.each do |mutator|
       assert directives.disabled?(2, mutator), "Line 2 should disable #{mutator}"
     end
     assert directives.disabled?(3, "boolean")
@@ -50,7 +35,7 @@ class TestCommentDirectives < Minitest::Test
     assert directives.disabled?(6, "arithmetic")
     refute directives.disabled?(6, "comparison")
 
-    ALL_MUTATORS.each do |mutator|
+    Rbymtnts::Mutators::NAMES.each do |mutator|
       refute directives.disabled?(7, mutator), "Inline disable must not leak to line 7"
     end
   end
@@ -69,7 +54,7 @@ class TestCommentDirectives < Minitest::Test
 
     directives = Rbymtnts::CommentDirectives.parse(source)
 
-    ALL_MUTATORS.each do |mutator|
+    Rbymtnts::Mutators::NAMES.each do |mutator|
       assert directives.disabled?(2, mutator)
       refute directives.disabled?(3, mutator)
     end
