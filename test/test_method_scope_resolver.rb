@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "test_helper"
+require "fileutils"
 
 class TestMethodScopeResolver < Minitest::Test
   def test_resolves_nested_module_class_instance_singleton_and_toplevel_scopes
@@ -445,5 +446,186 @@ class TestMethodScopeResolver < Minitest::Test
     refute caller_ns.frozen?
     assert scope.namespace.frozen?
     assert scope.namespace.first.frozen?
+  end
+
+  def test_characterizes_class_declaration_method_scope_under_def_singleton_class_suspected_bug
+    source = <<~RUBY
+      class Outer
+        def build(obj)
+          class << obj
+            include DirectMixin
+            delegate :direct_call, to: "direct"
+            attr_accessor :direct_attr
+
+            class Inner < Base
+              include InnerMixin
+              delegate :inner_call, to: "target", allow_nil: true
+              attr_accessor :inner_attr
+            rescue StandardError
+              include RescuedMixin
+            end
+
+            module InnerMod
+              extend ModMixin
+              alias_method :mod_alias, :orig
+              delegate :mod_call, to: "mod_target", allow_nil: false
+              attr_accessor :mod_attr
+            end
+
+            obj.tap do
+              class BlockInner
+                include BlockMixin
+                delegate :block_call, to: "blk", allow_nil: true
+                attr_accessor :block_attr
+              end
+
+              module BlockMod
+                prepend BlockModMixin
+                delegate :bmod_call, to: "bmod", allow_nil: false
+                attr_accessor :bmod_attr
+              end
+            end
+          end
+        end
+      end
+
+      def top_fn(obj)
+        class << obj
+          include TopDirectMixin
+
+          class TopInner < Base
+            include TopInnerMixin
+            delegate :top_call, to: "top", allow_nil: true
+            attr_accessor :top_attr
+          end
+
+          obj.tap do
+            module TopMod
+              extend TopModMixin
+              delegate :tm_call, to: "tm", allow_nil: false
+              attr_accessor :tm_attr
+            end
+          end
+        end
+      end
+    RUBY
+
+    mutations = Rbymtnts::Generator.new.generate("lib/sclass_nested.rb", source)
+    scopes_by = ->(mutator, snippet) {
+      mutations.select { |m| m.mutator == mutator && m.before_lines.join("\n").include?(snippet) }.map(&:method_scope)
+    }
+
+    # Direct declarations inside `def -> class << obj` retain the enclosing method_scope.
+    assert_equal ["Outer#build"], scopes_by.call("mixin_removal", "include DirectMixin")
+    assert_equal ["Outer#build"], scopes_by.call("declaration_removal", "delegate :direct_call")
+    assert_equal ["Outer#build"] * 3, scopes_by.call("attr_accessor", "attr_accessor :direct_attr")
+    assert_equal ["#top_fn"], scopes_by.call("mixin_removal", "include TopDirectMixin")
+
+    # `superclass_removal` on `class Inner < Base` / `class TopInner < Base` retains the outer method_scope.
+    assert_equal ["Outer#build"], scopes_by.call("superclass_removal", "class Inner < Base")
+    assert_equal ["#top_fn"], scopes_by.call("superclass_removal", "class TopInner < Base")
+
+    # Argument mutations inside class/module bodies already have method_scope: nil.
+    %w[target mod_target blk bmod].each do |str|
+      assert_equal [nil], scopes_by.call("string_literal", %("#{str}"))
+    end
+    %w[top tm].each do |str|
+      assert_equal [nil], scopes_by.call("string_literal", %("#{str}"))
+    end
+    assert_equal [nil, nil, nil, nil, nil, nil],
+      mutations.select { |m| m.mutator == "boolean" }.map(&:method_scope)
+
+    # SUSPECTED_BUG: ClassDeclaration mutators visiting ClassNode/ModuleNode under
+    # `def -> class << obj` currently attach the outer method_scope instead of nil
+    # (the body's method_scope), disagreeing with argument/body mutations in the same class/module.
+    # Expected behavior: all entries below should be nil.
+    assert_equal ["Outer#build"], scopes_by.call("mixin_removal", "include InnerMixin")
+    assert_equal ["Outer#build"], scopes_by.call("mixin_removal", "include RescuedMixin")
+    assert_equal ["Outer#build"], scopes_by.call("declaration_removal", "delegate :inner_call")
+    assert_equal ["Outer#build"] * 3, scopes_by.call("attr_accessor", "attr_accessor :inner_attr")
+
+    assert_equal ["Outer#build"], scopes_by.call("mixin_removal", "extend ModMixin")
+    assert_equal ["Outer#build", "Outer#build"], [
+      *scopes_by.call("declaration_removal", "alias_method :mod_alias"),
+      *scopes_by.call("declaration_removal", "delegate :mod_call")
+    ]
+    assert_equal ["Outer#build"] * 3, scopes_by.call("attr_accessor", "attr_accessor :mod_attr")
+
+    assert_equal ["Outer#build"], scopes_by.call("mixin_removal", "include BlockMixin")
+    assert_equal ["Outer#build"], scopes_by.call("declaration_removal", "delegate :block_call")
+    assert_equal ["Outer#build"] * 3, scopes_by.call("attr_accessor", "attr_accessor :block_attr")
+
+    assert_equal ["Outer#build"], scopes_by.call("mixin_removal", "prepend BlockModMixin")
+    assert_equal ["Outer#build"], scopes_by.call("declaration_removal", "delegate :bmod_call")
+    assert_equal ["Outer#build"] * 3, scopes_by.call("attr_accessor", "attr_accessor :bmod_attr")
+
+    assert_equal ["#top_fn"], scopes_by.call("mixin_removal", "include TopInnerMixin")
+    assert_equal ["#top_fn"], scopes_by.call("declaration_removal", "delegate :top_call")
+    assert_equal ["#top_fn"] * 3, scopes_by.call("attr_accessor", "attr_accessor :top_attr")
+
+    assert_equal ["#top_fn"], scopes_by.call("mixin_removal", "extend TopModMixin")
+    assert_equal ["#top_fn"], scopes_by.call("declaration_removal", "delegate :tm_call")
+    assert_equal ["#top_fn"] * 3, scopes_by.call("attr_accessor", "attr_accessor :tm_attr")
+  end
+
+  def test_characterizes_ignore_rule_for_class_declarations_under_def_singleton_class_suspected_bug
+    Dir.mktmpdir do |dir|
+      FileUtils.mkdir_p(File.join(dir, "lib"))
+      File.write(File.join(dir, "lib/sample.rb"), <<~RUBY)
+        class Outer
+          def build(obj)
+            class << obj
+              include DirectMixin
+              delegate :direct_call, to: "direct"
+              attr_accessor :direct_attr
+
+              class Inner < Base
+                include InnerMixin
+                delegate :inner_call, to: "inner", allow_nil: true
+                attr_accessor :inner_attr
+              end
+
+              module InnerMod
+                extend ModMixin
+                delegate :mod_call, to: "mod", allow_nil: false
+                attr_accessor :mod_attr
+              end
+            end
+          end
+        end
+      RUBY
+      File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+        test_command: rake test
+        ignore:
+          - method: Outer#build
+      YAML
+
+      config = Rbymtnts::Config.load(root: dir)
+      list_result = Rbymtnts::Runner.new(config: config, root: dir).list
+      active = list_result.mutations
+
+      # Direct declarations in `class << obj` and `superclass_removal` on `class Inner < Base` are ignored.
+      refute active.any? { |m| m.before_lines.join("\n").include?("DirectMixin") && m.mutator == "mixin_removal" }
+      refute active.any? { |m| m.before_lines.join("\n").include?("direct_call") && m.mutator == "declaration_removal" }
+      refute active.any? { |m| m.before_lines.join("\n").include?("direct_attr") && m.mutator == "attr_accessor" }
+      refute active.any? { |m| m.mutator == "superclass_removal" }
+
+      # Argument mutations inside Inner / InnerMod remain active with method_scope: nil.
+      inner_str = active.select { |m| m.mutator == "string_literal" && m.before_lines.join("\n").include?("inner_call") }
+      mod_str = active.select { |m| m.mutator == "string_literal" && m.before_lines.join("\n").include?("mod_call") }
+      assert_equal [nil], inner_str.map(&:method_scope)
+      assert_equal [nil], mod_str.map(&:method_scope)
+      assert_equal [nil, nil], active.select { |m| m.mutator == "boolean" }.map(&:method_scope)
+
+      # SUSPECTED_BUG: `ignore: [{ method: "Outer#build" }]` currently ignores Inner/InnerMod
+      # body declarations too because their method_scope erroneously stayed "Outer#build".
+      # Expected behavior: those class/module body declarations should remain active with method_scope: nil.
+      refute active.any? { |m| m.before_lines.join("\n").include?("InnerMixin") && m.mutator == "mixin_removal" }
+      refute active.any? { |m| m.before_lines.join("\n").include?("inner_call") && m.mutator == "declaration_removal" }
+      refute active.any? { |m| m.before_lines.join("\n").include?("inner_attr") && m.mutator == "attr_accessor" }
+      refute active.any? { |m| m.before_lines.join("\n").include?("ModMixin") && m.mutator == "mixin_removal" }
+      refute active.any? { |m| m.before_lines.join("\n").include?("mod_call") && m.mutator == "declaration_removal" }
+      refute active.any? { |m| m.before_lines.join("\n").include?("mod_attr") && m.mutator == "attr_accessor" }
+    end
   end
 end
