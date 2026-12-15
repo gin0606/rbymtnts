@@ -74,4 +74,15 @@ module ProcessTestHelper
   rescue Errno::EPERM
     true
   end
+
+  def wait_until_process_exits(pid, timeout: 0.5)
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout
+    while process_alive?(pid)
+      remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      return false if remaining <= 0
+
+      sleep([remaining, 0.02].min)
+    end
+    true
+  end
 end

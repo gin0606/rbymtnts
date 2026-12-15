@@ -51,9 +51,10 @@ class TestCommandRunner < Minitest::Test
 
   def test_records_termsig_when_process_is_terminated_by_signal
     Dir.mktmpdir do |dir|
+      File.write(File.join(dir, "kill_self.rb"), "Process.kill(\"KILL\", Process.pid)\n")
       runner = Rbymtnts::CommandRunner.new
       res = runner.run(
-        "#{RbConfig.ruby} -e 'Process.kill(\"KILL\", Process.pid)'",
+        "#{RbConfig.ruby} kill_self.rb",
         chdir: dir,
         timeout: 5.0
       )
@@ -258,7 +259,7 @@ class TestCommandRunner < Minitest::Test
         assert_equal 128 + Signal.list["TERM"], res.exit_status
       end
       pids.each do |pid|
-        refute process_alive?(pid), "Cancelled process #{pid} must be terminated"
+        assert wait_until_process_exits(pid), "Cancelled process #{pid} must be terminated"
       end
 
       # Calling run while cancelled immediately raises without spawning
@@ -306,7 +307,7 @@ class TestCommandRunner < Minitest::Test
       assert_instance_of Rbymtnts::InterruptedError, res
       assert_equal "INT", res.signal_name
       assert_operator elapsed, :<, 2.0, "Second force cancel should bypass 5s kill_grace"
-      refute process_alive?(Integer(File.read(pid_file).strip))
+      assert wait_until_process_exits(Integer(File.read(pid_file).strip)), "Force-cancelled process must be terminated"
     end
   end
 

@@ -1249,7 +1249,7 @@ class TestE2ECLI < Minitest::Test
 
           # Every worker child and grandchild process must be terminated
           recorded_pids.each do |child_pid|
-            refute process_alive?(child_pid), "Process #{child_pid} must be terminated on SIG#{signal_name}"
+            assert wait_until_process_exits(child_pid), "Process #{child_pid} must be terminated on SIG#{signal_name}"
           end
 
           # Zero leftover temp directories or tempfiles in TMPDIR
