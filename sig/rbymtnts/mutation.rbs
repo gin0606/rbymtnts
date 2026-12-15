@@ -69,6 +69,15 @@ module Rbymtnts
       ) -> Array[[Prism::Location, String]]
     end
 
+    module CallNameSwap
+      private
+
+      def mutate_call_name: (
+        Prism::Node node,
+        (Hash[Symbol, String] | Hash[Symbol, Array[String]]) replacements
+      ) -> Array[[Prism::Location, String]]
+    end
+
     class Boolean
       NAME: String
 
@@ -147,6 +156,8 @@ module Rbymtnts
     end
 
     class MethodCall
+      include CallNameSwap
+
       NAME: String
       REPLACEMENTS: Hash[Symbol, String]
 
@@ -162,8 +173,20 @@ module Rbymtnts
     end
 
     class AliasSwap
+      include CallNameSwap
+
       NAME: String
       REPLACEMENTS: Hash[Symbol, String]
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+    end
+
+    class CardinalitySwap
+      include CallNameSwap
+
+      NAME: String
+      REPLACEMENTS: Hash[Symbol, Array[String]]
 
       def name: () -> String
       def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]

@@ -198,7 +198,9 @@ class TestMutators < Minitest::Test
       Rbymtnts::Generator.default_mutators.map(&:name)
     )
     refute_includes Rbymtnts::Generator.default_mutators.map(&:name), "alias_swap"
-    assert_equal %w[boolean alias_swap], Rbymtnts::Mutators.build(%w[boolean alias_swap]).map(&:name)
+    refute_includes Rbymtnts::Generator.default_mutators.map(&:name), "cardinality_swap"
+    assert_equal %w[boolean alias_swap cardinality_swap],
+      Rbymtnts::Mutators.build(%w[boolean alias_swap cardinality_swap]).map(&:name)
     assert_raises(ArgumentError) { Rbymtnts::Mutators.build(["unknown_mutator"]) }
   end
 
@@ -263,6 +265,170 @@ class TestMutators < Minitest::Test
     assert_includes applied, source.sub("  { detect: }\n", "  { detect: find }\n")
     assert_includes applied, source.sub("  repo.fetch(find:)\n", "  repo.fetch(find: detect)\n")
     assert_includes applied, source.sub("  repo.fetch(detect:)\n", "  repo.fetch(detect: find)\n")
+
+    applied.each do |code|
+      assert Prism.parse(code, version: "current").success?, "Expected valid Ruby:\n#{code}"
+    end
+  end
+
+  def test_alias_swap_mutator_swaps_map_collect_and_select_filter_in_both_directions
+    source = <<~RUBY
+      # 日本語コメント
+      class ConfigList
+        OPTIONS = [[:a, "甲"], [:b, "乙"]].freeze
+        register allowed: OPTIONS.map(&:last)
+
+        def transform(一覧)
+          一覧.map { |項目| 項目.to_s }
+          一覧.collect(&:to_s)
+          一覧.select { |項目| 項目 != "無効" }
+          一覧.filter(&:even?)
+          一覧&.map(&:upcase)
+          一覧&.collect(&:upcase)
+          一覧&.select(&:odd?)
+          一覧&.filter(&:odd?)
+          map { |x| x }
+          collect { |x| x }
+          select(1) { |x| x }
+          filter(1) { |x| x }
+          { map: }
+          { collect: }
+          { select: }
+          { filter: }
+          fetch(map:, collect:, select:, filter:)
+          map = 1
+          map
+          collect = 2
+          collect
+          select = 3
+          select
+          filter = 4
+          filter
+          一覧.map = 1
+          一覧.collect = 2
+          一覧.select = 3
+          一覧.filter = 4
+          :map
+          :collect
+          :select
+          :filter
+          一覧.flat_map(&:to_s)
+          一覧.filter_map(&:to_s)
+          一覧.collect_concat(&:to_s)
+          一覧.select!(&:odd?)
+        end
+      end
+    RUBY
+
+    default_mutations = Rbymtnts::Generator.new.generate("lib/config_list.rb", source)
+    assert_empty default_mutations.select { |m| m.mutator == "alias_swap" }
+
+    generator = Rbymtnts::Generator.for_mutators(["alias_swap"])
+    mutations = generator.generate("lib/config_list.rb", source)
+
+    assert mutations.all? { |m| m.mutator == "alias_swap" }
+    assert_equal 21, mutations.size
+
+    applied = mutations.map { |m| m.apply(source).force_encoding("UTF-8") }
+    assert_includes applied, source.sub("OPTIONS.map(&:last)", "OPTIONS.collect(&:last)")
+    assert_includes applied, source.sub("一覧.map { |項目| 項目.to_s }", "一覧.collect { |項目| 項目.to_s }")
+    assert_includes applied, source.sub("一覧.collect(&:to_s)", "一覧.map(&:to_s)")
+    assert_includes applied, source.sub('一覧.select { |項目| 項目 != "無効" }', '一覧.filter { |項目| 項目 != "無効" }')
+    assert_includes applied, source.sub("一覧.filter(&:even?)", "一覧.select(&:even?)")
+    assert_includes applied, source.sub("一覧&.map(&:upcase)", "一覧&.collect(&:upcase)")
+    assert_includes applied, source.sub("一覧&.collect(&:upcase)", "一覧&.map(&:upcase)")
+    assert_includes applied, source.sub("一覧&.select(&:odd?)", "一覧&.filter(&:odd?)")
+    assert_includes applied, source.sub("一覧&.filter(&:odd?)", "一覧&.select(&:odd?)")
+    assert_includes applied, source.sub("    map { |x| x }\n", "    collect { |x| x }\n")
+    assert_includes applied, source.sub("    collect { |x| x }\n", "    map { |x| x }\n")
+    assert_includes applied, source.sub("    select(1) { |x| x }\n", "    filter(1) { |x| x }\n")
+    assert_includes applied, source.sub("    filter(1) { |x| x }\n", "    select(1) { |x| x }\n")
+    assert_includes applied, source.sub("    { map: }\n", "    { map: collect }\n")
+    assert_includes applied, source.sub("    { collect: }\n", "    { collect: map }\n")
+    assert_includes applied, source.sub("    { select: }\n", "    { select: filter }\n")
+    assert_includes applied, source.sub("    { filter: }\n", "    { filter: select }\n")
+    assert_includes applied, source.sub("fetch(map:, collect:, select:, filter:)", "fetch(map: collect, collect:, select:, filter:)")
+    assert_includes applied, source.sub("fetch(map:, collect:, select:, filter:)", "fetch(map:, collect: map, select:, filter:)")
+    assert_includes applied, source.sub("fetch(map:, collect:, select:, filter:)", "fetch(map:, collect:, select: filter, filter:)")
+    assert_includes applied, source.sub("fetch(map:, collect:, select:, filter:)", "fetch(map:, collect:, select:, filter: select)")
+
+    applied.each do |code|
+      assert Prism.parse(code, version: "current").success?, "Expected valid Ruby:\n#{code}"
+    end
+  end
+
+  def test_cardinality_swap_mutator_generates_all_six_directions_and_preserves_syntax
+    source = <<~RUBY
+      # 日本語コメント
+      def measure(一覧)
+        一覧.count
+        一覧.size
+        一覧.length
+        一覧.count(1)
+        一覧.count { |項目| 項目 > 0 }
+        一覧.count(&:even?)
+        一覧&.size
+        count(1)
+        size
+        length
+        { count: }
+        fetch(size:, length:)
+        count = 1
+        count
+        size = 2
+        size
+        length = 3
+        length
+        一覧.count = 1
+        一覧.size = 2
+        一覧.length = 3
+        一覧.count += 1
+        一覧.size ||= 1
+        一覧.length &&= 1
+        :count
+        :size
+        :length
+        一覧.bytesize
+        一覧.count_by(&:even?)
+      end
+    RUBY
+
+    default_mutations = Rbymtnts::Generator.new.generate("lib/measure.rb", source)
+    assert_empty default_mutations.select { |m| m.mutator == "cardinality_swap" }
+
+    generator = Rbymtnts::Generator.for_mutators(["cardinality_swap"])
+    mutations = generator.generate("lib/measure.rb", source)
+
+    assert mutations.all? { |m| m.mutator == "cardinality_swap" }
+    assert_equal 26, mutations.size
+
+    applied = mutations.map { |m| m.apply(source).force_encoding("UTF-8") }
+    assert_includes applied, source.sub("  一覧.count\n", "  一覧.size\n")
+    assert_includes applied, source.sub("  一覧.count\n", "  一覧.length\n")
+    assert_includes applied, source.sub("  一覧.size\n", "  一覧.count\n")
+    assert_includes applied, source.sub("  一覧.size\n", "  一覧.length\n")
+    assert_includes applied, source.sub("  一覧.length\n", "  一覧.count\n")
+    assert_includes applied, source.sub("  一覧.length\n", "  一覧.size\n")
+    assert_includes applied, source.sub("一覧.count(1)", "一覧.size(1)")
+    assert_includes applied, source.sub("一覧.count(1)", "一覧.length(1)")
+    assert_includes applied, source.sub("一覧.count { |項目| 項目 > 0 }", "一覧.size { |項目| 項目 > 0 }")
+    assert_includes applied, source.sub("一覧.count { |項目| 項目 > 0 }", "一覧.length { |項目| 項目 > 0 }")
+    assert_includes applied, source.sub("一覧.count(&:even?)", "一覧.size(&:even?)")
+    assert_includes applied, source.sub("一覧.count(&:even?)", "一覧.length(&:even?)")
+    assert_includes applied, source.sub("一覧&.size", "一覧&.count")
+    assert_includes applied, source.sub("一覧&.size", "一覧&.length")
+    assert_includes applied, source.sub("  count(1)\n", "  size(1)\n")
+    assert_includes applied, source.sub("  count(1)\n", "  length(1)\n")
+    assert_includes applied, source.sub("  size\n  length\n", "  count\n  length\n")
+    assert_includes applied, source.sub("  size\n  length\n", "  length\n  length\n")
+    assert_includes applied, source.sub("  size\n  length\n", "  size\n  count\n")
+    assert_includes applied, source.sub("  size\n  length\n", "  size\n  size\n")
+    assert_includes applied, source.sub("  { count: }\n", "  { count: size }\n")
+    assert_includes applied, source.sub("  { count: }\n", "  { count: length }\n")
+    assert_includes applied, source.sub("fetch(size:, length:)", "fetch(size: count, length:)")
+    assert_includes applied, source.sub("fetch(size:, length:)", "fetch(size: length, length:)")
+    assert_includes applied, source.sub("fetch(size:, length:)", "fetch(size:, length: count)")
+    assert_includes applied, source.sub("fetch(size:, length:)", "fetch(size:, length: size)")
 
     applied.each do |code|
       assert Prism.parse(code, version: "current").success?, "Expected valid Ruby:\n#{code}"
@@ -558,23 +724,40 @@ class TestMutators < Minitest::Test
 
   def test_method_call_mutator_replaces_only_message_loc_and_skips_non_calls
     source = <<~RUBY
-      def process(xs, val)
-        xs.select { |x| x > 0 }
-        xs.filter(&:even?)
-        xs.reject(&:nil?)
-        xs.any?(&:odd?)
-        xs.all? { |x| x }
-        xs.first(2)
-        xs.last
-        val.blank?
-        val.present?
-        blank?
-        xs&.select(&:odd?)
-        select = [1]
-        select
-        xs.select = 1
-        :select
-        xs.map(&:to_s)
+      class Processor
+        OPTIONS = [[:a, "alpha"], [:b, "beta"]].freeze
+        configure allowed: OPTIONS.map(&:last)
+
+        def process(xs, val)
+          xs.select { |x| x > 0 }
+          xs.filter(&:even?)
+          xs.reject(&:nil?)
+          xs.map(&:to_s)
+          xs.map { |x| x * 2 }
+          xs&.map(&:upcase)
+          map { |x| x }
+          { map: }
+          fetch(first:, map:)
+          xs.any?(&:odd?)
+          xs.all? { |x| x }
+          xs.first(2)
+          xs.last
+          val.blank?
+          val.present?
+          blank?
+          xs&.select(&:odd?)
+          select = [1]
+          select
+          map = [2]
+          map
+          xs.select = 1
+          xs.map = 2
+          :select
+          :map
+          xs.each(&:to_s)
+          xs.flat_map(&:to_s)
+          xs.sort
+        end
       end
     RUBY
 
@@ -582,19 +765,33 @@ class TestMutators < Minitest::Test
     mutations = generator.generate("lib/calls.rb", source)
 
     assert mutations.all? { |m| m.mutator == "method_call" }
-    assert_equal 11, mutations.size
+    assert_equal 19, mutations.size
+
+    decl_mutation = mutations.find { |m| m.start_line == 3 }
+    refute_nil decl_mutation
+    assert_nil decl_mutation.method_scope
+    assert_equal "map", decl_mutation.original
+    assert_equal "each", decl_mutation.replacement
 
     applied = mutations.map { |m| m.apply(source) }
+    assert_includes applied, source.sub("OPTIONS.map(&:last)", "OPTIONS.each(&:last)")
     assert_includes applied, source.sub("xs.select { |x| x > 0 }", "xs.reject { |x| x > 0 }")
     assert_includes applied, source.sub("xs.filter(&:even?)", "xs.reject(&:even?)")
     assert_includes applied, source.sub("xs.reject(&:nil?)", "xs.select(&:nil?)")
+    assert_includes applied, source.sub("xs.map(&:to_s)", "xs.each(&:to_s)")
+    assert_includes applied, source.sub("xs.map { |x| x * 2 }", "xs.each { |x| x * 2 }")
+    assert_includes applied, source.sub("xs&.map(&:upcase)", "xs&.each(&:upcase)")
+    assert_includes applied, source.sub("    map { |x| x }\n", "    each { |x| x }\n")
+    assert_includes applied, source.sub("    { map: }\n", "    { map: each }\n")
+    assert_includes applied, source.sub("fetch(first:, map:)", "fetch(first: last, map:)")
+    assert_includes applied, source.sub("fetch(first:, map:)", "fetch(first:, map: each)")
     assert_includes applied, source.sub("xs.any?(&:odd?)", "xs.all?(&:odd?)")
     assert_includes applied, source.sub("xs.all? { |x| x }", "xs.any? { |x| x }")
     assert_includes applied, source.sub("xs.first(2)", "xs.last(2)")
     assert_includes applied, source.sub("xs.last", "xs.first")
     assert_includes applied, source.sub("val.blank?", "val.present?")
     assert_includes applied, source.sub("val.present?", "val.blank?")
-    assert_includes applied, source.sub("  blank?\n", "  present?\n")
+    assert_includes applied, source.sub("    blank?\n", "    present?\n")
     assert_includes applied, source.sub("xs&.select(&:odd?)", "xs&.reject(&:odd?)")
 
     applied.each do |code|

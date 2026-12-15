@@ -231,6 +231,88 @@ class TestRunner < Minitest::Test
     end
   end
 
+  def test_runner_selects_cardinality_swap_independently_from_alias_swap
+    Dir.mktmpdir do |dir|
+      FileUtils.mkdir_p(File.join(dir, "lib"))
+      File.write(File.join(dir, "lib/collection_ops.rb"), <<~RUBY)
+        class CollectionOps
+          def self.total(items)
+            items.count
+          end
+
+          def self.skipped_inline(items)
+            items.size # rbymtnts:disable cardinality_swap -- equivalent on Array
+          end
+
+          def self.skipped_rule(items)
+            items.length
+          end
+        end
+      RUBY
+
+      cardinality_new_calls = 0
+      cardinality_mutate_calls = 0
+      original_new = Rbymtnts::Mutators::CardinalitySwap.method(:new)
+      Rbymtnts::Mutators::CardinalitySwap.define_singleton_method(:new) do |*args, **kwargs, &block|
+        cardinality_new_calls += 1
+        instance = original_new.call(*args, **kwargs, &block)
+        instance.define_singleton_method(:mutate) do |node|
+          cardinality_mutate_calls += 1
+          super(node)
+        end
+        instance
+      end
+
+      begin
+        # Enabling only alias_swap does not instantiate cardinality_swap or count it in ignored_count
+        File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+          enabled_mutators:
+            - alias_swap
+          disabled_mutators:
+            - method_body
+            - cardinality_swap
+          ignore:
+            - method: CollectionOps.skipped_rule
+              mutators:
+                - cardinality_swap
+        YAML
+        alias_only_config = Rbymtnts::Config.load(root: dir, list: true)
+        alias_only_list = Rbymtnts::Runner.new(config: alias_only_config, root: dir).list
+        assert_empty alias_only_list.mutations
+        assert_equal 3, alias_only_list.ignored_count # 3 method_body only
+        assert_equal 0, cardinality_new_calls
+        assert_equal 0, cardinality_mutate_calls
+
+        # Enabling cardinality_swap runs it and applies inline directive and ignore rule
+        File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+          enabled_mutators:
+            - cardinality_swap
+          disabled_mutators:
+            - method_body
+          ignore:
+            - method: CollectionOps.skipped_rule
+              mutators:
+                - cardinality_swap
+        YAML
+        card_config = Rbymtnts::Config.load(root: dir, list: true)
+        card_list = Rbymtnts::Runner.new(config: card_config, root: dir).list
+        assert_equal 1, cardinality_new_calls
+        assert_operator cardinality_mutate_calls, :>, 0
+        assert_equal(
+          [
+            ["CollectionOps.total", "cardinality_swap", "count", "size"],
+            ["CollectionOps.total", "cardinality_swap", "count", "length"]
+          ],
+          card_list.mutations.map { |m| [m.method_scope, m.mutator, m.original, m.replacement] }
+        )
+        # Ignored: 3 method_body + 2 cardinality_swap (inline size) + 2 cardinality_swap (rule length)
+        assert_equal 7, card_list.ignored_count
+      ensure
+        Rbymtnts::Mutators::CardinalitySwap.singleton_class.remove_method(:new)
+      end
+    end
+  end
+
   def test_enabled_mutators_respects_diff_mode_line_ranges
     with_clean_git_env do
       Dir.mktmpdir do |dir|

@@ -1549,6 +1549,156 @@ class TestE2ECLI < Minitest::Test
     end
   end
 
+  def test_cli_settings_matrix_for_method_call_map_alias_swap_and_cardinality_swap
+    Dir.mktmpdir do |dir|
+      write_file(dir, "lib/collection_helper.rb", <<~RUBY)
+        class CollectionHelper
+          OPTIONS = [[:a, "alpha"], [:b, "beta"]].freeze
+
+          def self.declare(allowed:)
+            @allowed = allowed
+          end
+
+          def self.allowed
+            @allowed
+          end
+
+          declare allowed: OPTIONS.map(&:last)
+
+          def self.pick(store)
+            store.select { |x| x > 0 }
+          end
+
+          def self.size_of(bag)
+            bag.count
+          end
+        end
+      RUBY
+
+      write_file(dir, "test/collection_helper_test.rb", <<~RUBY)
+        require "minitest/autorun"
+        require "collection_helper"
+
+        class CustomStore
+          def select(&block)
+            [:selected, block.call(1)]
+          end
+
+          def filter(&block)
+            [:filtered, block.call(1)]
+          end
+
+          def reject(&block)
+            [:rejected, block.call(1)]
+          end
+        end
+
+        class CustomBag
+          def count = 1
+          def size = 2
+          def length = 3
+        end
+
+        class CollectionHelperTest < Minitest::Test
+          def test_all
+            assert_equal %w[alpha beta], CollectionHelper.allowed
+            assert_equal [:selected, true], CollectionHelper.pick(CustomStore.new)
+            assert_equal 1, CollectionHelper.size_of(CustomBag.new)
+          end
+        end
+      RUBY
+
+      test_cmd = "#{RbConfig.ruby} -Ilib:test test/collection_helper_test.rb"
+
+      # 1. Default config: method_call mutates OPTIONS.map(&:last) -> each and select -> reject;
+      #    neither alias_swap nor cardinality_swap is emitted or counted in ignored.
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        test_command: "#{test_cmd}"
+        disabled_mutators:
+          - method_body
+          - comparison
+      YAML
+      def_list_out, def_list_err, def_list_status = run_cli(["--list"], chdir: dir)
+      assert_equal 0, def_list_status.exitstatus, "stderr: #{def_list_err}"
+      assert_includes def_list_out, "lib/collection_helper.rb:12 [method_call] map -> each"
+      assert_includes def_list_out, "lib/collection_helper.rb:15 [method_call] select -> reject"
+      refute_includes def_list_out, "[alias_swap]"
+      refute_includes def_list_out, "[cardinality_swap]"
+      assert_includes def_list_out, "Total: 2 mutations (ignored: 6)"
+
+      def_run_out, def_run_err, def_run_status = run_cli([], chdir: dir)
+      assert_equal 0, def_run_status.exitstatus, "stderr: #{def_run_err}\nstdout: #{def_run_out}"
+      assert_includes def_run_out, "Summary: total=2 killed=2 survived=0 timeout=0 ignored=6 score=100.00%"
+
+      # 2. enabled_mutators: [alias_swap] emits alias_swap (map -> collect, select -> filter), not cardinality_swap
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        test_command: "#{test_cmd}"
+        enabled_mutators:
+          - alias_swap
+        disabled_mutators:
+          - method_body
+          - comparison
+      YAML
+      alias_list_out, alias_list_err, alias_list_status = run_cli(["--list"], chdir: dir)
+      assert_equal 0, alias_list_status.exitstatus, "stderr: #{alias_list_err}"
+      assert_includes alias_list_out, "lib/collection_helper.rb:12 [method_call] map -> each"
+      assert_includes alias_list_out, "lib/collection_helper.rb:12 [alias_swap] map -> collect"
+      assert_includes alias_list_out, "lib/collection_helper.rb:15 [method_call] select -> reject"
+      assert_includes alias_list_out, "lib/collection_helper.rb:15 [alias_swap] select -> filter"
+      refute_includes alias_list_out, "[cardinality_swap]"
+      assert_includes alias_list_out, "Total: 4 mutations (ignored: 6)"
+
+      # 3. enabled_mutators: [cardinality_swap] emits count -> size and count -> length, not alias_swap
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        test_command: "#{test_cmd}"
+        enabled_mutators:
+          - cardinality_swap
+        disabled_mutators:
+          - method_body
+          - comparison
+      YAML
+      card_list_out, card_list_err, card_list_status = run_cli(["--list"], chdir: dir)
+      assert_equal 0, card_list_status.exitstatus, "stderr: #{card_list_err}"
+      assert_includes card_list_out, "lib/collection_helper.rb:19 [cardinality_swap] count -> size"
+      assert_includes card_list_out, "lib/collection_helper.rb:19 [cardinality_swap] count -> length"
+      refute_includes card_list_out, "[alias_swap]"
+      assert_includes card_list_out, "Total: 4 mutations (ignored: 6)"
+
+      card_run_out, card_run_err, card_run_status = run_cli([], chdir: dir)
+      assert_equal 0, card_run_status.exitstatus, "stderr: #{card_run_err}\nstdout: #{card_run_out}"
+      assert_includes card_run_out, "Summary: total=4 killed=4 survived=0 timeout=0 ignored=6 score=100.00%"
+
+      # 4. enabled_mutators: [alias_swap, cardinality_swap] enables both; overlap config fails with exit 2
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        test_command: "#{test_cmd}"
+        enabled_mutators:
+          - alias_swap
+          - cardinality_swap
+        disabled_mutators:
+          - method_body
+          - comparison
+      YAML
+      both_list_out, both_list_err, both_list_status = run_cli(["--list"], chdir: dir)
+      assert_equal 0, both_list_status.exitstatus, "stderr: #{both_list_err}"
+      assert_includes both_list_out, "[method_call]"
+      assert_includes both_list_out, "[alias_swap]"
+      assert_includes both_list_out, "[cardinality_swap]"
+      assert_includes both_list_out, "Total: 6 mutations (ignored: 6)"
+
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        test_command: "#{test_cmd}"
+        enabled_mutators:
+          - cardinality_swap
+        disabled_mutators:
+          - cardinality_swap
+      YAML
+      err_out, err_err, err_status = run_cli(["--list"], chdir: dir)
+      assert_equal 2, err_status.exitstatus
+      assert_equal "", err_out
+      assert_match(/cannot be in both enabled_mutators and disabled_mutators: cardinality_swap/, err_err)
+    end
+  end
+
   private
 
   def run_cli(args, chdir:, env: {})

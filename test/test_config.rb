@@ -516,9 +516,10 @@ class TestConfig < Minitest::Test
 
   def test_loads_disabled_mutators_and_ignore_rules_and_matches_and_conditions
     expected_default_mutators = %w[boolean conditional logical comparison arithmetic method_body method_call safe_navigation]
-    expected_known_mutators = expected_default_mutators + %w[alias_swap]
+    expected_optional_mutators = %w[alias_swap cardinality_swap]
+    expected_known_mutators = expected_default_mutators + expected_optional_mutators
     assert_equal expected_default_mutators, Rbymtnts::Mutators::DEFAULT_NAMES
-    assert_equal %w[alias_swap], Rbymtnts::Mutators::OPTIONAL_NAMES
+    assert_equal expected_optional_mutators, Rbymtnts::Mutators::OPTIONAL_NAMES
     assert_equal expected_known_mutators, Rbymtnts::Mutators::NAMES
     assert_equal Rbymtnts::Generator.default_mutators.map(&:name), Rbymtnts::Mutators::DEFAULT_NAMES
 
@@ -642,8 +643,29 @@ class TestConfig < Minitest::Test
       assert_equal %w[alias_swap], enabled_config.enabled_mutators
       assert_predicate enabled_config.enabled_mutators, :frozen?
       assert_predicate enabled_config.enabled_mutators.first, :frozen?
-      assert_equal Rbymtnts::Mutators::NAMES, enabled_config.generator_mutators
+      assert_equal Rbymtnts::Mutators::DEFAULT_NAMES + %w[alias_swap], enabled_config.generator_mutators
       refute enabled_config.ignored?(build_mutation(file_path: "lib/a.rb", mutator: "alias_swap", method_scope: nil))
+
+      # Enabling only cardinality_swap selects cardinality_swap without alias_swap
+      File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+        test_command: ruby -e true
+        enabled_mutators:
+          - cardinality_swap
+      YAML
+      card_config = Rbymtnts::Config.load(root: dir)
+      assert_equal %w[cardinality_swap], card_config.enabled_mutators
+      assert_equal Rbymtnts::Mutators::DEFAULT_NAMES + %w[cardinality_swap], card_config.generator_mutators
+
+      # Enabling both optional mutators selects all known mutators
+      File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+        test_command: ruby -e true
+        enabled_mutators:
+          - cardinality_swap
+          - alias_swap
+      YAML
+      both_config = Rbymtnts::Config.load(root: dir)
+      assert_equal %w[cardinality_swap alias_swap], both_config.enabled_mutators
+      assert_equal Rbymtnts::Mutators::NAMES, both_config.generator_mutators
 
       # Enabling an already-default mutator is allowed without duplicating generator_mutators
       File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
@@ -655,34 +677,39 @@ class TestConfig < Minitest::Test
       assert_equal %w[boolean], redundant_enable.enabled_mutators
       assert_equal Rbymtnts::Mutators::DEFAULT_NAMES, redundant_enable.generator_mutators
 
-      # Disabling an already-optional mutator is allowed and does not select it for generation
+      # Disabling already-optional mutators is allowed and does not select them for generation
       File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
         test_command: ruby -e true
         disabled_mutators:
           - alias_swap
+          - cardinality_swap
       YAML
       redundant_disable = Rbymtnts::Config.load(root: dir)
       assert_equal [], redundant_disable.enabled_mutators
-      assert_equal %w[alias_swap], redundant_disable.disabled_mutators
+      assert_equal %w[alias_swap cardinality_swap], redundant_disable.disabled_mutators
       assert_equal Rbymtnts::Mutators::DEFAULT_NAMES, redundant_disable.generator_mutators
 
-      # Combining enabled_mutators with disjoint disabled_mutators and ignore rules for alias_swap
+      # Combining enabled_mutators with disjoint disabled_mutators and ignore rules for optional mutators
       File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
         test_command: ruby -e true
         enabled_mutators:
           - alias_swap
+          - cardinality_swap
         disabled_mutators:
           - method_body
         ignore:
           - path: lib/a.rb
             mutators:
               - alias_swap
+              - cardinality_swap
       YAML
       combined = Rbymtnts::Config.load(root: dir)
       assert_equal Rbymtnts::Mutators::NAMES, combined.generator_mutators
       assert combined.ignored?(build_mutation(file_path: "lib/a.rb", mutator: "method_body", method_scope: nil))
       assert combined.ignored?(build_mutation(file_path: "lib/a.rb", mutator: "alias_swap", method_scope: nil))
+      assert combined.ignored?(build_mutation(file_path: "lib/a.rb", mutator: "cardinality_swap", method_scope: nil))
       refute combined.ignored?(build_mutation(file_path: "lib/b.rb", mutator: "alias_swap", method_scope: nil))
+      refute combined.ignored?(build_mutation(file_path: "lib/b.rb", mutator: "cardinality_swap", method_scope: nil))
 
       # Invalid enabled_mutators values and overlap with disabled_mutators raise ConfigError
       invalid_cases = [
@@ -693,6 +720,10 @@ class TestConfig < Minitest::Test
         [
           "enabled_mutators:\n  - alias_swap\ndisabled_mutators:\n  - alias_swap\n",
           /cannot be in both enabled_mutators and disabled_mutators: alias_swap/
+        ],
+        [
+          "enabled_mutators:\n  - cardinality_swap\ndisabled_mutators:\n  - cardinality_swap\n",
+          /cannot be in both enabled_mutators and disabled_mutators: cardinality_swap/
         ],
         [
           "enabled_mutators:\n  - boolean\n  - alias_swap\ndisabled_mutators:\n  - boolean\n  - alias_swap\n",

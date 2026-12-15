@@ -497,6 +497,256 @@ class TestE2EMutationComparison < Minitest::Test
     end
   end
 
+  def test_declaration_keyword_arg_options_map_to_each_and_collect_match_manual_execution
+    original_source = <<~RUBY
+      class StatusPolicy
+        OPTIONS = [[:draft, "draft"], [:paid, "paid"]].freeze
+
+        def self.validates(attribute, inclusion:)
+          @rules ||= {}
+          @rules[attribute] = inclusion.fetch(:in)
+        end
+
+        def self.allowed_values(attribute)
+          @rules.fetch(attribute)
+        end
+
+        validates :status, inclusion: {in: OPTIONS.map(&:last)}
+      end
+    RUBY
+
+    detecting_check = <<~RUBY
+      require "status_policy"
+
+      abort("allowed mismatch") unless StatusPolicy.allowed_values(:status) == ["draft", "paid"]
+    RUBY
+
+    non_detecting_check = <<~RUBY
+      require "status_policy"
+
+      abort("not an Array") unless StatusPolicy.allowed_values(:status).is_a?(Array)
+    RUBY
+
+    with_inline_project(
+      "lib/status_policy.rb" => original_source,
+      "checks/detecting.rb" => detecting_check,
+      "checks/non_detecting.rb" => non_detecting_check
+    ) do |project_dir|
+      expected_each = expected_mutation(
+        file_path: "lib/status_policy.rb",
+        mutator: "method_call",
+        expected_source: original_source.sub("OPTIONS.map(&:last)", "OPTIONS.each(&:last)"),
+        label: "declaration keyword arg OPTIONS.map(&:last) -> OPTIONS.each(&:last)"
+      )
+      expected_collect = expected_mutation(
+        file_path: "lib/status_policy.rb",
+        mutator: "alias_swap",
+        expected_source: original_source.sub("OPTIONS.map(&:last)", "OPTIONS.collect(&:last)"),
+        label: "declaration keyword arg OPTIONS.map(&:last) -> OPTIONS.collect(&:last)"
+      )
+
+      default_config = <<~YAML
+        disabled_mutators:
+          - method_body
+      YAML
+
+      killed_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: [expected_each],
+        test_command: "#{RbConfig.ruby} -Ilib checks/detecting.rb",
+        config_yaml: default_config
+      )
+      assert_equal "killed", killed_report.status_for(expected_each)
+      assert_equal 0, killed_report.cli_exit_status
+
+      survived_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: [expected_each],
+        test_command: "#{RbConfig.ruby} -Ilib checks/non_detecting.rb",
+        config_yaml: default_config
+      )
+      assert_equal "survived", survived_report.status_for(expected_each)
+      assert_equal 1, survived_report.cli_exit_status
+
+      alias_config = <<~YAML
+        enabled_mutators:
+          - alias_swap
+        disabled_mutators:
+          - method_body
+      YAML
+
+      alias_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: [expected_each, expected_collect],
+        test_command: "#{RbConfig.ruby} -Ilib checks/detecting.rb",
+        config_yaml: alias_config
+      )
+      assert_equal "killed", alias_report.status_for(expected_each)
+      assert_equal "survived", alias_report.status_for(expected_collect)
+      assert_equal 1, alias_report.cli_exit_status
+    end
+  end
+
+  def test_collection_swaps_match_manual_execution_across_settings_for_equivalent_and_divergent_receivers
+    original_source = <<~RUBY
+      class CollectionOps
+        def self.eq_map(items) = items.map(&:to_s)
+        def self.eq_collect(items) = items.collect(&:to_s)
+        def self.eq_select(items) = items.select(&:even?)
+        def self.eq_filter(items) = items.filter(&:even?)
+        def self.eq_count(items) = items.count
+        def self.eq_size(items) = items.size
+        def self.eq_length(items) = items.length
+
+        def self.div_map(obj) = obj.map(&:to_s)
+        def self.div_collect(obj) = obj.collect(&:to_s)
+        def self.div_select(obj) = obj.select(&:even?)
+        def self.div_filter(obj) = obj.filter(&:even?)
+        def self.div_count(obj) = obj.count(2)
+        def self.div_size(obj) = obj.size
+        def self.div_length(obj) = obj.length
+      end
+    RUBY
+
+    test_script = <<~RUBY
+      require "collection_ops"
+
+      class DistinctCollection
+        def map(&block) = [:map, block.call(1)]
+        def collect(&block) = [:collect, block.call(1)]
+        def each(&block) = [:each, block.call(1)]
+        def select(&block) = [:select, block.call(2)]
+        def filter(&block) = [:filter, block.call(2)]
+        def reject(&block) = [:reject, block.call(2)]
+        def count(arg = nil) = [:count, arg]
+        def size(arg = nil) = [:size, arg]
+        def length(arg = nil) = [:length, arg]
+      end
+
+      items = [1, 2, 3, 4]
+      abort("eq_map") unless CollectionOps.eq_map(items) == %w[1 2 3 4]
+      abort("eq_collect") unless CollectionOps.eq_collect(items) == %w[1 2 3 4]
+      abort("eq_select") unless CollectionOps.eq_select(items) == [2, 4]
+      abort("eq_filter") unless CollectionOps.eq_filter(items) == [2, 4]
+      abort("eq_count") unless CollectionOps.eq_count(items) == 4
+      abort("eq_size") unless CollectionOps.eq_size(items) == 4
+      abort("eq_length") unless CollectionOps.eq_length(items) == 4
+
+      custom = DistinctCollection.new
+      abort("div_map") unless CollectionOps.div_map(custom) == [:map, "1"]
+      abort("div_collect") unless CollectionOps.div_collect(custom) == [:collect, "1"]
+      abort("div_select") unless CollectionOps.div_select(custom) == [:select, true]
+      abort("div_filter") unless CollectionOps.div_filter(custom) == [:filter, true]
+      abort("div_count") unless CollectionOps.div_count(custom) == [:count, 2]
+      abort("div_size") unless CollectionOps.div_size(custom) == [:size, nil]
+      abort("div_length") unless CollectionOps.div_length(custom) == [:length, nil]
+    RUBY
+
+    with_inline_project(
+      "lib/collection_ops.rb" => original_source,
+      "checks/check.rb" => test_script
+    ) do |project_dir|
+      mut = lambda do |mutator, from, to, label|
+        expected_mutation(
+          file_path: "lib/collection_ops.rb",
+          mutator: mutator,
+          expected_source: original_source.sub(from, to),
+          label: label
+        )
+      end
+
+      method_call_muts = [
+        mut.call("method_call", "eq_map(items) = items.map(&:to_s)", "eq_map(items) = items.each(&:to_s)", "eq map -> each"),
+        mut.call("method_call", "eq_select(items) = items.select(&:even?)", "eq_select(items) = items.reject(&:even?)", "eq select -> reject"),
+        mut.call("method_call", "eq_filter(items) = items.filter(&:even?)", "eq_filter(items) = items.reject(&:even?)", "eq filter -> reject"),
+        mut.call("method_call", "div_map(obj) = obj.map(&:to_s)", "div_map(obj) = obj.each(&:to_s)", "div map -> each"),
+        mut.call("method_call", "div_select(obj) = obj.select(&:even?)", "div_select(obj) = obj.reject(&:even?)", "div select -> reject"),
+        mut.call("method_call", "div_filter(obj) = obj.filter(&:even?)", "div_filter(obj) = obj.reject(&:even?)", "div filter -> reject")
+      ]
+
+      alias_eq_muts = [
+        mut.call("alias_swap", "eq_map(items) = items.map(&:to_s)", "eq_map(items) = items.collect(&:to_s)", "eq map -> collect"),
+        mut.call("alias_swap", "eq_collect(items) = items.collect(&:to_s)", "eq_collect(items) = items.map(&:to_s)", "eq collect -> map"),
+        mut.call("alias_swap", "eq_select(items) = items.select(&:even?)", "eq_select(items) = items.filter(&:even?)", "eq select -> filter"),
+        mut.call("alias_swap", "eq_filter(items) = items.filter(&:even?)", "eq_filter(items) = items.select(&:even?)", "eq filter -> select")
+      ]
+      alias_div_muts = [
+        mut.call("alias_swap", "div_map(obj) = obj.map(&:to_s)", "div_map(obj) = obj.collect(&:to_s)", "div map -> collect"),
+        mut.call("alias_swap", "div_collect(obj) = obj.collect(&:to_s)", "div_collect(obj) = obj.map(&:to_s)", "div collect -> map"),
+        mut.call("alias_swap", "div_select(obj) = obj.select(&:even?)", "div_select(obj) = obj.filter(&:even?)", "div select -> filter"),
+        mut.call("alias_swap", "div_filter(obj) = obj.filter(&:even?)", "div_filter(obj) = obj.select(&:even?)", "div filter -> select")
+      ]
+
+      card_eq_muts = [
+        mut.call("cardinality_swap", "eq_count(items) = items.count", "eq_count(items) = items.size", "eq count -> size"),
+        mut.call("cardinality_swap", "eq_count(items) = items.count", "eq_count(items) = items.length", "eq count -> length"),
+        mut.call("cardinality_swap", "eq_size(items) = items.size", "eq_size(items) = items.count", "eq size -> count"),
+        mut.call("cardinality_swap", "eq_size(items) = items.size", "eq_size(items) = items.length", "eq size -> length"),
+        mut.call("cardinality_swap", "eq_length(items) = items.length", "eq_length(items) = items.count", "eq length -> count"),
+        mut.call("cardinality_swap", "eq_length(items) = items.length", "eq_length(items) = items.size", "eq length -> size")
+      ]
+      card_div_muts = [
+        mut.call("cardinality_swap", "div_count(obj) = obj.count(2)", "div_count(obj) = obj.size(2)", "div count -> size"),
+        mut.call("cardinality_swap", "div_count(obj) = obj.count(2)", "div_count(obj) = obj.length(2)", "div count -> length"),
+        mut.call("cardinality_swap", "div_size(obj) = obj.size", "div_size(obj) = obj.count", "div size -> count"),
+        mut.call("cardinality_swap", "div_size(obj) = obj.size", "div_size(obj) = obj.length", "div size -> length"),
+        mut.call("cardinality_swap", "div_length(obj) = obj.length", "div_length(obj) = obj.count", "div length -> count"),
+        mut.call("cardinality_swap", "div_length(obj) = obj.length", "div_length(obj) = obj.size", "div length -> size")
+      ]
+
+      test_cmd = "#{RbConfig.ruby} -Ilib checks/check.rb"
+
+      # 1. Default config: only method_call (all killed; optional mutators absent)
+      default_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: method_call_muts,
+        test_command: test_cmd,
+        config_yaml: "disabled_mutators:\n  - method_body\n"
+      )
+      method_call_muts.each { |m| assert_equal "killed", default_report.status_for(m) }
+      assert_equal 0, default_report.cli_exit_status
+      assert_equal 14, default_report.run_json.dig("summary", "ignored")
+
+      # 2. enabled_mutators: [alias_swap]
+      alias_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: method_call_muts + alias_eq_muts + alias_div_muts,
+        test_command: test_cmd,
+        config_yaml: "enabled_mutators:\n  - alias_swap\ndisabled_mutators:\n  - method_body\n"
+      )
+      method_call_muts.each { |m| assert_equal "killed", alias_report.status_for(m) }
+      alias_eq_muts.each { |m| assert_equal "survived", alias_report.status_for(m) }
+      alias_div_muts.each { |m| assert_equal "killed", alias_report.status_for(m) }
+      assert_equal 1, alias_report.cli_exit_status
+
+      # 3. enabled_mutators: [cardinality_swap]
+      card_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: method_call_muts + card_eq_muts + card_div_muts,
+        test_command: test_cmd,
+        config_yaml: "enabled_mutators:\n  - cardinality_swap\ndisabled_mutators:\n  - method_body\n"
+      )
+      method_call_muts.each { |m| assert_equal "killed", card_report.status_for(m) }
+      card_eq_muts.each { |m| assert_equal "survived", card_report.status_for(m) }
+      card_div_muts.each { |m| assert_equal "killed", card_report.status_for(m) }
+      assert_equal 1, card_report.cli_exit_status
+
+      # 4. enabled_mutators: [alias_swap, cardinality_swap]
+      both_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: method_call_muts + alias_eq_muts + alias_div_muts + card_eq_muts + card_div_muts,
+        test_command: test_cmd,
+        config_yaml: "enabled_mutators:\n  - alias_swap\n  - cardinality_swap\ndisabled_mutators:\n  - method_body\n"
+      )
+      method_call_muts.each { |m| assert_equal "killed", both_report.status_for(m) }
+      alias_eq_muts.each { |m| assert_equal "survived", both_report.status_for(m) }
+      alias_div_muts.each { |m| assert_equal "killed", both_report.status_for(m) }
+      card_eq_muts.each { |m| assert_equal "survived", both_report.status_for(m) }
+      card_div_muts.each { |m| assert_equal "killed", both_report.status_for(m) }
+      assert_equal 1, both_report.cli_exit_status
+    end
+  end
+
   private
 
   def fixture_project(name)

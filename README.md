@@ -254,14 +254,15 @@ Rules:
 | `comparison` | `==` ↔ `!=`, `<` → `<=` / `>`, `<=` → `<`, `>` → `>=` / `<`, `>=` → `>` | Binary single-argument calls only (non-splat). |
 | `arithmetic` | `+` ↔ `-`, `*` ↔ `/` | Binary single-argument calls only; excludes unary `+@`/`-@` and compound assignments (`+=`, etc.). |
 | `method_body` | Non-empty `def` body → `nil` | Supports normal `def`, endless `def`, and implicit `begin`/`rescue`/`else`/`ensure`. Skips empty and `nil`-only bodies (`nil`, `return`, `return nil`, `()`). |
-| `method_call` | `select` / `filter` → `reject`, `reject` → `select`, `any?` ↔ `all?`, `first` ↔ `last`, `blank?` ↔ `present?` | Replaces only the method name. |
+| `method_call` | `select` / `filter` → `reject`, `reject` → `select`, `map` → `each`, `any?` ↔ `all?`, `first` ↔ `last`, `blank?` ↔ `present?` | Replaces only the method name on call expressions (preserving arguments, blocks, safe navigation `&.`, receiverless calls, and hash/keyword shorthand keys such as `{ map: }` → `{ map: each }`). Skips non-call syntax such as local variables, setters (`select=`, `map=`), and symbols. |
 | `safe_navigation` | `&.` → `.` | Covers safe-navigation method calls (`a&.b`) and compound writes (`a&.b \|\|= c`, `a&.b &&= c`, `a&.b += c`). |
 
 ### Optional Mutators (`enabled_mutators`)
 
 | Identifier | Transformations | Notes |
 | --- | --- | --- |
-| `alias_swap` | `find` ↔ `detect` | Replaces only the method name on call expressions (preserving arguments, blocks, safe navigation `&.`, receiverless calls, and hash/keyword shorthand keys such as `{ find: }` → `{ find: detect }`). Skips non-call syntax such as local variables, setters (`find=`, `detect=`), and symbols; does not exclude calls by speculating receiver equivalence. |
+| `alias_swap` | `find` ↔ `detect`, `map` ↔ `collect`, `select` ↔ `filter` | Replaces only the method name on call expressions (preserving arguments, blocks, safe navigation `&.`, receiverless calls, and hash/keyword shorthand keys such as `{ find: }` → `{ find: detect }`). Skips non-call syntax such as local variables, setters, and symbols; does not exclude calls by speculating receiver equivalence. |
+| `cardinality_swap` | `count` → `size` / `length`, `size` → `count` / `length`, `length` → `count` / `size` | Generates all 6 directions on call expressions, replacing only the method name (preserving arguments, blocks, safe navigation `&.`, receiverless calls, and hash/keyword shorthand keys such as `{ count: }` → `{ count: size }` / `{ count: length }`). Skips non-call syntax such as local variables, setters, compound assignments (`a.count += 1`), and symbols; does not exclude calls by speculating receiver equivalence. |
 
 ## Development
 

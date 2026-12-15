@@ -13,6 +13,7 @@ class TestCommentDirectives < Minitest::Test
     method_call
     safe_navigation
     alias_swap
+    cardinality_swap
   ].freeze
 
   def test_inline_disable_applies_only_to_current_line
@@ -145,15 +146,28 @@ class TestCommentDirectives < Minitest::Test
       xs.find(&:nil?)
       # rbymtnts:enable alias_swap
       xs.detect(&:nil?)
+      xs.count # rbymtnts:disable cardinality_swap -- equivalent on Array
+      # rbymtnts:disable-next-line cardinality_swap
+      xs.size
+      # rbymtnts:disable cardinality_swap
+      xs.length
+      # rbymtnts:enable cardinality_swap
+      xs.count
     RUBY
 
     directives = Rbymtnts::CommentDirectives.parse(source, file_path: "lib/alias.rb")
 
     assert directives.disabled?(1, "alias_swap")
     refute directives.disabled?(1, "method_call")
+    refute directives.disabled?(1, "cardinality_swap")
     assert directives.disabled?(3, "alias_swap")
     assert directives.disabled?(5, "alias_swap")
     refute directives.disabled?(7, "alias_swap")
+    assert directives.disabled?(8, "cardinality_swap")
+    refute directives.disabled?(8, "alias_swap")
+    assert directives.disabled?(10, "cardinality_swap")
+    assert directives.disabled?(12, "cardinality_swap")
+    refute directives.disabled?(14, "cardinality_swap")
   end
 
   def test_multibyte_inline_vs_standalone_distinction_bom_crlf_and_non_utf8
