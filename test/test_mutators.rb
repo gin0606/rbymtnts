@@ -197,6 +197,76 @@ class TestMutators < Minitest::Test
       %w[boolean conditional logical comparison arithmetic method_body method_call safe_navigation],
       Rbymtnts::Generator.default_mutators.map(&:name)
     )
+    refute_includes Rbymtnts::Generator.default_mutators.map(&:name), "alias_swap"
+    assert_equal %w[boolean alias_swap], Rbymtnts::Mutators.build(%w[boolean alias_swap]).map(&:name)
+    assert_raises(ArgumentError) { Rbymtnts::Mutators.build(["unknown_mutator"]) }
+  end
+
+  def test_alias_swap_mutator_swaps_find_and_detect_in_both_directions
+    source = <<~RUBY
+      # 日本語コメント
+      def lookup(一覧, repo, id)
+        一覧.find { |項目| 項目 == "対象" }
+        一覧.detect(&:even?)
+        一覧.find(-> { :missing }) { |x| x > 0 }
+        一覧.detect(-> { :missing }) { |x| x > 0 }
+        repo.find(id)
+        repo.detect(id)
+        一覧&.find(&:odd?)
+        一覧&.detect(&:odd?)
+        find(id)
+        detect(id)
+        find
+        detect
+        { find: }
+        { detect: }
+        repo.fetch(find:)
+        repo.fetch(detect:)
+        find = 1
+        find
+        detect = 2
+        detect
+        repo.find = 1
+        repo.detect = 2
+        :find
+        :detect
+        一覧.find_all(&:even?)
+        一覧.find_index(&:even?)
+      end
+    RUBY
+
+    # Default generator must not emit alias_swap mutations
+    default_mutations = Rbymtnts::Generator.new.generate("lib/lookup.rb", source)
+    assert_empty default_mutations.select { |m| m.mutator == "alias_swap" }
+
+    # Generator.for_mutators selects alias_swap explicitly
+    generator = Rbymtnts::Generator.for_mutators(["alias_swap"])
+    mutations = generator.generate("lib/lookup.rb", source)
+
+    assert mutations.all? { |m| m.mutator == "alias_swap" }
+    assert_equal 16, mutations.size
+
+    applied = mutations.map { |m| m.apply(source).force_encoding("UTF-8") }
+    assert_includes applied, source.sub('一覧.find { |項目| 項目 == "対象" }', '一覧.detect { |項目| 項目 == "対象" }')
+    assert_includes applied, source.sub("一覧.detect(&:even?)", "一覧.find(&:even?)")
+    assert_includes applied, source.sub("一覧.find(-> { :missing }) { |x| x > 0 }", "一覧.detect(-> { :missing }) { |x| x > 0 }")
+    assert_includes applied, source.sub("一覧.detect(-> { :missing }) { |x| x > 0 }", "一覧.find(-> { :missing }) { |x| x > 0 }")
+    assert_includes applied, source.sub("repo.find(id)", "repo.detect(id)")
+    assert_includes applied, source.sub("repo.detect(id)", "repo.find(id)")
+    assert_includes applied, source.sub("一覧&.find(&:odd?)", "一覧&.detect(&:odd?)")
+    assert_includes applied, source.sub("一覧&.detect(&:odd?)", "一覧&.find(&:odd?)")
+    assert_includes applied, source.sub("  find(id)\n", "  detect(id)\n")
+    assert_includes applied, source.sub("  detect(id)\n", "  find(id)\n")
+    assert_includes applied, source.sub("  find\n  detect\n", "  detect\n  detect\n")
+    assert_includes applied, source.sub("  find\n  detect\n", "  find\n  find\n")
+    assert_includes applied, source.sub("  { find: }\n", "  { find: detect }\n")
+    assert_includes applied, source.sub("  { detect: }\n", "  { detect: find }\n")
+    assert_includes applied, source.sub("  repo.fetch(find:)\n", "  repo.fetch(find: detect)\n")
+    assert_includes applied, source.sub("  repo.fetch(detect:)\n", "  repo.fetch(detect: find)\n")
+
+    applied.each do |code|
+      assert Prism.parse(code, version: "current").success?, "Expected valid Ruby:\n#{code}"
+    end
   end
 
   def test_logical_mutator_swaps_operators_removes_unary_negation_and_skips_dot_calls

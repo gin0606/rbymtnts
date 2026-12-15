@@ -12,6 +12,7 @@ class TestCommentDirectives < Minitest::Test
     method_body
     method_call
     safe_navigation
+    alias_swap
   ].freeze
 
   def test_inline_disable_applies_only_to_current_line
@@ -133,6 +134,26 @@ class TestCommentDirectives < Minitest::Test
     assert directives.disabled?(16, "logical")
     assert directives.disabled?(999, "arithmetic")
     refute directives.disabled?(999, "boolean")
+  end
+
+  def test_directives_accept_optional_mutator_names
+    source = <<~RUBY
+      xs.find(&:even?) # rbymtnts:disable alias_swap -- known equivalent
+      # rbymtnts:disable-next-line alias_swap
+      xs.detect(&:odd?)
+      # rbymtnts:disable alias_swap
+      xs.find(&:nil?)
+      # rbymtnts:enable alias_swap
+      xs.detect(&:nil?)
+    RUBY
+
+    directives = Rbymtnts::CommentDirectives.parse(source, file_path: "lib/alias.rb")
+
+    assert directives.disabled?(1, "alias_swap")
+    refute directives.disabled?(1, "method_call")
+    assert directives.disabled?(3, "alias_swap")
+    assert directives.disabled?(5, "alias_swap")
+    refute directives.disabled?(7, "alias_swap")
   end
 
   def test_multibyte_inline_vs_standalone_distinction_bom_crlf_and_non_utf8

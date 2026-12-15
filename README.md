@@ -124,7 +124,8 @@ Unknown configuration keys are rejected with exit code `2`.
 | `jobs` | Integer (`>= 1`) | `1` | Number of parallel worker workspaces/threads (capped at the number of active mutations). Overridden by `-j` / `--jobs`. |
 | `timeout` | Positive Number | auto (`max(baseline * 5.0, 30.0)`) | Timeout in seconds per test command invocation (also applied to baseline runs when explicitly set). Overridden by `--timeout`. |
 | `copy_exclude` | Array of Strings | `[.git, tmp, log, node_modules, .bundle, vendor/bundle, .axon]` | Additional path/glob patterns (matching dotfiles) skipped when copying the project into temporary workspaces. Merged with defaults; matched paths are also excluded from mutation discovery. |
-| `disabled_mutators` | Array of Strings | `[]` | Mutator identifiers disabled globally across all files. |
+| `enabled_mutators` | Array of Strings | `[]` | Opt-in mutator identifiers added to the default mutator set. Enabling an already-default mutator is allowed; listing the same identifier in both `enabled_mutators` and `disabled_mutators`, or using an unknown identifier, fails with exit code `2`. |
+| `disabled_mutators` | Array of Strings | `[]` | Mutator identifiers disabled globally across all files. Disabling an unselected opt-in mutator is allowed (unselected opt-in mutators are not generated or counted in `ignored`). |
 | `ignore` | Array of Mappings | `[]` | Fine-grained ignore rules (see below). |
 
 ### Ignore Rules (`ignore`)
@@ -149,6 +150,8 @@ timeout: 30
 copy_exclude:
   - storage
   - public/assets
+enabled_mutators:
+  - alias_swap
 disabled_mutators:
   - safe_navigation
 ignore:
@@ -239,7 +242,9 @@ Rules:
 
 ## Mutators
 
-All 8 v1 mutators are enabled by default. Generated mutations that produce invalid Ruby syntax (as parsed by Prism) or duplicate another mutation on the same file are automatically skipped.
+8 default mutators are enabled out of the box, and opt-in mutators can be added via `enabled_mutators`. Generated mutations that produce invalid Ruby syntax (as parsed by Prism) or duplicate another mutation on the same file are automatically skipped. Unselected opt-in mutators are skipped before generation and are not counted in `ignored`.
+
+### Default Mutators
 
 | Identifier | Transformations | Notes |
 | --- | --- | --- |
@@ -251,6 +256,12 @@ All 8 v1 mutators are enabled by default. Generated mutations that produce inval
 | `method_body` | Non-empty `def` body → `nil` | Supports normal `def`, endless `def`, and implicit `begin`/`rescue`/`else`/`ensure`. Skips empty and `nil`-only bodies (`nil`, `return`, `return nil`, `()`). |
 | `method_call` | `select` / `filter` → `reject`, `reject` → `select`, `any?` ↔ `all?`, `first` ↔ `last`, `blank?` ↔ `present?` | Replaces only the method name. |
 | `safe_navigation` | `&.` → `.` | Covers safe-navigation method calls (`a&.b`) and compound writes (`a&.b \|\|= c`, `a&.b &&= c`, `a&.b += c`). |
+
+### Optional Mutators (`enabled_mutators`)
+
+| Identifier | Transformations | Notes |
+| --- | --- | --- |
+| `alias_swap` | `find` ↔ `detect` | Replaces only the method name on call expressions (preserving arguments, blocks, safe navigation `&.`, receiverless calls, and hash/keyword shorthand keys such as `{ find: }` → `{ find: detect }`). Skips non-call syntax such as local variables, setters (`find=`, `detect=`), and symbols; does not exclude calls by speculating receiver equivalence. |
 
 ## Development
 

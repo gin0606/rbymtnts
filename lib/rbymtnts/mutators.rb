@@ -2,15 +2,37 @@
 
 module Rbymtnts
   module Mutators
-    NAMES = [
-      Boolean::NAME,
-      Conditional::NAME,
-      Logical::NAME,
-      Comparison::NAME,
-      Arithmetic::NAME,
-      MethodBody::NAME,
-      MethodCall::NAME,
-      SafeNavigation::NAME
-    ].freeze
+    DEFAULT_REGISTRY = {
+      Boolean::NAME => Boolean,
+      Conditional::NAME => Conditional,
+      Logical::NAME => Logical,
+      Comparison::NAME => Comparison,
+      Arithmetic::NAME => Arithmetic,
+      MethodBody::NAME => MethodBody,
+      MethodCall::NAME => MethodCall,
+      SafeNavigation::NAME => SafeNavigation
+    }.freeze
+
+    OPTIONAL_REGISTRY = {
+      AliasSwap::NAME => AliasSwap
+    }.freeze
+
+    REGISTRY = DEFAULT_REGISTRY.merge(OPTIONAL_REGISTRY).freeze
+    DEFAULT_NAMES = DEFAULT_REGISTRY.keys.freeze
+    OPTIONAL_NAMES = OPTIONAL_REGISTRY.keys.freeze
+    NAMES = REGISTRY.keys.freeze
+
+    def self.default_mutators
+      build(DEFAULT_NAMES)
+    end
+
+    def self.build(names)
+      names.map do |name|
+        klass = REGISTRY.fetch(name) do
+          raise ArgumentError, "Unknown mutator: #{name.inspect}"
+        end
+        klass.new
+      end
+    end
   end
 end

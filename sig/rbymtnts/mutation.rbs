@@ -41,12 +41,24 @@ module Rbymtnts
   end
 
   module Mutators
-    NAMES: Array[String]
-
     interface _Mutator
       def name: () -> String
       def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
     end
+
+    interface _MutatorClass
+      def new: () -> _Mutator
+    end
+
+    DEFAULT_REGISTRY: Hash[String, _MutatorClass]
+    OPTIONAL_REGISTRY: Hash[String, _MutatorClass]
+    REGISTRY: Hash[String, _MutatorClass]
+    DEFAULT_NAMES: Array[String]
+    OPTIONAL_NAMES: Array[String]
+    NAMES: Array[String]
+
+    def self.default_mutators: () -> Array[_Mutator]
+    def self.build: (Array[String] names) -> Array[_Mutator]
 
     module BinaryOperator
       private
@@ -148,6 +160,14 @@ module Rbymtnts
       def name: () -> String
       def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
     end
+
+    class AliasSwap
+      NAME: String
+      REPLACEMENTS: Hash[Symbol, String]
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+    end
   end
 
   class Generator
@@ -156,6 +176,7 @@ module Rbymtnts
     @mutators: Array[Mutators::_Mutator]
 
     def self.default_mutators: () -> Array[Mutators::_Mutator]
+    def self.for_mutators: (Array[String] names) -> Generator
     def self.parse_source: (String binary, ?file_path: String?) -> Prism::ParseResult
 
     def initialize: (?mutators: Array[Mutators::_Mutator]) -> void

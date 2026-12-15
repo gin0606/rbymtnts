@@ -274,6 +274,229 @@ class TestE2EMutationComparison < Minitest::Test
     end
   end
 
+  def test_alias_swap_find_and_detect_match_manual_execution_for_equivalent_and_divergent_receivers
+    original_source = <<~RUBY
+      class FinderService
+        def self.array_find(items)
+          items.find(&:even?)
+        end
+
+        def self.array_detect(items)
+          items.detect(&:even?)
+        end
+
+        def self.store_find(store, key)
+          store.find(key)
+        end
+
+        def self.store_detect(store, key)
+          store.detect(key)
+        end
+      end
+    RUBY
+
+    test_script = <<~RUBY
+      require "finder_service"
+
+      class DistinctStore
+        def initialize(by_id, by_tag)
+          @by_id = by_id
+          @by_tag = by_tag
+        end
+
+        def find(key)
+          @by_id.fetch(key)
+        end
+
+        def detect(key)
+          @by_tag.fetch(key)
+        end
+      end
+
+      abort("array_find failed") unless FinderService.array_find([1, 2, 4]) == 2
+      abort("array_detect failed") unless FinderService.array_detect([1, 2, 4]) == 2
+
+      store = DistinctStore.new({1 => :id_record}, {1 => :tag_record})
+      abort("store_find failed") unless FinderService.store_find(store, 1) == :id_record
+      abort("store_detect failed") unless FinderService.store_detect(store, 1) == :tag_record
+    RUBY
+
+    with_inline_project(
+      "lib/finder_service.rb" => original_source,
+      "checks/check.rb" => test_script
+    ) do |project_dir|
+      expected_array_find = expected_mutation(
+        file_path: "lib/finder_service.rb",
+        mutator: "alias_swap",
+        expected_source: original_source.sub("items.find(&:even?)", "items.detect(&:even?)"),
+        label: "equivalent receiver find -> detect"
+      )
+      expected_array_detect = expected_mutation(
+        file_path: "lib/finder_service.rb",
+        mutator: "alias_swap",
+        expected_source: original_source.sub("items.detect(&:even?)", "items.find(&:even?)"),
+        label: "equivalent receiver detect -> find"
+      )
+      expected_store_find = expected_mutation(
+        file_path: "lib/finder_service.rb",
+        mutator: "alias_swap",
+        expected_source: original_source.sub("store.find(key)", "store.detect(key)"),
+        label: "divergent receiver find -> detect"
+      )
+      expected_store_detect = expected_mutation(
+        file_path: "lib/finder_service.rb",
+        mutator: "alias_swap",
+        expected_source: original_source.sub("store.detect(key)", "store.find(key)"),
+        label: "divergent receiver detect -> find"
+      )
+
+      config_yaml = <<~YAML
+        enabled_mutators:
+          - alias_swap
+        disabled_mutators:
+          - method_body
+      YAML
+
+      report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: [
+          expected_array_find,
+          expected_array_detect,
+          expected_store_find,
+          expected_store_detect
+        ],
+        test_command: "#{RbConfig.ruby} -Ilib checks/check.rb",
+        config_yaml: config_yaml
+      )
+
+      # Equivalent-behavior receiver (Array) is NOT speculatively skipped: both directions run and survive
+      assert_equal "survived", report.status_for(expected_array_find)
+      assert_equal "survived", report.status_for(expected_array_detect)
+      # Divergent-behavior receiver (DistinctStore): both directions are killed
+      assert_equal "killed", report.status_for(expected_store_find)
+      assert_equal "killed", report.status_for(expected_store_detect)
+      assert_equal 1, report.cli_exit_status
+      assert_equal 4, report.run_json.dig("summary", "ignored") # 4 disabled method_body only
+
+      # Divergent-only run exits 0 when all alias_swap mutations are killed
+      divergent_config_yaml = <<~YAML
+        enabled_mutators:
+          - alias_swap
+        disabled_mutators:
+          - method_body
+        ignore:
+          - method: FinderService.array_find
+            mutators:
+              - alias_swap
+          - method: FinderService.array_detect
+            mutators:
+              - alias_swap
+      YAML
+      divergent_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: [expected_store_find, expected_store_detect],
+        test_command: "#{RbConfig.ruby} -Ilib checks/check.rb",
+        config_yaml: divergent_config_yaml
+      )
+      assert_equal "killed", divergent_report.status_for(expected_store_find)
+      assert_equal "killed", divergent_report.status_for(expected_store_detect)
+      assert_equal 0, divergent_report.cli_exit_status
+      assert_equal 6, divergent_report.run_json.dig("summary", "ignored")
+    end
+  end
+
+  def test_alias_swap_shorthand_preserves_key_and_matches_manual_execution
+    original_source = <<~RUBY
+      class ShorthandHolder
+        def initialize(find_val, detect_val)
+          @find_val = find_val
+          @detect_val = detect_val
+        end
+
+        def find
+          @find_val
+        end
+
+        def detect
+          @detect_val
+        end
+
+        def as_hash
+          {find:}
+        end
+
+        def via_keyword
+          consume(detect:)
+        end
+
+        def consume(detect:)
+          detect
+        end
+      end
+    RUBY
+
+    equivalent_check = <<~RUBY
+      require "shorthand_holder"
+
+      holder = ShorthandHolder.new(42, 42)
+      abort("hash failed") unless holder.as_hash == {find: 42}
+      abort("keyword failed") unless holder.via_keyword == 42
+    RUBY
+
+    divergent_check = <<~RUBY
+      require "shorthand_holder"
+
+      holder = ShorthandHolder.new(:from_find, :from_detect)
+      abort("hash failed") unless holder.as_hash == {find: :from_find}
+      abort("keyword failed") unless holder.via_keyword == :from_detect
+    RUBY
+
+    with_inline_project(
+      "lib/shorthand_holder.rb" => original_source,
+      "checks/equivalent.rb" => equivalent_check,
+      "checks/divergent.rb" => divergent_check
+    ) do |project_dir|
+      expected_hash = expected_mutation(
+        file_path: "lib/shorthand_holder.rb",
+        mutator: "alias_swap",
+        expected_source: original_source.sub("{find:}", "{find: detect}"),
+        label: "shorthand hash {find:} -> {find: detect}"
+      )
+      expected_kw = expected_mutation(
+        file_path: "lib/shorthand_holder.rb",
+        mutator: "alias_swap",
+        expected_source: original_source.sub("consume(detect:)", "consume(detect: find)"),
+        label: "shorthand keyword consume(detect:) -> consume(detect: find)"
+      )
+      config_yaml = <<~YAML
+        enabled_mutators:
+          - alias_swap
+        disabled_mutators:
+          - method_body
+      YAML
+
+      eq_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: [expected_hash, expected_kw],
+        test_command: "#{RbConfig.ruby} -Ilib checks/equivalent.rb",
+        config_yaml: config_yaml
+      )
+      assert_equal "survived", eq_report.status_for(expected_hash)
+      assert_equal "survived", eq_report.status_for(expected_kw)
+      assert_equal 1, eq_report.cli_exit_status
+
+      div_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: [expected_hash, expected_kw],
+        test_command: "#{RbConfig.ruby} -Ilib checks/divergent.rb",
+        config_yaml: config_yaml
+      )
+      assert_equal "killed", div_report.status_for(expected_hash)
+      assert_equal "killed", div_report.status_for(expected_kw)
+      assert_equal 0, div_report.cli_exit_status
+    end
+  end
+
   private
 
   def fixture_project(name)

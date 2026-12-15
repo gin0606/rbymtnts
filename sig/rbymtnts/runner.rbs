@@ -27,7 +27,7 @@ module Rbymtnts
     def initialize: (
       config: Config,
       ?root: String,
-      ?generator: Generator,
+      ?generator: Generator?,
       ?command_runner: _CommandRunner,
       ?progress: _Progress?
     ) -> void

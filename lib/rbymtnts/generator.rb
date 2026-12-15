@@ -8,16 +8,11 @@ module Rbymtnts
     PRISM_VERSION = "current"
 
     def self.default_mutators
-      [
-        Mutators::Boolean.new,
-        Mutators::Conditional.new,
-        Mutators::Logical.new,
-        Mutators::Comparison.new,
-        Mutators::Arithmetic.new,
-        Mutators::MethodBody.new,
-        Mutators::MethodCall.new,
-        Mutators::SafeNavigation.new
-      ]
+      Mutators.default_mutators
+    end
+
+    def self.for_mutators(names)
+      new(mutators: Mutators.build(names))
     end
 
     def self.parse_source(binary, file_path: nil)

@@ -6,10 +6,10 @@ module Rbymtnts
     MIN_AUTO_TIMEOUT = 30.0
     SIGNAL_BYTES = {"INT" => "I", "TERM" => "T"}.freeze
 
-    def initialize(config:, root: Dir.pwd, generator: Generator.new, command_runner: CommandRunner.new, progress: nil)
+    def initialize(config:, root: Dir.pwd, generator: nil, command_runner: CommandRunner.new, progress: nil)
       @config = config
       @root = File.expand_path(root)
-      @generator = generator
+      @generator = generator || Generator.for_mutators(config.generator_mutators)
       @command_runner = command_runner
       @progress = progress
       @signal_mutex = Mutex.new

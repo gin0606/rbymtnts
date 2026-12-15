@@ -9,10 +9,10 @@ module Rbymtnts
     DEFAULT_FORMAT = "text"
     VALID_FORMATS = %w[text json].freeze
     DEFAULT_COPY_EXCLUDE = %w[.git tmp log node_modules .bundle vendor/bundle .axon].freeze
-    ALLOWED_KEYS = %w[test_command paths exclude jobs timeout copy_exclude disabled_mutators ignore].freeze
+    ALLOWED_KEYS = %w[test_command paths exclude jobs timeout copy_exclude enabled_mutators disabled_mutators ignore].freeze
 
-    attr_reader :test_command, :paths, :exclude, :jobs, :timeout, :copy_exclude, :disabled_mutators, :ignore, :list,
-      :base, :uncommitted, :format
+    attr_reader :test_command, :paths, :exclude, :jobs, :timeout, :copy_exclude, :enabled_mutators, :disabled_mutators,
+      :ignore, :list, :base, :uncommitted, :format
 
     def self.default_paths(root)
       %w[lib app].filter_map do |dir|
@@ -45,6 +45,7 @@ module Rbymtnts
       resolved_timeout = timeout.nil? ? data["timeout"] : timeout
       user_copy_exclude = validate_string_array(data["copy_exclude"], "copy_exclude", default: [])
       copy_exclude = (DEFAULT_COPY_EXCLUDE + user_copy_exclude).uniq
+      enabled_mutators = validate_mutator_names(data["enabled_mutators"], "enabled_mutators", default: [])
       disabled_mutators = validate_mutator_names(data["disabled_mutators"], "disabled_mutators", default: [])
       ignore = validate_ignore_rules(data["ignore"], default: [])
 
@@ -55,6 +56,7 @@ module Rbymtnts
         jobs: resolved_jobs,
         timeout: resolved_timeout,
         copy_exclude: copy_exclude,
+        enabled_mutators: enabled_mutators,
         disabled_mutators: disabled_mutators,
         ignore: ignore,
         list: list,
@@ -207,6 +209,7 @@ module Rbymtnts
       jobs:,
       timeout:,
       copy_exclude:,
+      enabled_mutators: [],
       disabled_mutators: [],
       ignore: [],
       list: false,
@@ -236,7 +239,12 @@ module Rbymtnts
       @jobs = self.class.validate_jobs(jobs)
       @timeout = self.class.validate_timeout(timeout)
       @copy_exclude = self.class.validate_string_array(copy_exclude, "copy_exclude")
+      @enabled_mutators = self.class.validate_mutator_names(enabled_mutators, "enabled_mutators")
       @disabled_mutators = self.class.validate_mutator_names(disabled_mutators, "disabled_mutators")
+      overlap = (@enabled_mutators & @disabled_mutators).sort
+      unless overlap.empty?
+        raise ConfigError, "Mutator(s) cannot be in both enabled_mutators and disabled_mutators: #{overlap.join(", ")}"
+      end
       @ignore = self.class.validate_ignore_rules(ignore)
     end
 
@@ -250,6 +258,12 @@ module Rbymtnts
 
     def diff_mode?
       !@base.nil? || @uncommitted
+    end
+
+    def generator_mutators
+      Mutators::NAMES.select do |name|
+        Mutators::DEFAULT_NAMES.include?(name) || @enabled_mutators.include?(name)
+      end
     end
 
     def ignored?(mutation)

@@ -515,9 +515,12 @@ class TestConfig < Minitest::Test
   end
 
   def test_loads_disabled_mutators_and_ignore_rules_and_matches_and_conditions
-    expected_mutators = %w[boolean conditional logical comparison arithmetic method_body method_call safe_navigation]
-    assert_equal expected_mutators, Rbymtnts::Mutators::NAMES
-    assert_equal Rbymtnts::Generator.default_mutators.map(&:name), Rbymtnts::Mutators::NAMES
+    expected_default_mutators = %w[boolean conditional logical comparison arithmetic method_body method_call safe_navigation]
+    expected_known_mutators = expected_default_mutators + %w[alias_swap]
+    assert_equal expected_default_mutators, Rbymtnts::Mutators::DEFAULT_NAMES
+    assert_equal %w[alias_swap], Rbymtnts::Mutators::OPTIONAL_NAMES
+    assert_equal expected_known_mutators, Rbymtnts::Mutators::NAMES
+    assert_equal Rbymtnts::Generator.default_mutators.map(&:name), Rbymtnts::Mutators::DEFAULT_NAMES
 
     Dir.mktmpdir do |dir|
       File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
@@ -558,6 +561,8 @@ class TestConfig < Minitest::Test
 
       config = Rbymtnts::Config.load(root: dir)
 
+      assert_equal [], config.enabled_mutators
+      assert_equal expected_default_mutators, config.generator_mutators
       assert_equal %w[safe_navigation conditional method_call], config.disabled_mutators
       assert_predicate config.disabled_mutators, :frozen?
       assert_predicate config.disabled_mutators.first, :frozen?
@@ -622,6 +627,114 @@ class TestConfig < Minitest::Test
       refute config.ignored?(build_mutation(file_path: "lib/app/run.rb", mutator: "boolean", method_scope: "App#stop"))
       refute config.ignored?(build_mutation(file_path: "lib/other/run.rb", mutator: "boolean", method_scope: "App#run"))
     end
+  end
+
+  def test_enabled_and_disabled_mutators_combinations_and_validation
+    Dir.mktmpdir do |dir|
+      # Enabling an optional mutator adds it to generator_mutators (deduplicated & frozen)
+      File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+        test_command: ruby -e true
+        enabled_mutators:
+          - alias_swap
+          - alias_swap
+      YAML
+      enabled_config = Rbymtnts::Config.load(root: dir)
+      assert_equal %w[alias_swap], enabled_config.enabled_mutators
+      assert_predicate enabled_config.enabled_mutators, :frozen?
+      assert_predicate enabled_config.enabled_mutators.first, :frozen?
+      assert_equal Rbymtnts::Mutators::NAMES, enabled_config.generator_mutators
+      refute enabled_config.ignored?(build_mutation(file_path: "lib/a.rb", mutator: "alias_swap", method_scope: nil))
+
+      # Enabling an already-default mutator is allowed without duplicating generator_mutators
+      File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+        test_command: ruby -e true
+        enabled_mutators:
+          - boolean
+      YAML
+      redundant_enable = Rbymtnts::Config.load(root: dir)
+      assert_equal %w[boolean], redundant_enable.enabled_mutators
+      assert_equal Rbymtnts::Mutators::DEFAULT_NAMES, redundant_enable.generator_mutators
+
+      # Disabling an already-optional mutator is allowed and does not select it for generation
+      File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+        test_command: ruby -e true
+        disabled_mutators:
+          - alias_swap
+      YAML
+      redundant_disable = Rbymtnts::Config.load(root: dir)
+      assert_equal [], redundant_disable.enabled_mutators
+      assert_equal %w[alias_swap], redundant_disable.disabled_mutators
+      assert_equal Rbymtnts::Mutators::DEFAULT_NAMES, redundant_disable.generator_mutators
+
+      # Combining enabled_mutators with disjoint disabled_mutators and ignore rules for alias_swap
+      File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+        test_command: ruby -e true
+        enabled_mutators:
+          - alias_swap
+        disabled_mutators:
+          - method_body
+        ignore:
+          - path: lib/a.rb
+            mutators:
+              - alias_swap
+      YAML
+      combined = Rbymtnts::Config.load(root: dir)
+      assert_equal Rbymtnts::Mutators::NAMES, combined.generator_mutators
+      assert combined.ignored?(build_mutation(file_path: "lib/a.rb", mutator: "method_body", method_scope: nil))
+      assert combined.ignored?(build_mutation(file_path: "lib/a.rb", mutator: "alias_swap", method_scope: nil))
+      refute combined.ignored?(build_mutation(file_path: "lib/b.rb", mutator: "alias_swap", method_scope: nil))
+
+      # Invalid enabled_mutators values and overlap with disabled_mutators raise ConfigError
+      invalid_cases = [
+        ["enabled_mutators: alias_swap\n", /enabled_mutators must be an array/],
+        ["enabled_mutators:\n  - ''\n", /enabled_mutators must be an array/],
+        ["enabled_mutators:\n  - 123\n", /enabled_mutators must be an array/],
+        ["enabled_mutators:\n  - unknown_opt\n", /Unknown mutator\(s\) in enabled_mutators: unknown_opt/],
+        [
+          "enabled_mutators:\n  - alias_swap\ndisabled_mutators:\n  - alias_swap\n",
+          /cannot be in both enabled_mutators and disabled_mutators: alias_swap/
+        ],
+        [
+          "enabled_mutators:\n  - boolean\n  - alias_swap\ndisabled_mutators:\n  - boolean\n  - alias_swap\n",
+          /cannot be in both enabled_mutators and disabled_mutators: alias_swap, boolean/
+        ]
+      ]
+
+      invalid_cases.each do |snippet, pattern|
+        File.write(File.join(dir, ".rbymtnts.yml"), "test_command: ok\n#{snippet}")
+        error = assert_raises(Rbymtnts::ConfigError, "Expected ConfigError for:\n#{snippet}") do
+          Rbymtnts::Config.load(root: dir)
+        end
+        assert_match pattern, error.message
+      end
+    end
+
+    # Direct Config.new also validates enabled_mutators and rejects overlap
+    assert_raises(Rbymtnts::ConfigError) do
+      Rbymtnts::Config.new(
+        test_command: "ok",
+        paths: [],
+        exclude: [],
+        jobs: 1,
+        timeout: nil,
+        copy_exclude: [],
+        enabled_mutators: ["unknown"]
+      )
+    end
+
+    overlap_error = assert_raises(Rbymtnts::ConfigError) do
+      Rbymtnts::Config.new(
+        test_command: "ok",
+        paths: [],
+        exclude: [],
+        jobs: 1,
+        timeout: nil,
+        copy_exclude: [],
+        enabled_mutators: ["boolean"],
+        disabled_mutators: ["boolean"]
+      )
+    end
+    assert_match(/cannot be in both enabled_mutators and disabled_mutators: boolean/, overlap_error.message)
   end
 
   def test_rejects_invalid_disabled_mutators_and_ignore_rules

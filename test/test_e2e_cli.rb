@@ -1367,6 +1367,188 @@ class TestE2ECLI < Minitest::Test
     end
   end
 
+  def test_enabled_and_disabled_mutators_cli_combinations_ignores_and_errors
+    Dir.mktmpdir do |dir|
+      counter_file = File.join(dir, "runs.count")
+      write_file(dir, "lib/lookup.rb", <<~RUBY)
+        class Lookup
+          def self.find_entry(store, key)
+            store.find(key)
+          end
+
+          def self.detect_entry(store, key)
+            store.detect(key)
+          end
+
+          def self.flag
+            true
+          end
+        end
+      RUBY
+      write_file(dir, "test/lookup_test.rb", <<~RUBY)
+        require "minitest/autorun"
+        require "lookup"
+
+        File.open(#{counter_file.inspect}, "a") { |f| f.puts("run") }
+
+        class Store
+          def find(key)
+            [:found, key]
+          end
+
+          def detect(key)
+            [:detected, key]
+          end
+        end
+
+        class LookupTest < Minitest::Test
+          def test_lookup
+            store = Store.new
+            assert_equal [:found, :a], Lookup.find_entry(store, :a)
+            assert_equal [:detected, :b], Lookup.detect_entry(store, :b)
+            assert_equal true, Lookup.flag
+          end
+        end
+      RUBY
+      test_cmd = "#{RbConfig.ruby} -Ilib:test test/lookup_test.rb"
+
+      # 1. Legacy config without enabled_mutators: alias_swap is absent and not counted as ignored
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        test_command: "#{test_cmd}"
+        disabled_mutators:
+          - method_body
+      YAML
+      list_out, list_err, list_status = run_cli(["--list"], chdir: dir)
+      assert_equal 0, list_status.exitstatus, "stderr: #{list_err}"
+      assert_equal "", list_err
+      refute_includes list_out, "[alias_swap]"
+      assert_includes list_out, "lib/lookup.rb:11 [boolean] true -> false"
+      assert_includes list_out, "Total: 1 mutations (ignored: 3)"
+
+      run_out, run_err, run_status = run_cli([], chdir: dir)
+      assert_equal 0, run_status.exitstatus, "stderr: #{run_err}\nstdout: #{run_out}"
+      assert_includes run_out, "Summary: total=1 killed=1 survived=0 timeout=0 ignored=3 score=100.00%"
+
+      # 2. Disabling an unselected optional mutator (alias_swap) is allowed and does not increase ignored
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        test_command: "#{test_cmd}"
+        disabled_mutators:
+          - method_body
+          - alias_swap
+      YAML
+      dis_list_out, dis_list_err, dis_list_status = run_cli(["--list"], chdir: dir)
+      assert_equal 0, dis_list_status.exitstatus, "stderr: #{dis_list_err}"
+      refute_includes dis_list_out, "[alias_swap]"
+      assert_includes dis_list_out, "Total: 1 mutations (ignored: 3)"
+
+      dis_run_out, dis_run_err, dis_run_status = run_cli([], chdir: dir)
+      assert_equal 0, dis_run_status.exitstatus, "stderr: #{dis_run_err}\nstdout: #{dis_run_out}"
+      assert_includes dis_run_out, "Summary: total=1 killed=1 survived=0 timeout=0 ignored=3 score=100.00%"
+
+      # 3. Enabling an already-default mutator (boolean) is allowed without duplicating mutations
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        test_command: "#{test_cmd}"
+        enabled_mutators:
+          - boolean
+        disabled_mutators:
+          - method_body
+      YAML
+      re_list_out, re_list_err, re_list_status = run_cli(["--list"], chdir: dir)
+      assert_equal 0, re_list_status.exitstatus, "stderr: #{re_list_err}"
+      assert_includes re_list_out, "Total: 1 mutations (ignored: 3)"
+
+      re_run_out, re_run_err, re_run_status = run_cli([], chdir: dir)
+      assert_equal 0, re_run_status.exitstatus, "stderr: #{re_run_err}\nstdout: #{re_run_out}"
+      assert_includes re_run_out, "Summary: total=1 killed=1 survived=0 timeout=0 ignored=3 score=100.00%"
+
+      # 4. Enabling alias_swap emits both find -> detect and detect -> find, and runs them
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        test_command: "#{test_cmd}"
+        enabled_mutators:
+          - alias_swap
+        disabled_mutators:
+          - method_body
+      YAML
+      en_list_out, en_list_err, en_list_status = run_cli(["--list"], chdir: dir)
+      assert_equal 0, en_list_status.exitstatus, "stderr: #{en_list_err}"
+      assert_includes en_list_out, "lib/lookup.rb:3 [alias_swap] find -> detect"
+      assert_includes en_list_out, "lib/lookup.rb:7 [alias_swap] detect -> find"
+      assert_includes en_list_out, "lib/lookup.rb:11 [boolean] true -> false"
+      assert_includes en_list_out, "Total: 3 mutations (ignored: 3)"
+
+      en_run_out, en_run_err, en_run_status = run_cli([], chdir: dir)
+      assert_equal 0, en_run_status.exitstatus, "stderr: #{en_run_err}\nstdout: #{en_run_out}"
+      assert_includes en_run_out, "Summary: total=3 killed=3 survived=0 timeout=0 ignored=3 score=100.00%"
+
+      # 5. Ignore rule + inline comment work when alias_swap is enabled and skip test execution
+      write_file(dir, "lib/lookup.rb", <<~RUBY)
+        class Lookup
+          def self.find_entry(store, key)
+            store.find(key)
+          end
+
+          def self.detect_entry(store, key)
+            store.detect(key) # rbymtnts:disable alias_swap -- skipped inline
+          end
+
+          def self.flag
+            true
+          end
+        end
+      RUBY
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        test_command: "#{test_cmd}"
+        enabled_mutators:
+          - alias_swap
+        disabled_mutators:
+          - method_body
+        ignore:
+          - method: Lookup.find_entry
+            mutators:
+              - alias_swap
+      YAML
+      File.delete(counter_file) if File.exist?(counter_file)
+
+      ign_list_out, ign_list_err, ign_list_status = run_cli(["--list"], chdir: dir)
+      assert_equal 0, ign_list_status.exitstatus, "stderr: #{ign_list_err}"
+      refute_includes ign_list_out, "[alias_swap]"
+      assert_includes ign_list_out, "Total: 1 mutations (ignored: 5)"
+      refute File.exist?(counter_file)
+
+      ign_run_out, ign_run_err, ign_run_status = run_cli([], chdir: dir)
+      assert_equal 0, ign_run_status.exitstatus, "stderr: #{ign_run_err}\nstdout: #{ign_run_out}"
+      assert_includes ign_run_out, "Summary: total=1 killed=1 survived=0 timeout=0 ignored=5 score=100.00%"
+      assert_equal 2, File.readlines(counter_file).size # baseline + 1 boolean mutant only
+
+      # 6. Unknown name in enabled_mutators and same name in both enabled/disabled exit 2 without running tests
+      [
+        ["enabled_mutators:\n  - bogus_opt\n", /Unknown mutator\(s\) in enabled_mutators: bogus_opt/],
+        [
+          "enabled_mutators:\n  - alias_swap\ndisabled_mutators:\n  - alias_swap\n",
+          /cannot be in both enabled_mutators and disabled_mutators: alias_swap/
+        ],
+        [
+          "enabled_mutators:\n  - boolean\ndisabled_mutators:\n  - boolean\n",
+          /cannot be in both enabled_mutators and disabled_mutators: boolean/
+        ]
+      ].each do |snippet, pattern|
+        File.delete(counter_file) if File.exist?(counter_file)
+        write_file(dir, ".rbymtnts.yml", "test_command: \"#{test_cmd}\"\n#{snippet}")
+
+        err_list_out, err_list_err, err_list_status = run_cli(["--list"], chdir: dir)
+        assert_equal 2, err_list_status.exitstatus
+        assert_equal "", err_list_out
+        assert_match pattern, err_list_err
+
+        err_run_out, err_run_err, err_run_status = run_cli([], chdir: dir)
+        assert_equal 2, err_run_status.exitstatus
+        assert_equal "", err_run_out
+        assert_match pattern, err_run_err
+        refute File.exist?(counter_file), "test_command must not run on invalid mutator config"
+      end
+    end
+  end
+
   private
 
   def run_cli(args, chdir:, env: {})
