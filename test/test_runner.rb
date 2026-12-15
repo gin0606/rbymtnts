@@ -122,6 +122,19 @@ class TestRunner < Minitest::Test
     end
   end
 
+  def test_uses_explicit_generator_when_provided
+    Dir.mktmpdir do |dir|
+      create_sample_file(dir)
+      config = Rbymtnts::Config.load(root: dir, list: true)
+      custom_generator = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::Boolean.new])
+
+      list_result = Rbymtnts::Runner.new(config: config, root: dir, generator: custom_generator).list
+
+      assert_equal ["boolean"], list_result.mutations.map(&:mutator)
+      assert_equal 0, list_result.ignored_count
+    end
+  end
+
   def test_computes_auto_timeout_with_30s_floor_and_5x_multiplier
     Dir.mktmpdir do |dir|
       create_sample_file(dir)
