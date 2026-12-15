@@ -412,12 +412,16 @@ class TestMethodScopeResolver < Minitest::Test
             true
           end
         end
+
+        def ((a; self)).multi_stmt_def
+          true
+        end
       end
     RUBY
 
     mutations = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::Boolean.new]).generate("lib/dynamic.rb", source)
     assert_equal(
-      [nil, nil, nil, nil, nil, nil, nil, nil, "Recovered#ok", nil, nil, nil, nil, nil, nil, nil, nil],
+      [nil, nil, nil, nil, nil, nil, nil, nil, "Recovered#ok", nil, nil, nil, nil, nil, nil, nil, nil, nil],
       mutations.map(&:method_scope)
     )
   end
