@@ -1076,6 +1076,47 @@ class TestMutators < Minitest::Test
     assert_equal ["false"], crlf[0].after_lines
   end
 
+  def test_characterizes_split_display_lines_trailing_empty_line_and_suspected_bug_on_empty_lf_line
+    trailing_newline_mutator = Object.new
+    def trailing_newline_mutator.name
+      "trailing_newline"
+    end
+
+    def trailing_newline_mutator.mutate(node)
+      return [[node.location, "a\n"]] if node.is_a?(Prism::CallNode) && node.name == :+
+      []
+    end
+
+    trailing = Rbymtnts::Generator.new(mutators: [trailing_newline_mutator]).generate("lib/trailing.rb", "a +\nb\n")
+    assert_equal 1, trailing.size
+    assert_equal ["a +", "b"], trailing[0].before_lines
+    assert_equal ["a", ""], trailing[0].after_lines
+
+    clear_line_mutator = Object.new
+    def clear_line_mutator.name
+      "clear_line"
+    end
+
+    def clear_line_mutator.mutate(node)
+      return [[node.location, ""]] if node.is_a?(Prism::TrueNode)
+      []
+    end
+
+    # SUSPECTED_BUG: When an entire unindented LF line is replaced with "", String#split("\n", -1)
+    # returns [] instead of [""], unlike CRLF which yields [""] after chomp("\r").
+    # Expected behavior: after_lines should be [""] for both LF and CRLF so the blank replacement
+    # line is represented consistently in diffs and source reconstruction.
+    lf_cleared = Rbymtnts::Generator.new(mutators: [clear_line_mutator]).generate("lib/lf.rb", "class A\ntrue\nend\n")
+    assert_equal 1, lf_cleared.size
+    assert_equal ["true"], lf_cleared[0].before_lines
+    assert_equal [], lf_cleared[0].after_lines
+
+    crlf_cleared = Rbymtnts::Generator.new(mutators: [clear_line_mutator]).generate("lib/crlf_clear.rb", "class A\r\ntrue\r\nend\r\n")
+    assert_equal 1, crlf_cleared.size
+    assert_equal ["true"], crlf_cleared[0].before_lines
+    assert_equal [""], crlf_cleared[0].after_lines
+  end
+
   def test_filters_out_syntax_invalid_mutations_and_handles_invalid_source
     broken_mutator = Object.new
     def broken_mutator.name
