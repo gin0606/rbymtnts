@@ -10,7 +10,9 @@ module Rbymtnts
       Arithmetic::NAME => Arithmetic,
       MethodBody::NAME => MethodBody,
       MethodCall::NAME => MethodCall,
-      SafeNavigation::NAME => SafeNavigation
+      SafeNavigation::NAME => SafeNavigation,
+      NumericLiteral::NAME => NumericLiteral,
+      StringLiteral::NAME => StringLiteral
     }.freeze
 
     OPTIONAL_REGISTRY = {

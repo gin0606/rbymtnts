@@ -175,9 +175,9 @@ class TestMutators < Minitest::Test
     generator = Rbymtnts::Generator.new
     mutations = generator.generate("lib/greet.rb", source)
 
-    assert_equal 6, mutations.size
+    assert_equal 7, mutations.size
     assert_equal(
-      ["method_body", "conditional", "conditional", "comparison", "boolean", "boolean"],
+      ["method_body", "conditional", "conditional", "comparison", "string_literal", "boolean", "boolean"],
       mutations.map(&:mutator)
     )
     assert mutations.all? { |m| m.method_scope == "#greet" }
@@ -190,11 +190,16 @@ class TestMutators < Minitest::Test
     refute_nil cond_true
     assert_equal ['  if 名前 == "太郎" # 判定'], cond_true.before_lines
     assert_equal ["  if true # 判定"], cond_true.after_lines
+
+    str_mut = mutations.find { |m| m.mutator == "string_literal" }
+    refute_nil str_mut
+    assert_equal ['  if 名前 == "太郎" # 判定'], str_mut.before_lines
+    assert_equal ['  if 名前 == "" # 判定'], str_mut.after_lines
   end
 
-  def test_default_mutators_include_all_eight_v1_categories
+  def test_default_mutators_include_all_default_categories
     assert_equal(
-      %w[boolean conditional logical comparison arithmetic method_body method_call safe_navigation],
+      %w[boolean conditional logical comparison arithmetic method_body method_call safe_navigation numeric_literal string_literal],
       Rbymtnts::Generator.default_mutators.map(&:name)
     )
     refute_includes Rbymtnts::Generator.default_mutators.map(&:name), "alias_swap"
@@ -981,12 +986,15 @@ class TestMutators < Minitest::Test
     generator = Rbymtnts::Generator.new
 
     mutations = generator.generate("lib/dup.rb", "if true\n  1\nend\n")
-    assert_equal 1, mutations.size
-    assert_equal "false", mutations.first.replacement
+    assert_equal 2, mutations.size
+    assert_equal %w[conditional numeric_literal], mutations.map(&:mutator)
+    assert_equal %w[false 0], mutations.map(&:replacement)
 
     paren_mutations = generator.generate("lib/dup_paren.rb", "if(true)\n  1\nend\n")
-    assert_equal 1, paren_mutations.size
+    assert_equal 2, paren_mutations.size
+    assert_equal %w[conditional numeric_literal], paren_mutations.map(&:mutator)
     assert_equal "if(false)\n  1\nend\n", paren_mutations.first.apply("if(true)\n  1\nend\n")
+    assert_equal "if(true)\n  0\nend\n", paren_mutations.last.apply("if(true)\n  1\nend\n")
   end
 
   def test_handles_deeply_nested_expressions_without_stack_overflow
@@ -1163,5 +1171,303 @@ class TestMutators < Minitest::Test
     RUBY
     mutations = generator.generate("lib/non_nil.rb", non_nil_source)
     assert_equal %w[#side_effect_then_empty_parens #side_effect_then_empty_begin], mutations.map(&:method_scope)
+  end
+
+  def test_numeric_literal_mutator_replaces_nonzero_integers_and_floats_and_preserves_syntax
+    source = <<~RUBY
+      class Pricing
+        MAX_RETRIES = 3
+        NEGATIVE_OFFSET = -5
+        HEX_LIMIT = 0x10
+        BIN_MASK = 0b101
+        OCT_MODE = 0o755
+        DEC_COUNT = 0d12
+        LEGACY_OCT = 010
+        UNDERSCORE_NUM = 1_000
+        PLUS_NUM = +7
+        TAX_RATE = 0.08
+        NEGATIVE_RATE = -1.5
+        SCI_RATE = 1.5e-2
+        PLUS_FLOAT = +2.5
+
+        validates :amount, min: 10, max: 99.5
+
+        def calc(scale = 2, bonus: 4.5)
+          return-1 if scale == 0
+          return+1.5 if bonus == 0
+          a = -1.abs
+          b = 1?-2:-3
+          c = - 4
+          d = -(6)
+          [a, b, c, d]
+        end
+      end
+    RUBY
+
+    generator = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::NumericLiteral.new])
+    mutations = generator.generate("lib/pricing.rb", source)
+
+    assert mutations.all? { |m| m.mutator == "numeric_literal" }
+    assert_equal 25, mutations.size
+
+    applied = mutations.map { |m| m.apply(source) }
+    [
+      ["MAX_RETRIES = 3", "MAX_RETRIES = 0"],
+      ["NEGATIVE_OFFSET = -5", "NEGATIVE_OFFSET = 0"],
+      ["HEX_LIMIT = 0x10", "HEX_LIMIT = 0"],
+      ["BIN_MASK = 0b101", "BIN_MASK = 0"],
+      ["OCT_MODE = 0o755", "OCT_MODE = 0"],
+      ["DEC_COUNT = 0d12", "DEC_COUNT = 0"],
+      ["LEGACY_OCT = 010", "LEGACY_OCT = 0"],
+      ["UNDERSCORE_NUM = 1_000", "UNDERSCORE_NUM = 0"],
+      ["PLUS_NUM = +7", "PLUS_NUM = 0"],
+      ["TAX_RATE = 0.08", "TAX_RATE = 0"],
+      ["NEGATIVE_RATE = -1.5", "NEGATIVE_RATE = 0"],
+      ["SCI_RATE = 1.5e-2", "SCI_RATE = 0"],
+      ["PLUS_FLOAT = +2.5", "PLUS_FLOAT = 0"],
+      ["min: 10, max: 99.5", "min: 0, max: 99.5"],
+      ["min: 10, max: 99.5", "min: 10, max: 0"],
+      ["def calc(scale = 2, bonus: 4.5)", "def calc(scale = 0, bonus: 4.5)"],
+      ["def calc(scale = 2, bonus: 4.5)", "def calc(scale = 2, bonus: 0)"],
+      ["return-1 if scale == 0", "return 0 if scale == 0"],
+      ["return+1.5 if bonus == 0", "return 0 if bonus == 0"],
+      ["a = -1.abs", "a = 0.abs"],
+      ["b = 1?-2:-3", "b = 0?-2:-3"],
+      ["b = 1?-2:-3", "b = 1?0:-3"],
+      ["b = 1?-2:-3", "b = 1?-2:0"],
+      ["c = - 4", "c = - 0"],
+      ["d = -(6)", "d = -(0)"]
+    ].each do |from, to|
+      assert_includes applied, source.sub(from, to), "Expected mutation #{from.inspect} -> #{to.inspect}"
+    end
+
+    applied.each do |code|
+      assert Prism.parse(code, version: "current").success?, "Expected valid Ruby:\n#{code}"
+    end
+
+    # Signed literal at byte offset 0 (including without trailing newline) must not insert a leading space
+    ["-42\n", "-42"].each do |bof_src|
+      bof_mutations = generator.generate("lib/bof.rb", bof_src)
+      assert_equal ["0"], bof_mutations.map(&:replacement)
+      assert_equal bof_src.sub("-42", "0"), bof_mutations.first.apply(bof_src)
+    end
+
+    # Keyword-adjacent signed literals in control-flow and logical expressions keep valid keywords
+    kw_source = "if-1; unless+2; a and-3; b or-4; end; end\n"
+    kw_mutations = generator.generate("lib/kw.rb", kw_source)
+    assert_equal [" 0", " 0", " 0", " 0"], kw_mutations.map(&:replacement)
+    kw_mutations.each do |m|
+      mutated = m.apply(kw_source)
+      assert Prism.parse(mutated, version: "current").success?, "Expected valid Ruby: #{mutated.inspect}"
+    end
+
+    # Direct mutate on non-numeric node returns []
+    str_node = Prism.parse('"1"', version: "current").value.statements.body.first
+    assert_equal [], Rbymtnts::Mutators::NumericLiteral.new.mutate(str_node)
+  end
+
+  def test_numeric_literal_mutator_excludes_zeros_rationals_imaginaries_and_non_literals
+    source = <<~RUBY
+      class ZeroAndNonNumeric
+        ZERO_INT = 0
+        ZERO_UNDERSCORE = 0_0
+        ZERO_HEX = 0x0
+        ZERO_BIN = 0b0
+        ZERO_OCT = 0o0
+        ZERO_DEC = 0d0
+        ZERO_LEGACY = 00
+        NEG_ZERO = -0
+        POS_ZERO = +0
+        NEG_HEX_ZERO = -0x0
+        SPACED_NEG_ZERO = - 0
+        ZERO_FLOAT = 0.0
+        ZERO_FLOAT_LONG = 0.00
+        ZERO_EXP = 0e0
+        ZERO_EXP_POS = 0.0e10
+        NEG_ZERO_FLOAT = -0.0
+        POS_ZERO_FLOAT = +0.0
+        NEG_ZERO_EXP = -0e0
+        RAT_INT = 1r
+        RAT_ZERO = 0r
+        RAT_FLOAT = 1.5r
+        RAT_NEG = -1r
+        IMAG_INT = 1i
+        IMAG_ZERO = 0i
+        IMAG_FLOAT = 1.5i
+        IMAG_NEG = -1i
+        IMAG_RAT = 1ri
+        IMAG_NEG_RAT = -1ri
+        LINE_NUM = __LINE__
+        STR_NUM = "123"
+        SYM_NUM = :"456"
+      end
+    RUBY
+
+    generator = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::NumericLiteral.new])
+    assert_equal [], generator.generate("lib/zeros.rb", source)
+  end
+
+  def test_string_literal_mutator_replaces_nonempty_plain_strings_and_preserves_syntax
+    source = <<~RUBY
+      class Labels
+        DOUBLE = "production"
+        SINGLE = 'staging'
+        SPACE = " "
+        ESCAPED = "\\n"
+        NULL_BYTE = "\\0"
+        PCT_LOWER = %q(alpha)
+        PCT_UPPER = %Q[beta]
+        PCT_BARE = %{gamma}
+        PCT_BANG = %!delta!
+        PCT_ANGLE = %q<epsilon>
+        MAP = {"key" => :value, 'other' => :next}
+        CONCAT = "part1" "part2"
+        MULTILINE_CONCAT = "line1 " \\
+          "line2"
+        CONCAT_WITH_INTERP = "prefix-" "\#{env}"
+        NESTED_IN_INTERP = "outer \#{"inner"}"
+
+        validates :code, format: {message: "invalid"}
+
+        def describe(prefix = "v1", suffix: 'ok')
+          multi = "first
+      second"
+          [prefix, suffix, multi]
+        end
+      end
+    RUBY
+
+    generator = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::StringLiteral.new])
+    mutations = generator.generate("lib/labels.rb", source)
+
+    assert mutations.all? { |m| m.mutator == "string_literal" }
+    assert mutations.all? { |m| m.replacement == '""' }
+    assert_equal 22, mutations.size
+
+    applied = mutations.map { |m| m.apply(source) }
+    [
+      ['DOUBLE = "production"', 'DOUBLE = ""'],
+      ["SINGLE = 'staging'", 'SINGLE = ""'],
+      ['SPACE = " "', 'SPACE = ""'],
+      ['ESCAPED = "\\n"', 'ESCAPED = ""'],
+      ['NULL_BYTE = "\\0"', 'NULL_BYTE = ""'],
+      ["PCT_LOWER = %q(alpha)", 'PCT_LOWER = ""'],
+      ["PCT_UPPER = %Q[beta]", 'PCT_UPPER = ""'],
+      ["PCT_BARE = %{gamma}", 'PCT_BARE = ""'],
+      ["PCT_BANG = %!delta!", 'PCT_BANG = ""'],
+      ["PCT_ANGLE = %q<epsilon>", 'PCT_ANGLE = ""'],
+      ['{"key" => :value, \'other\' => :next}', '{"" => :value, \'other\' => :next}'],
+      ['{"key" => :value, \'other\' => :next}', '{"key" => :value, "" => :next}'],
+      ['CONCAT = "part1" "part2"', 'CONCAT = "" "part2"'],
+      ['CONCAT = "part1" "part2"', 'CONCAT = "part1" ""'],
+      ['MULTILINE_CONCAT = "line1 " \\', 'MULTILINE_CONCAT = "" \\'],
+      ['  "line2"', '  ""'],
+      ["CONCAT_WITH_INTERP = \"prefix-\" \"\#{env}\"", "CONCAT_WITH_INTERP = \"\" \"\#{env}\""],
+      ["NESTED_IN_INTERP = \"outer \#{\"inner\"}\"", "NESTED_IN_INTERP = \"outer \#{\"\"}\""],
+      ['message: "invalid"', 'message: ""'],
+      ['def describe(prefix = "v1", suffix: \'ok\')', 'def describe(prefix = "", suffix: \'ok\')'],
+      ['def describe(prefix = "v1", suffix: \'ok\')', 'def describe(prefix = "v1", suffix: "")'],
+      ["multi = \"first\nsecond\"", 'multi = ""']
+    ].each do |from, to|
+      assert_includes applied, source.sub(from, to), "Expected mutation #{from.inspect} -> #{to.inspect}"
+    end
+
+    applied.each do |code|
+      assert Prism.parse(code, version: "current").success?, "Expected valid Ruby:\n#{code}"
+    end
+
+    # Direct mutate on non-string node returns []
+    int_node = Prism.parse("1", version: "current").value.statements.body.first
+    assert_equal [], Rbymtnts::Mutators::StringLiteral.new.mutate(int_node)
+  end
+
+  def test_string_literal_mutator_excludes_empty_interpolated_heredoc_word_array_symbol_regexp_and_special_forms
+    source = <<~RUBY
+      class ExcludedStrings
+        EMPTY_DOUBLE = ""
+        EMPTY_SINGLE = ''
+        EMPTY_PCT_Q = %q()
+        EMPTY_PCT_UPPER = %Q()
+        EMPTY_PCT_BARE = %()
+        ESCAPED_EMPTY = "\\
+      "
+        INTERP = "hello \#{name}"
+        INTERP_ONLY = "\#{name}"
+        INTERP_IVAR = "hi \#@user"
+        INTERP_CVAR = "hi \#@@org"
+        INTERP_GVAR = "hi \#$global"
+        INTERP_PCT = %Q(hello \#{name})
+        HEREDOC = <<EOF
+      hello
+      EOF
+        HEREDOC_SQUIGGLY = <<~SQL
+          SELECT 1
+        SQL
+        HEREDOC_SINGLE = <<-'TXT'
+          plain
+        TXT
+        HEREDOC_INTERP = <<~MSG
+          hello \#{name}
+        MSG
+        WORDS_LOWER = %w[foo bar]
+        WORDS_UPPER = %W[foo bar]
+        WORDS_INTERP = %W[foo \#{bar}]
+        SYM = :foo
+        SYM_DOUBLE = :"foo"
+        SYM_SINGLE = :'foo'
+        SYM_INTERP = :"foo_\#{bar}"
+        SYM_PCT = %s(foo)
+        SYM_ARRAY = %i[foo bar]
+        SYM_ARRAY_INTERP = %I[foo \#{bar}]
+        HASH_SYM_KEYS = {a: 0, "b": 0, 'c': 0, "d\#{x}": 0}
+        REGEX = /foo/
+        REGEX_PCT = %r{foo}
+        REGEX_INTERP = /foo \#{bar}/
+        BACKTICK = `echo hi`
+        PCT_X = %x(echo hi)
+        BACKTICK_INTERP = `echo \#{bar}`
+        CHAR_LIT = ?a
+        CHAR_ESC = ?\\n
+        FILE_PATH = __FILE__
+        ENC = __ENCODING__
+      end
+    RUBY
+
+    generator = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::StringLiteral.new])
+    assert_equal [], generator.generate("lib/excluded_strings.rb", source)
+  end
+
+  def test_numeric_and_string_literal_mutators_preserve_multibyte_and_non_utf8_encodings
+    euc_source = "# encoding: euc-jp\nclass Price料金\n  def 計算\n    名前 = \"太郎\"\n    単価 = 100\n    [名前, 単価]\n  end\nend\n".encode("EUC-JP")
+    sjis_source = "# encoding: shift_jis\nclass Price料金\n  def 計算\n    名前 = '花子'\n    単価 = -2.5\n    [名前, 単価]\n  end\nend\n".encode("Shift_JIS")
+    bin_source = "# encoding: binary\nDATA_BYTES = \"\\xFF\"\n".b
+
+    generator = Rbymtnts::Generator.new(
+      mutators: [Rbymtnts::Mutators::NumericLiteral.new, Rbymtnts::Mutators::StringLiteral.new]
+    )
+
+    euc_mutations = generator.generate("lib/euc_price.rb", euc_source)
+    assert_equal %w[string_literal numeric_literal], euc_mutations.map(&:mutator)
+    euc_mutations.each do |m|
+      mutated = m.apply(euc_source.b)
+      assert Prism.parse(mutated, version: "current").success?
+      assert_equal Encoding::UTF_8, m.original.encoding
+      assert_predicate m.original, :valid_encoding?
+    end
+    assert_equal "# encoding: euc-jp\nclass Price料金\n  def 計算\n    名前 = \"\"\n    単価 = 100\n    [名前, 単価]\n  end\nend\n".encode("EUC-JP").b,
+      euc_mutations[0].apply(euc_source.b)
+    assert_equal "# encoding: euc-jp\nclass Price料金\n  def 計算\n    名前 = \"太郎\"\n    単価 = 0\n    [名前, 単価]\n  end\nend\n".encode("EUC-JP").b,
+      euc_mutations[1].apply(euc_source.b)
+
+    sjis_mutations = generator.generate("lib/sjis_price.rb", sjis_source)
+    assert_equal %w[string_literal numeric_literal], sjis_mutations.map(&:mutator)
+    sjis_mutations.each do |m|
+      mutated = m.apply(sjis_source.b)
+      assert Prism.parse(mutated, version: "current").success?
+    end
+
+    bin_mutations = generator.generate("lib/bin_data.rb", bin_source)
+    assert_equal %w[string_literal], bin_mutations.map(&:mutator)
+    assert_equal "# encoding: binary\nDATA_BYTES = \"\"\n".b, bin_mutations.first.apply(bin_source)
   end
 end

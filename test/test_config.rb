@@ -515,7 +515,7 @@ class TestConfig < Minitest::Test
   end
 
   def test_loads_disabled_mutators_and_ignore_rules_and_matches_and_conditions
-    expected_default_mutators = %w[boolean conditional logical comparison arithmetic method_body method_call safe_navigation]
+    expected_default_mutators = %w[boolean conditional logical comparison arithmetic method_body method_call safe_navigation numeric_literal string_literal]
     expected_optional_mutators = %w[alias_swap cardinality_swap]
     expected_known_mutators = expected_default_mutators + expected_optional_mutators
     assert_equal expected_default_mutators, Rbymtnts::Mutators::DEFAULT_NAMES

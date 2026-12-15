@@ -242,7 +242,7 @@ Rules:
 
 ## Mutators
 
-8 default mutators are enabled out of the box, and opt-in mutators can be added via `enabled_mutators`. Generated mutations that produce invalid Ruby syntax (as parsed by Prism) or duplicate another mutation on the same file are automatically skipped. Unselected opt-in mutators are skipped before generation and are not counted in `ignored`.
+10 default mutators are enabled out of the box, and opt-in mutators can be added via `enabled_mutators`. Generated mutations that produce invalid Ruby syntax (as parsed by Prism) or duplicate another mutation on the same file are automatically skipped. Unselected opt-in mutators are skipped before generation and are not counted in `ignored`.
 
 ### Default Mutators
 
@@ -256,6 +256,8 @@ Rules:
 | `method_body` | Non-empty `def` body → `nil` | Supports normal `def`, endless `def`, and implicit `begin`/`rescue`/`else`/`ensure`. Skips empty and `nil`-only bodies (`nil`, `return`, `return nil`, `()`). |
 | `method_call` | `select` / `filter` → `reject`, `reject` → `select`, `map` → `each`, `any?` ↔ `all?`, `first` ↔ `last`, `blank?` ↔ `present?` | Replaces only the method name on call expressions (preserving arguments, blocks, safe navigation `&.`, receiverless calls, and hash/keyword shorthand keys such as `{ map: }` → `{ map: each }`). Skips non-call syntax such as local variables, setters (`select=`, `map=`), and symbols. |
 | `safe_navigation` | `&.` → `.` | Covers safe-navigation method calls (`a&.b`) and compound writes (`a&.b \|\|= c`, `a&.b &&= c`, `a&.b += c`). |
+| `numeric_literal` | Non-zero integer / float literal → `0` | Covers positive and signed (`+`/`-`) integer and float literals across constants, declaration arguments, default parameters, and method bodies (inserting a leading space when replacing a keyword-adjacent signed literal such as `return-1` → `return 0`). Excludes zero literals (`0`, `0.0`, `0x0`, `0e0`, `-0`, `-0.0`, etc.), rationals (`1r`), imaginaries (`1i`), `__LINE__`, and boundary increments/decrements. |
+| `string_literal` | Non-empty plain string literal → `""` | Covers quoted (`"..."`, `'...'`) and percent (`%q(...)`, `%Q(...)`, `%(...)`) non-empty string literals across constants, declaration arguments, default parameters, hash rocket keys (`{ "k" => v }`), implicit concatenation parts, and method bodies (including plain string literals inside `#{...}` expressions). Excludes empty strings (`""`, `''`, `%q()`), interpolated strings and heredocs themselves (and their literal fragments), word arrays (`%w`/`%W`), character literals (`?a`), symbols and symbol hash keys (`:a`, `:"a"`, `{ "a": 1 }`), regular expressions, backtick/`%x` strings, and `__FILE__`. |
 
 ### Optional Mutators (`enabled_mutators`)
 

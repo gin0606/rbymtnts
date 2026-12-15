@@ -172,6 +172,25 @@ module Rbymtnts
       def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
     end
 
+    class NumericLiteral
+      NAME: String
+      PRECEDING_WORD_BYTE: Regexp
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+
+      private
+
+      def needs_leading_space?: (Prism::Location location) -> bool
+    end
+
+    class StringLiteral
+      NAME: String
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+    end
+
     class AliasSwap
       include CallNameSwap
 

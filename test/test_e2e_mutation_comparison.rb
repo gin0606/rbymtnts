@@ -39,32 +39,49 @@ class TestE2EMutationComparison < Minitest::Test
 
   def test_boolean_class_body_declaration_arg_killed_and_survived_match_manual_execution
     project_dir = fixture_project("declaration_arg")
+    original_policy = File.read(File.join(project_dir, "lib/policy.rb"), encoding: Encoding::UTF_8)
+    expected_require = expected_mutation(
+      file_path: "lib/policy.rb",
+      mutator: "string_literal",
+      expected_source: original_policy.sub('require "declarative_config"', 'require ""'),
+      label: 'declaration_arg string_literal "declarative_config" -> ""'
+    )
     expected_boolean = expected_mutation(
       file_path: "lib/policy.rb",
       mutator: "boolean",
       expected_file: fixture_expected("declaration_arg", "boolean_strict_mode_false.rb"),
       label: "declaration_arg boolean true -> false"
     )
+    expected = [expected_require, expected_boolean]
 
     killed_report = compare_cli_with_manual(
       project_dir: project_dir,
-      expected_mutations: [expected_boolean],
+      expected_mutations: expected,
       test_command: "#{RbConfig.ruby} -Ilib:support checks/detecting.rb"
     )
+    assert_equal "killed", killed_report.status_for(expected_require)
     assert_equal "killed", killed_report.status_for(expected_boolean)
     assert_equal 0, killed_report.cli_exit_status
 
     survived_report = compare_cli_with_manual(
       project_dir: project_dir,
-      expected_mutations: [expected_boolean],
+      expected_mutations: expected,
       test_command: "#{RbConfig.ruby} -Ilib:support checks/non_detecting.rb"
     )
+    assert_equal "killed", survived_report.status_for(expected_require)
     assert_equal "survived", survived_report.status_for(expected_boolean)
     assert_equal 1, survived_report.cli_exit_status
   end
 
   def test_boolean_block_defined_method_killed_and_survived_match_manual_execution
     project_dir = fixture_project("block_method")
+    original_ext = File.read(File.join(project_dir, "lib/collection_extensions.rb"), encoding: Encoding::UTF_8)
+    expected_require = expected_mutation(
+      file_path: "lib/collection_extensions.rb",
+      mutator: "string_literal",
+      expected_source: original_ext.sub('require "extension_registry"', 'require ""'),
+      label: 'block_method string_literal "extension_registry" -> ""'
+    )
     expected_boolean = expected_mutation(
       file_path: "lib/collection_extensions.rb",
       mutator: "boolean",
@@ -77,13 +94,14 @@ class TestE2EMutationComparison < Minitest::Test
       expected_file: fixture_expected("block_method", "method_body_active_nil.rb"),
       label: "block_method method_body true -> nil"
     )
-    expected = [expected_boolean, expected_body]
+    expected = [expected_require, expected_boolean, expected_body]
 
     killed_report = compare_cli_with_manual(
       project_dir: project_dir,
       expected_mutations: expected,
       test_command: "#{RbConfig.ruby} -Ilib:support checks/detecting.rb"
     )
+    assert_equal "killed", killed_report.status_for(expected_require)
     assert_equal "killed", killed_report.status_for(expected_boolean)
     assert_equal "killed", killed_report.status_for(expected_body)
     assert_equal 0, killed_report.cli_exit_status
@@ -93,6 +111,7 @@ class TestE2EMutationComparison < Minitest::Test
       expected_mutations: expected,
       test_command: "#{RbConfig.ruby} -Ilib:support checks/non_detecting.rb"
     )
+    assert_equal "killed", mixed_report.status_for(expected_require)
     assert_equal "survived", mixed_report.status_for(expected_boolean)
     assert_equal "killed", mixed_report.status_for(expected_body)
     assert_equal 1, mixed_report.cli_exit_status
@@ -100,6 +119,13 @@ class TestE2EMutationComparison < Minitest::Test
 
   def test_same_comparison_input_matches_across_execution_modes
     project_dir = fixture_project("block_method")
+    original_ext = File.read(File.join(project_dir, "lib/collection_extensions.rb"), encoding: Encoding::UTF_8)
+    expected_require = expected_mutation(
+      file_path: "lib/collection_extensions.rb",
+      mutator: "string_literal",
+      expected_source: original_ext.sub('require "extension_registry"', 'require ""'),
+      label: 'block_method string_literal "extension_registry" -> ""'
+    )
     expected_boolean = expected_mutation(
       file_path: "lib/collection_extensions.rb",
       mutator: "boolean",
@@ -113,22 +139,25 @@ class TestE2EMutationComparison < Minitest::Test
       label: "block_method method_body true -> nil"
     )
     test_command = "#{RbConfig.ruby} -Ilib:support checks/non_detecting.rb"
+    expected = [expected_require, expected_boolean, expected_body]
 
     sequential = compare_cli_with_manual(
       project_dir: project_dir,
-      expected_mutations: [expected_boolean, expected_body],
+      expected_mutations: expected,
       test_command: test_command,
       cli_args: ["-j", "1"]
     )
     parallel = compare_cli_with_manual(
       project_dir: project_dir,
-      expected_mutations: [expected_boolean, expected_body],
+      expected_mutations: expected,
       test_command: test_command,
       cli_args: ["-j", "2"]
     )
 
+    assert_equal "killed", sequential.status_for(expected_require)
     assert_equal "survived", sequential.status_for(expected_boolean)
     assert_equal "killed", sequential.status_for(expected_body)
+    assert_equal sequential.status_for(expected_require), parallel.status_for(expected_require)
     assert_equal sequential.status_for(expected_boolean), parallel.status_for(expected_boolean)
     assert_equal sequential.status_for(expected_body), parallel.status_for(expected_body)
   end
@@ -185,12 +214,20 @@ class TestE2EMutationComparison < Minitest::Test
         test_command: "#{RbConfig.ruby} -Ilib:support checks/detecting.rb"
       )
     end
-    assert_includes err_extra.message, "unexpected CLI (1)"
+    assert_includes err_extra.message, "unexpected CLI (2)"
+    assert_includes err_extra.message, "[string_literal]"
     assert_includes err_extra.message, "[method_body]"
   end
 
   def test_load_failure_is_classified_as_killed_and_preserves_original_files
     project_dir = fixture_project("load_failure")
+    original_boot = File.read(File.join(project_dir, "lib/boot_config.rb"), encoding: Encoding::UTF_8)
+    expected_require = expected_mutation(
+      file_path: "lib/boot_config.rb",
+      mutator: "string_literal",
+      expected_source: original_boot.sub('require "boot_support"', 'require ""'),
+      label: 'load_failure string_literal "boot_support" -> ""'
+    )
     expected_boolean = expected_mutation(
       file_path: "lib/boot_config.rb",
       mutator: "boolean",
@@ -200,13 +237,14 @@ class TestE2EMutationComparison < Minitest::Test
 
     report = compare_cli_with_manual(
       project_dir: project_dir,
-      expected_mutations: [expected_boolean],
+      expected_mutations: [expected_require, expected_boolean],
       test_command: "#{RbConfig.ruby} -Ilib:support checks/check.rb"
     )
 
     assert_includes report.baseline_result.stdout, "BOOT_CHECK_BODY_REACHED"
     match = report.match_for(expected_boolean)
     assert_equal "killed", match.status
+    assert_equal "killed", report.status_for(expected_require)
     assert_equal 0, report.cli_exit_status
     refute_includes match.manual_result.stdout, "BOOT_CHECK_BODY_REACHED"
     assert_includes match.manual_result.stderr, "LoadError"
@@ -214,6 +252,13 @@ class TestE2EMutationComparison < Minitest::Test
 
   def test_timeout_is_classified_as_timeout_and_preserves_original_files
     project_dir = fixture_project("timeout")
+    original_wait = File.read(File.join(project_dir, "lib/wait_config.rb"), encoding: Encoding::UTF_8)
+    expected_require = expected_mutation(
+      file_path: "lib/wait_config.rb",
+      mutator: "string_literal",
+      expected_source: original_wait.sub('require "wait_support"', 'require ""'),
+      label: 'timeout string_literal "wait_support" -> ""'
+    )
     expected_boolean = expected_mutation(
       file_path: "lib/wait_config.rb",
       mutator: "boolean",
@@ -223,17 +268,18 @@ class TestE2EMutationComparison < Minitest::Test
 
     report = compare_cli_with_manual(
       project_dir: project_dir,
-      expected_mutations: [expected_boolean],
+      expected_mutations: [expected_require, expected_boolean],
       test_command: "#{RbConfig.ruby} -Ilib:support checks/check.rb",
       timeout: 1.5
     )
 
     match = report.match_for(expected_boolean)
     assert_equal "timeout", match.status
+    assert_equal "killed", report.status_for(expected_require)
     assert_equal true, match.manual_result.timed_out
     assert_equal 1, report.cli_exit_status
     assert_equal 1, report.run_json.dig("summary", "timeout")
-    assert_equal 0, report.run_json.dig("summary", "killed")
+    assert_equal 1, report.run_json.dig("summary", "killed")
     assert_equal 0, report.run_json.dig("summary", "survived")
   end
 
@@ -548,6 +594,7 @@ class TestE2EMutationComparison < Minitest::Test
       default_config = <<~YAML
         disabled_mutators:
           - method_body
+          - string_literal
       YAML
 
       killed_report = compare_cli_with_manual(
@@ -573,6 +620,7 @@ class TestE2EMutationComparison < Minitest::Test
           - alias_swap
         disabled_mutators:
           - method_body
+          - string_literal
       YAML
 
       alias_report = compare_cli_with_manual(
@@ -701,18 +749,18 @@ class TestE2EMutationComparison < Minitest::Test
         project_dir: project_dir,
         expected_mutations: method_call_muts,
         test_command: test_cmd,
-        config_yaml: "disabled_mutators:\n  - method_body\n"
+        config_yaml: "disabled_mutators:\n  - method_body\n  - numeric_literal\n"
       )
       method_call_muts.each { |m| assert_equal "killed", default_report.status_for(m) }
       assert_equal 0, default_report.cli_exit_status
-      assert_equal 14, default_report.run_json.dig("summary", "ignored")
+      assert_equal 15, default_report.run_json.dig("summary", "ignored")
 
       # 2. enabled_mutators: [alias_swap]
       alias_report = compare_cli_with_manual(
         project_dir: project_dir,
         expected_mutations: method_call_muts + alias_eq_muts + alias_div_muts,
         test_command: test_cmd,
-        config_yaml: "enabled_mutators:\n  - alias_swap\ndisabled_mutators:\n  - method_body\n"
+        config_yaml: "enabled_mutators:\n  - alias_swap\ndisabled_mutators:\n  - method_body\n  - numeric_literal\n"
       )
       method_call_muts.each { |m| assert_equal "killed", alias_report.status_for(m) }
       alias_eq_muts.each { |m| assert_equal "survived", alias_report.status_for(m) }
@@ -724,7 +772,7 @@ class TestE2EMutationComparison < Minitest::Test
         project_dir: project_dir,
         expected_mutations: method_call_muts + card_eq_muts + card_div_muts,
         test_command: test_cmd,
-        config_yaml: "enabled_mutators:\n  - cardinality_swap\ndisabled_mutators:\n  - method_body\n"
+        config_yaml: "enabled_mutators:\n  - cardinality_swap\ndisabled_mutators:\n  - method_body\n  - numeric_literal\n"
       )
       method_call_muts.each { |m| assert_equal "killed", card_report.status_for(m) }
       card_eq_muts.each { |m| assert_equal "survived", card_report.status_for(m) }
@@ -736,7 +784,7 @@ class TestE2EMutationComparison < Minitest::Test
         project_dir: project_dir,
         expected_mutations: method_call_muts + alias_eq_muts + alias_div_muts + card_eq_muts + card_div_muts,
         test_command: test_cmd,
-        config_yaml: "enabled_mutators:\n  - alias_swap\n  - cardinality_swap\ndisabled_mutators:\n  - method_body\n"
+        config_yaml: "enabled_mutators:\n  - alias_swap\n  - cardinality_swap\ndisabled_mutators:\n  - method_body\n  - numeric_literal\n"
       )
       method_call_muts.each { |m| assert_equal "killed", both_report.status_for(m) }
       alias_eq_muts.each { |m| assert_equal "survived", both_report.status_for(m) }
@@ -744,6 +792,141 @@ class TestE2EMutationComparison < Minitest::Test
       card_eq_muts.each { |m| assert_equal "survived", both_report.status_for(m) }
       card_div_muts.each { |m| assert_equal "killed", both_report.status_for(m) }
       assert_equal 1, both_report.cli_exit_status
+    end
+  end
+
+  def test_numeric_and_string_literals_in_constants_declarations_and_methods_match_manual_execution
+    original_source = <<~RUBY
+      class BillingPolicy
+        MAX_ITEMS = 5
+        NEGATIVE_FLOOR = -3
+        TAX_RATE = 0.25
+        LABEL = "standard"
+        LEGACY_TAG = 'v1'
+
+        # Excluded literal forms must produce zero numeric_literal / string_literal mutations
+        ZERO_INT = 0
+        ZERO_HEX = 0x0
+        ZERO_FLOAT = 0.0
+        ZERO_EXP = 0e0
+        RAT_VAL = 1r
+        IMAG_VAL = 1i
+        EMPTY_STR = ""
+        EMPTY_SINGLE = ''
+        WORDS = %w[alpha beta]
+        SYM_MAP = {code: 0, "quoted_sym": 0}
+        REGEX = /standard/
+        SRC_FILE = __FILE__
+        SRC_LINE = __LINE__
+        HEREDOC = <<~TXT
+          billing note
+        TXT
+
+        def self.validates(attribute, min:, rate:, message:)
+          @rules ||= {}
+          @rules[attribute] = {min: min, rate: rate, message: message}
+        end
+
+        def self.rule_for(attribute)
+          @rules.fetch(attribute)
+        end
+
+        validates :order, min: 2, rate: 1.5, message: "invalid order"
+
+        def self.summary(prefix = "ORD", weight: 10, scale: 0.5)
+          tag = %q(live)
+          header = {"kind" => tag}
+          "\#{prefix}-\#{header["kind"]}-\#{weight * scale}"
+        end
+      end
+    RUBY
+
+    detecting_check = <<~RUBY
+      require "billing_policy"
+
+      abort("MAX_ITEMS") unless BillingPolicy::MAX_ITEMS == 5
+      abort("NEGATIVE_FLOOR") unless BillingPolicy::NEGATIVE_FLOOR == -3
+      abort("TAX_RATE") unless BillingPolicy::TAX_RATE == 0.25
+      abort("LABEL") unless BillingPolicy::LABEL == "standard"
+      abort("LEGACY_TAG") unless BillingPolicy::LEGACY_TAG == "v1"
+
+      rule = BillingPolicy.rule_for(:order)
+      abort("rule min") unless rule[:min] == 2
+      abort("rule rate") unless rule[:rate] == 1.5
+      abort("rule message") unless rule[:message] == "invalid order"
+
+      abort("summary") unless BillingPolicy.summary == "ORD-live-5.0"
+    RUBY
+
+    non_detecting_check = <<~RUBY
+      require "billing_policy"
+
+      abort("MAX_ITEMS type") unless BillingPolicy::MAX_ITEMS.is_a?(Integer)
+      abort("NEGATIVE_FLOOR type") unless BillingPolicy::NEGATIVE_FLOOR.is_a?(Integer)
+      abort("TAX_RATE type") unless BillingPolicy::TAX_RATE.is_a?(Numeric)
+      abort("LABEL type") unless BillingPolicy::LABEL.is_a?(String)
+      abort("LEGACY_TAG type") unless BillingPolicy::LEGACY_TAG.is_a?(String)
+
+      rule = BillingPolicy.rule_for(:order)
+      abort("rule hash") unless rule.is_a?(Hash)
+
+      abort("summary string") unless BillingPolicy.summary.is_a?(String)
+    RUBY
+
+    with_inline_project(
+      "lib/billing_policy.rb" => original_source,
+      "checks/detecting.rb" => detecting_check,
+      "checks/non_detecting.rb" => non_detecting_check
+    ) do |project_dir|
+      mut = lambda do |mutator, from, to, label|
+        expected_mutation(
+          file_path: "lib/billing_policy.rb",
+          mutator: mutator,
+          expected_source: original_source.sub(from, to),
+          label: label
+        )
+      end
+
+      expected = [
+        mut.call("numeric_literal", "MAX_ITEMS = 5", "MAX_ITEMS = 0", "const positive int -> 0"),
+        mut.call("numeric_literal", "NEGATIVE_FLOOR = -3", "NEGATIVE_FLOOR = 0", "const negative int -> 0"),
+        mut.call("numeric_literal", "TAX_RATE = 0.25", "TAX_RATE = 0", "const float -> 0"),
+        mut.call("string_literal", 'LABEL = "standard"', 'LABEL = ""', "const double-quoted string -> empty"),
+        mut.call("string_literal", "LEGACY_TAG = 'v1'", 'LEGACY_TAG = ""', "const single-quoted string -> empty"),
+        mut.call("numeric_literal", "min: 2, rate: 1.5", "min: 0, rate: 1.5", "decl arg int -> 0"),
+        mut.call("numeric_literal", "min: 2, rate: 1.5", "min: 2, rate: 0", "decl arg float -> 0"),
+        mut.call("string_literal", 'message: "invalid order"', 'message: ""', "decl arg string -> empty"),
+        mut.call("string_literal", 'prefix = "ORD"', 'prefix = ""', "method default positional string -> empty"),
+        mut.call("numeric_literal", "weight: 10", "weight: 0", "method default keyword int -> 0"),
+        mut.call("numeric_literal", "scale: 0.5", "scale: 0", "method default keyword float -> 0"),
+        mut.call("string_literal", "tag = %q(live)", 'tag = ""', "method body %q string -> empty"),
+        mut.call("string_literal", '{"kind" => tag}', '{"" => tag}', "method body hash string key -> empty"),
+        mut.call("string_literal", 'header["kind"]', 'header[""]', "method body string inside interpolation -> empty")
+      ]
+
+      config_yaml = <<~YAML
+        disabled_mutators:
+          - method_body
+          - arithmetic
+      YAML
+
+      killed_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: expected,
+        test_command: "#{RbConfig.ruby} -Ilib checks/detecting.rb",
+        config_yaml: config_yaml
+      )
+      expected.each { |m| assert_equal "killed", killed_report.status_for(m) }
+      assert_equal 0, killed_report.cli_exit_status
+
+      survived_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: expected,
+        test_command: "#{RbConfig.ruby} -Ilib checks/non_detecting.rb",
+        config_yaml: config_yaml
+      )
+      expected.each { |m| assert_equal "survived", survived_report.status_for(m) }
+      assert_equal 1, survived_report.cli_exit_status
     end
   end
 

@@ -475,15 +475,15 @@ class TestE2ECLI < Minitest::Test
       refute_includes list_out, "lib/calc.rb:21"
       refute_includes list_out, "[method_body]"
       # Active in Calc.tested: conditional(2) + boolean(2) = 4
-      # Ignored: method_body(5) + boolean(3: line 7 config, line 11 inline, line 16 next-line) + arithmetic(1: line 21 block) = 9
-      assert_includes list_out, "Total: 4 mutations (ignored: 9)"
+      # Ignored: method_body(5) + boolean(3: line 7 config, line 11 inline, line 16 next-line) + arithmetic(1: line 21 block) + numeric_literal(1: line 21 block) = 10
+      assert_includes list_out, "Total: 4 mutations (ignored: 10)"
       refute File.exist?(counter_file), "--list must not run tests"
 
-      # Run mutation test: only 4 active mutants run (1 baseline + 4 mutants = 5 invocations), all killed, ignored=9, exit 0
+      # Run mutation test: only 4 active mutants run (1 baseline + 4 mutants = 5 invocations), all killed, ignored=10, exit 0
       out, err, status = run_cli([], chdir: dir)
       assert_equal 0, status.exitstatus, "stderr: #{err}\nstdout: #{out}"
       assert_progress_only_stderr(err, expected_total: 4, workers: 1)
-      assert_includes out, "Summary: total=4 killed=4 survived=0 timeout=0 ignored=9 score=100.00%"
+      assert_includes out, "Summary: total=4 killed=4 survived=0 timeout=0 ignored=10 score=100.00%"
       assert_equal 5, File.readlines(counter_file).size
     end
   end
@@ -698,15 +698,16 @@ class TestE2ECLI < Minitest::Test
         assert_equal "", list_err
         assert_includes list_out, "lib/calc.rb:3-5 [method_body]"
         assert_includes list_out, "lib/calc.rb:4 [arithmetic] + -> -"
+        assert_includes list_out, "lib/calc.rb:4 [numeric_literal] 10 -> 0"
         refute_includes list_out, "lib/calc.rb:3 ["
         refute_includes list_out, "lib/calc.rb:5 ["
         refute_includes list_out, "lib/generated.rb"
-        assert_includes list_out, "Total: 2 mutations (ignored: 0)"
+        assert_includes list_out, "Total: 3 mutations (ignored: 0)"
 
         out, err, status = run_cli(["--uncommitted"], chdir: dir)
         assert_equal 0, status.exitstatus, "stderr: #{err}\nstdout: #{out}"
-        assert_progress_only_stderr(err, expected_total: 2, workers: 1)
-        assert_includes out, "Summary: total=2 killed=2 survived=0 timeout=0 ignored=0 score=100.00%"
+        assert_progress_only_stderr(err, expected_total: 3, workers: 1)
+        assert_includes out, "Summary: total=3 killed=3 survived=0 timeout=0 ignored=0 score=100.00%"
       end
     end
   end
@@ -1310,9 +1311,9 @@ class TestE2ECLI < Minitest::Test
         assert_equal 0, list_status.exitstatus, "stderr: #{list_err}"
         assert_equal "", list_err
         list_json = JSON.parse(list_out)
-        assert_equal 7, list_json["total"]
+        assert_equal 10, list_json["total"]
         assert_equal 4, list_json["ignored"]
-        assert_equal 7, list_json["mutations"].size
+        assert_equal 10, list_json["mutations"].size
         assert_equal %w[Combined.committed_work Combined.uncommitted_work UntrackedFeature.active?],
           list_json["mutations"].map { |m| m["method_scope"] }.uniq.sort
 
@@ -1327,15 +1328,15 @@ class TestE2ECLI < Minitest::Test
 
         assert_equal 0, status.exitstatus, "stderr: #{stderr}\nstdout: #{stdout}"
         assert_equal before, after, "Original working tree must remain untouched"
-        assert_progress_only_stderr(stderr, expected_total: 7, workers: 2)
+        assert_progress_only_stderr(stderr, expected_total: 10, workers: 2)
 
         parsed = JSON.parse(stdout)
         assert_equal(
-          {"total" => 7, "killed" => 7, "survived" => 0, "timeout" => 0, "ignored" => 4, "score" => 100.0},
+          {"total" => 10, "killed" => 10, "survived" => 0, "timeout" => 0, "ignored" => 4, "score" => 100.0},
           parsed["summary"]
         )
-        assert_equal 7, parsed["mutations"].size
-        assert_equal Array.new(7, "killed"), parsed["mutations"].map { |m| m["status"] }
+        assert_equal 10, parsed["mutations"].size
+        assert_equal Array.new(10, "killed"), parsed["mutations"].map { |m| m["status"] }
         assert_equal %w[Combined.committed_work Combined.uncommitted_work UntrackedFeature.active?],
           parsed["mutations"].map { |m| m["method_scope"] }.uniq.sort
 
@@ -1346,7 +1347,7 @@ class TestE2ECLI < Minitest::Test
         assert_equal 2, baseline_recs.size
         assert_equal [["1", ""], ["2", "2"]], baseline_recs.map { |r| [r[1], r[2]] }
 
-        assert_equal 7, mutant_recs.size, "Only the 7 active diff mutations should execute"
+        assert_equal 10, mutant_recs.size, "Only the 10 active diff mutations should execute"
         w1_recs = mutant_recs.select { |r| r[1] == "1" }
         w2_recs = mutant_recs.select { |r| r[1] == "2" }
         refute_empty w1_recs
@@ -1617,6 +1618,7 @@ class TestE2ECLI < Minitest::Test
         disabled_mutators:
           - method_body
           - comparison
+          - string_literal
       YAML
       def_list_out, def_list_err, def_list_status = run_cli(["--list"], chdir: dir)
       assert_equal 0, def_list_status.exitstatus, "stderr: #{def_list_err}"
@@ -1624,11 +1626,11 @@ class TestE2ECLI < Minitest::Test
       assert_includes def_list_out, "lib/collection_helper.rb:15 [method_call] select -> reject"
       refute_includes def_list_out, "[alias_swap]"
       refute_includes def_list_out, "[cardinality_swap]"
-      assert_includes def_list_out, "Total: 2 mutations (ignored: 6)"
+      assert_includes def_list_out, "Total: 2 mutations (ignored: 8)"
 
       def_run_out, def_run_err, def_run_status = run_cli([], chdir: dir)
       assert_equal 0, def_run_status.exitstatus, "stderr: #{def_run_err}\nstdout: #{def_run_out}"
-      assert_includes def_run_out, "Summary: total=2 killed=2 survived=0 timeout=0 ignored=6 score=100.00%"
+      assert_includes def_run_out, "Summary: total=2 killed=2 survived=0 timeout=0 ignored=8 score=100.00%"
 
       # 2. enabled_mutators: [alias_swap] emits alias_swap (map -> collect, select -> filter), not cardinality_swap
       write_file(dir, ".rbymtnts.yml", <<~YAML)
@@ -1638,6 +1640,7 @@ class TestE2ECLI < Minitest::Test
         disabled_mutators:
           - method_body
           - comparison
+          - string_literal
       YAML
       alias_list_out, alias_list_err, alias_list_status = run_cli(["--list"], chdir: dir)
       assert_equal 0, alias_list_status.exitstatus, "stderr: #{alias_list_err}"
@@ -1646,7 +1649,7 @@ class TestE2ECLI < Minitest::Test
       assert_includes alias_list_out, "lib/collection_helper.rb:15 [method_call] select -> reject"
       assert_includes alias_list_out, "lib/collection_helper.rb:15 [alias_swap] select -> filter"
       refute_includes alias_list_out, "[cardinality_swap]"
-      assert_includes alias_list_out, "Total: 4 mutations (ignored: 6)"
+      assert_includes alias_list_out, "Total: 4 mutations (ignored: 8)"
 
       # 3. enabled_mutators: [cardinality_swap] emits count -> size and count -> length, not alias_swap
       write_file(dir, ".rbymtnts.yml", <<~YAML)
@@ -1656,17 +1659,18 @@ class TestE2ECLI < Minitest::Test
         disabled_mutators:
           - method_body
           - comparison
+          - string_literal
       YAML
       card_list_out, card_list_err, card_list_status = run_cli(["--list"], chdir: dir)
       assert_equal 0, card_list_status.exitstatus, "stderr: #{card_list_err}"
       assert_includes card_list_out, "lib/collection_helper.rb:19 [cardinality_swap] count -> size"
       assert_includes card_list_out, "lib/collection_helper.rb:19 [cardinality_swap] count -> length"
       refute_includes card_list_out, "[alias_swap]"
-      assert_includes card_list_out, "Total: 4 mutations (ignored: 6)"
+      assert_includes card_list_out, "Total: 4 mutations (ignored: 8)"
 
       card_run_out, card_run_err, card_run_status = run_cli([], chdir: dir)
       assert_equal 0, card_run_status.exitstatus, "stderr: #{card_run_err}\nstdout: #{card_run_out}"
-      assert_includes card_run_out, "Summary: total=4 killed=4 survived=0 timeout=0 ignored=6 score=100.00%"
+      assert_includes card_run_out, "Summary: total=4 killed=4 survived=0 timeout=0 ignored=8 score=100.00%"
 
       # 4. enabled_mutators: [alias_swap, cardinality_swap] enables both; overlap config fails with exit 2
       write_file(dir, ".rbymtnts.yml", <<~YAML)
@@ -1677,13 +1681,14 @@ class TestE2ECLI < Minitest::Test
         disabled_mutators:
           - method_body
           - comparison
+          - string_literal
       YAML
       both_list_out, both_list_err, both_list_status = run_cli(["--list"], chdir: dir)
       assert_equal 0, both_list_status.exitstatus, "stderr: #{both_list_err}"
       assert_includes both_list_out, "[method_call]"
       assert_includes both_list_out, "[alias_swap]"
       assert_includes both_list_out, "[cardinality_swap]"
-      assert_includes both_list_out, "Total: 6 mutations (ignored: 6)"
+      assert_includes both_list_out, "Total: 6 mutations (ignored: 8)"
 
       write_file(dir, ".rbymtnts.yml", <<~YAML)
         test_command: "#{test_cmd}"

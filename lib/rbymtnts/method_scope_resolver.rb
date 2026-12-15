@@ -194,6 +194,8 @@ module Rbymtnts
           block_scope = scope.enter_block
           push_child(node_stack, scope_stack, node.body, block_scope)
           push_child(node_stack, scope_stack, node.parameters, block_scope)
+        when Prism::ImaginaryNode
+          yield node, scope.method_scope
         else
           yield node, scope.method_scope
           children = node.compact_child_nodes

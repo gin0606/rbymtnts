@@ -12,6 +12,8 @@ class TestCommentDirectives < Minitest::Test
     method_body
     method_call
     safe_navigation
+    numeric_literal
+    string_literal
     alias_swap
     cardinality_swap
   ].freeze
@@ -168,6 +170,33 @@ class TestCommentDirectives < Minitest::Test
     assert directives.disabled?(10, "cardinality_swap")
     assert directives.disabled?(12, "cardinality_swap")
     refute directives.disabled?(14, "cardinality_swap")
+  end
+
+  def test_directives_accept_numeric_and_string_literal_mutator_names
+    source = <<~RUBY
+      LIMIT = 10 # rbymtnts:disable numeric_literal -- configured threshold
+      # rbymtnts:disable-next-line string_literal
+      LABEL = "prod"
+      # rbymtnts:disable numeric_literal, string_literal
+      RATE = 1.5
+      TAG = "v1"
+      # rbymtnts:enable numeric_literal, string_literal
+      AFTER_NUM = 2
+      AFTER_STR = "ok"
+    RUBY
+
+    directives = Rbymtnts::CommentDirectives.parse(source, file_path: "lib/literals.rb")
+
+    assert directives.disabled?(1, "numeric_literal")
+    refute directives.disabled?(1, "string_literal")
+    assert directives.disabled?(3, "string_literal")
+    refute directives.disabled?(3, "numeric_literal")
+    assert directives.disabled?(5, "numeric_literal")
+    assert directives.disabled?(5, "string_literal")
+    assert directives.disabled?(6, "numeric_literal")
+    assert directives.disabled?(6, "string_literal")
+    refute directives.disabled?(8, "numeric_literal")
+    refute directives.disabled?(9, "string_literal")
   end
 
   def test_multibyte_inline_vs_standalone_distinction_bom_crlf_and_non_utf8
