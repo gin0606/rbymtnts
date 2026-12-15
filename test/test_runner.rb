@@ -1187,9 +1187,12 @@ class TestRunner < Minitest::Test
         progress = Rbymtnts::Reporter::Progress.new(w_err)
         runner = Rbymtnts::Runner.new(config: config, root: dir, command_runner: cmd_runner, progress: progress)
 
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         err = assert_raises(Rbymtnts::InterruptedError) { runner.run }
         sender.join
+        elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
         assert_equal "TERM", err.signal_name
+        assert_operator elapsed, :<, 2.5, "SIGTERM must cancel child promptly via signal monitor"
         refute process_alive?(Integer(File.read(pid_file).strip))
         assert_equal [], Dir.children(tmp_root)
         assert_equal 2, runner.list.mutations.size

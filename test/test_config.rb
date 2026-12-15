@@ -470,6 +470,28 @@ class TestConfig < Minitest::Test
     assert plain.match?("tmp/sub.rb")
     assert Rbymtnts::PathMatcher.new(["a/b/"]).match_path_or_ancestor?("a/b/c.rb")
     assert Rbymtnts::PathMatcher.new(["t*p/"]).match_path_or_ancestor?("tmp/a.rb")
+
+    original = +"./lib/a.rb"
+    normalized = Rbymtnts::PathMatcher.normalize(original)
+    assert_equal "lib/a.rb", normalized
+    assert_equal "./lib/a.rb", original
+    refute_same original, normalized
+
+    unchanged = +"lib/a.rb"
+    normalized_unchanged = Rbymtnts::PathMatcher.normalize(unchanged)
+    assert_equal "lib/a.rb", normalized_unchanged
+    refute_same unchanged, normalized_unchanged
+
+    assert_equal "lib/a.rb", Rbymtnts::PathMatcher.normalize("././lib/a.rb")
+    assert_equal "", Rbymtnts::PathMatcher.normalize("./")
+    assert_equal "", Rbymtnts::PathMatcher.normalize("")
+    assert_equal "lib/./a.rb", Rbymtnts::PathMatcher.normalize("lib/./a.rb")
+    assert_equal "../lib/a.rb", Rbymtnts::PathMatcher.normalize("../lib/a.rb")
+    assert_equal ".hidden.rb", Rbymtnts::PathMatcher.normalize(".hidden.rb")
+
+    prefixed = Rbymtnts::PathMatcher.new(["./lib/*.rb", "././tmp/"])
+    assert prefixed.match?("lib/a.rb")
+    assert prefixed.match?("tmp/x.rb")
   end
 
   def test_file_finder_dotmatch_distinction_directory_symlinks_non_files_and_abs_symlink_escape
