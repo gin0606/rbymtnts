@@ -160,6 +160,102 @@ class TestMutators < Minitest::Test
     end
   end
 
+  def test_conditional_mutator_boundary_offsets_and_non_adjacent_predicates
+    generator = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::Conditional.new])
+
+    start_zero_src = "x ? 1 : a"
+    start_zero_mutations = generator.generate("lib/start_zero.rb", start_zero_src)
+    assert_equal ["true", "false"], start_zero_mutations.map(&:replacement)
+    assert_equal ["true ? 1 : a", "false ? 1 : a"], start_zero_mutations.map { |m| m.apply(start_zero_src) }
+
+    eof_adjacent_src = "1 if(x)"
+    eof_adjacent_mutations = generator.generate("lib/eof_adj.rb", eof_adjacent_src)
+    assert_equal ["(true)", "(false)"], eof_adjacent_mutations.map(&:replacement)
+    assert_equal ["1 if(true)", "1 if(false)"], eof_adjacent_mutations.map { |m| m.apply(eof_adjacent_src) }
+
+    eof_spaced_src = "1 if x"
+    eof_spaced_mutations = generator.generate("lib/eof_spaced.rb", eof_spaced_src)
+    assert_equal ["true", "false"], eof_spaced_mutations.map(&:replacement)
+    assert_equal ["1 if true", "1 if false"], eof_spaced_mutations.map { |m| m.apply(eof_spaced_src) }
+
+    spaced_then_src = "if (x) then 1 end"
+    spaced_then_mutations = generator.generate("lib/spaced_then.rb", spaced_then_src)
+    assert_equal ["true", "false"], spaced_then_mutations.map(&:replacement)
+    assert_equal ["if true then 1 end", "if false then 1 end"], spaced_then_mutations.map { |m| m.apply(spaced_then_src) }
+
+    semicolon_src = "if (x); 1; end"
+    semicolon_mutations = generator.generate("lib/semicolon.rb", semicolon_src)
+    assert_equal ["true", "false"], semicolon_mutations.map(&:replacement)
+    assert_equal ["if true; 1; end", "if false; 1; end"], semicolon_mutations.map { |m| m.apply(semicolon_src) }
+  end
+
+  # SUSPECTED_BUG: Conditional currently only checks before_loc on if/unless keywords and after_loc on ternary `?`.
+  # Adjacent tokens without whitespace (`then`, modifier trailing keywords `end`/`else`/`if`/`rescue`, and ternary
+  # leading keywords `return`/`and`/`when`) are not wrapped in parentheses, causing syntax-error drops or silent
+  # misparses (e.g., `truethen`, `trueelse`, `returntrue` CallNodes).
+  # Expected behavior: wrap in `(true)` / `(false)` whenever the byte immediately before predicate matches
+  # `[A-Za-z0-9_]` or immediately after matches `[A-Za-z0-9_?]`, preserving the intended IfNode/UnlessNode AST.
+  def test_conditional_mutator_adjacent_token_wrapping_suspected_bug
+    generator = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::Conditional.new])
+
+    dropped_cases = [
+      "if (x)then 1 end",
+      "unless (x)then 1 end",
+      "if (true)then 1 end",
+      "unless (false)then 1 end",
+      "def f; 1 if (x)end",
+      "def f; 1 unless (x)end",
+      "case v; when(x) ? 1 : 2; end"
+    ]
+    dropped_cases.each do |src|
+      assert_equal [], generator.generate("lib/dropped.rb", src), "Expected current drop for #{src.inspect}"
+    end
+
+    elsif_one_line = "if a\n  1\nelsif (x)then 2 end"
+    elsif_one_line_mutations = generator.generate("lib/elsif_one_line.rb", elsif_one_line)
+    assert_equal ["a", "a"], elsif_one_line_mutations.map(&:original)
+
+    misparsed_cases = {
+      "if (x)then\n  1\nend" => ["if truethen\n  1\nend", "if falsethen\n  1\nend"],
+      "unless (x)then\n  1\nend" => ["unless truethen\n  1\nend", "unless falsethen\n  1\nend"],
+      "if (x)then; 1; end" => ["if truethen; 1; end", "if falsethen; 1; end"],
+      "if (x)then 1; end" => ["if truethen 1; end", "if falsethen 1; end"],
+      "if (true)then\n  1\nend" => ["if falsethen\n  1\nend"],
+      "1 if (x)rescue 2" => ["1 if truerescue 2", "1 if falserescue 2"],
+      "1 unless (x)rescue 2" => ["1 unless truerescue 2", "1 unless falserescue 2"],
+      "def f(x); return(x) ? 1 : 2; end" => [
+        "def f(x); returntrue ? 1 : 2; end",
+        "def f(x); returnfalse ? 1 : 2; end"
+      ],
+      "a and(x) ? 1 : 2" => ["a andtrue ? 1 : 2", "a andfalse ? 1 : 2"]
+    }
+    misparsed_cases.each do |src, expected_applied|
+      mutations = generator.generate("lib/misparse.rb", src)
+      assert_equal expected_applied, mutations.map { |m| m.apply(src) }, "Unexpected current output for #{src.inspect}"
+    end
+
+    multi_node_misparses = {
+      "if a\n  1\nelsif (x)then\n  2\nend" => [
+        "if a\n  1\nelsif truethen\n  2\nend",
+        "if a\n  1\nelsif falsethen\n  2\nend"
+      ],
+      "if a; 1 if (x)else 2 end" => [
+        "if a; 1 if trueelse 2 end",
+        "if a; 1 if falseelse 2 end"
+      ],
+      "if a; 1 unless (x)else 2 end" => [
+        "if a; 1 unless trueelse 2 end",
+        "if a; 1 unless falseelse 2 end"
+      ],
+      "1 if (x)if y" => ["1 if trueif y", "1 if falseif y"],
+      "1 unless (x)if y" => ["1 unless trueif y", "1 unless falseif y"]
+    }
+    multi_node_misparses.each do |src, expected_applied|
+      target_mutations = generator.generate("lib/multi_misparse.rb", src).select { |m| m.original == "(x)" }
+      assert_equal expected_applied, target_mutations.map { |m| m.apply(src) }, "Unexpected current output for #{src.inspect}"
+    end
+  end
+
   def test_byte_offset_replacement_with_utf8_multibyte_characters
     source = <<~RUBY
       # 日本語のコメント
