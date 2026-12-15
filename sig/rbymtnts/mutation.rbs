@@ -309,6 +309,7 @@ module Rbymtnts
       String replacement_bytes
     ) -> [Array[String], Array[String]]
     def split_display_lines: (String chunk, Encoding source_encoding) -> Array[String]
+    def mutation_method_scope: (Prism::Node node, Mutators::_Mutator mutator, String? method_scope) -> String?
     def decode_chunk: (String chunk, Encoding source_encoding) -> String
   end
 end

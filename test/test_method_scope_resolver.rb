@@ -2,6 +2,7 @@
 
 require "test_helper"
 require "fileutils"
+require "json"
 
 class TestMethodScopeResolver < Minitest::Test
   def test_resolves_nested_module_class_instance_singleton_and_toplevel_scopes
@@ -448,7 +449,7 @@ class TestMethodScopeResolver < Minitest::Test
     assert scope.namespace.first.frozen?
   end
 
-  def test_characterizes_class_declaration_method_scope_under_def_singleton_class_suspected_bug
+  def test_resets_method_scope_to_nil_for_class_and_module_declarations_under_def_singleton_class
     source = <<~RUBY
       class Outer
         def build(obj)
@@ -525,50 +526,43 @@ class TestMethodScopeResolver < Minitest::Test
     assert_equal ["Outer#build"], scopes_by.call("superclass_removal", "class Inner < Base")
     assert_equal ["#top_fn"], scopes_by.call("superclass_removal", "class TopInner < Base")
 
-    # Argument mutations inside class/module bodies already have method_scope: nil.
-    %w[target mod_target blk bmod].each do |str|
-      assert_equal [nil], scopes_by.call("string_literal", %("#{str}"))
-    end
-    %w[top tm].each do |str|
+    # Argument mutations inside class/module bodies have method_scope: nil.
+    %w[target mod_target blk bmod top tm].each do |str|
       assert_equal [nil], scopes_by.call("string_literal", %("#{str}"))
     end
     assert_equal [nil, nil, nil, nil, nil, nil],
       mutations.select { |m| m.mutator == "boolean" }.map(&:method_scope)
 
-    # SUSPECTED_BUG: ClassDeclaration mutators visiting ClassNode/ModuleNode under
-    # `def -> class << obj` currently attach the outer method_scope instead of nil
-    # (the body's method_scope), disagreeing with argument/body mutations in the same class/module.
-    # Expected behavior: all entries below should be nil.
-    assert_equal ["Outer#build"], scopes_by.call("mixin_removal", "include InnerMixin")
-    assert_equal ["Outer#build"], scopes_by.call("mixin_removal", "include RescuedMixin")
-    assert_equal ["Outer#build"], scopes_by.call("declaration_removal", "delegate :inner_call")
-    assert_equal ["Outer#build"] * 3, scopes_by.call("attr_accessor", "attr_accessor :inner_attr")
+    # ClassDeclaration mutators on ClassNode/ModuleNode under `def -> class << obj`
+    # reset method_scope to nil to match the body scope and argument mutations.
+    assert_equal [nil], scopes_by.call("mixin_removal", "include InnerMixin")
+    assert_equal [nil], scopes_by.call("mixin_removal", "include RescuedMixin")
+    assert_equal [nil], scopes_by.call("declaration_removal", "delegate :inner_call")
+    assert_equal [nil, nil, nil], scopes_by.call("attr_accessor", "attr_accessor :inner_attr")
 
-    assert_equal ["Outer#build"], scopes_by.call("mixin_removal", "extend ModMixin")
-    assert_equal ["Outer#build", "Outer#build"], [
-      *scopes_by.call("declaration_removal", "alias_method :mod_alias"),
-      *scopes_by.call("declaration_removal", "delegate :mod_call")
-    ]
-    assert_equal ["Outer#build"] * 3, scopes_by.call("attr_accessor", "attr_accessor :mod_attr")
+    assert_equal [nil], scopes_by.call("mixin_removal", "extend ModMixin")
+    assert_equal [nil], scopes_by.call("declaration_removal", "alias_method :mod_alias")
+    assert_equal [nil], scopes_by.call("declaration_removal", "delegate :mod_call")
+    assert_equal [nil, nil, nil], scopes_by.call("attr_accessor", "attr_accessor :mod_attr")
 
-    assert_equal ["Outer#build"], scopes_by.call("mixin_removal", "include BlockMixin")
-    assert_equal ["Outer#build"], scopes_by.call("declaration_removal", "delegate :block_call")
-    assert_equal ["Outer#build"] * 3, scopes_by.call("attr_accessor", "attr_accessor :block_attr")
+    assert_equal [nil], scopes_by.call("mixin_removal", "include BlockMixin")
+    assert_equal [nil], scopes_by.call("declaration_removal", "delegate :block_call")
+    assert_equal [nil, nil, nil], scopes_by.call("attr_accessor", "attr_accessor :block_attr")
 
-    assert_equal ["Outer#build"], scopes_by.call("mixin_removal", "prepend BlockModMixin")
-    assert_equal ["Outer#build"], scopes_by.call("declaration_removal", "delegate :bmod_call")
-    assert_equal ["Outer#build"] * 3, scopes_by.call("attr_accessor", "attr_accessor :bmod_attr")
+    assert_equal [nil], scopes_by.call("mixin_removal", "prepend BlockModMixin")
+    assert_equal [nil], scopes_by.call("declaration_removal", "delegate :bmod_call")
+    assert_equal [nil, nil, nil], scopes_by.call("attr_accessor", "attr_accessor :bmod_attr")
 
-    assert_equal ["#top_fn"], scopes_by.call("mixin_removal", "include TopInnerMixin")
-    assert_equal ["#top_fn"], scopes_by.call("declaration_removal", "delegate :top_call")
-    assert_equal ["#top_fn"] * 3, scopes_by.call("attr_accessor", "attr_accessor :top_attr")
+    assert_equal [nil], scopes_by.call("mixin_removal", "include TopInnerMixin")
+    assert_equal [nil], scopes_by.call("declaration_removal", "delegate :top_call")
+    assert_equal [nil, nil, nil], scopes_by.call("attr_accessor", "attr_accessor :top_attr")
 
-    assert_equal ["#top_fn"], scopes_by.call("mixin_removal", "extend TopModMixin")
-    assert_equal ["#top_fn"], scopes_by.call("declaration_removal", "delegate :tm_call")
-    assert_equal ["#top_fn"] * 3, scopes_by.call("attr_accessor", "attr_accessor :tm_attr")
+    assert_equal [nil], scopes_by.call("mixin_removal", "extend TopModMixin")
+    assert_equal [nil], scopes_by.call("declaration_removal", "delegate :tm_call")
+    assert_equal [nil, nil, nil], scopes_by.call("attr_accessor", "attr_accessor :tm_attr")
   end
 
-  def test_characterizes_ignore_rule_for_class_declarations_under_def_singleton_class_suspected_bug
+  def test_ignore_rule_excludes_sclass_declarations_but_keeps_nested_class_and_module_declarations
     Dir.mktmpdir do |dir|
       FileUtils.mkdir_p(File.join(dir, "lib"))
       File.write(File.join(dir, "lib/sample.rb"), <<~RUBY)
@@ -610,22 +604,25 @@ class TestMethodScopeResolver < Minitest::Test
       refute active.any? { |m| m.before_lines.join("\n").include?("direct_attr") && m.mutator == "attr_accessor" }
       refute active.any? { |m| m.mutator == "superclass_removal" }
 
-      # Argument mutations inside Inner / InnerMod remain active with method_scope: nil.
-      inner_str = active.select { |m| m.mutator == "string_literal" && m.before_lines.join("\n").include?("inner_call") }
-      mod_str = active.select { |m| m.mutator == "string_literal" && m.before_lines.join("\n").include?("mod_call") }
-      assert_equal [nil], inner_str.map(&:method_scope)
-      assert_equal [nil], mod_str.map(&:method_scope)
+      # Argument mutations and ClassDeclaration mutations inside Inner / InnerMod remain active with method_scope: nil.
+      active_by = ->(mutator, snippet) {
+        active.select { |m| m.mutator == mutator && m.before_lines.join("\n").include?(snippet) }
+      }
+      assert_equal [nil], active_by.call("string_literal", "inner_call").map(&:method_scope)
+      assert_equal [nil], active_by.call("string_literal", "mod_call").map(&:method_scope)
       assert_equal [nil, nil], active.select { |m| m.mutator == "boolean" }.map(&:method_scope)
 
-      # SUSPECTED_BUG: `ignore: [{ method: "Outer#build" }]` currently ignores Inner/InnerMod
-      # body declarations too because their method_scope erroneously stayed "Outer#build".
-      # Expected behavior: those class/module body declarations should remain active with method_scope: nil.
-      refute active.any? { |m| m.before_lines.join("\n").include?("InnerMixin") && m.mutator == "mixin_removal" }
-      refute active.any? { |m| m.before_lines.join("\n").include?("inner_call") && m.mutator == "declaration_removal" }
-      refute active.any? { |m| m.before_lines.join("\n").include?("inner_attr") && m.mutator == "attr_accessor" }
-      refute active.any? { |m| m.before_lines.join("\n").include?("ModMixin") && m.mutator == "mixin_removal" }
-      refute active.any? { |m| m.before_lines.join("\n").include?("mod_call") && m.mutator == "declaration_removal" }
-      refute active.any? { |m| m.before_lines.join("\n").include?("mod_attr") && m.mutator == "attr_accessor" }
+      assert_equal [nil], active_by.call("mixin_removal", "InnerMixin").map(&:method_scope)
+      assert_equal [nil], active_by.call("declaration_removal", "inner_call").map(&:method_scope)
+      assert_equal [nil, nil, nil], active_by.call("attr_accessor", "inner_attr").map(&:method_scope)
+      assert_equal [nil], active_by.call("mixin_removal", "ModMixin").map(&:method_scope)
+      assert_equal [nil], active_by.call("declaration_removal", "mod_call").map(&:method_scope)
+      assert_equal [nil, nil, nil], active_by.call("attr_accessor", "mod_attr").map(&:method_scope)
+
+      json = JSON.parse(Rbymtnts::Reporter::Json.new.format_list(active, ignored_count: list_result.ignored_count))
+      decl_muts = json["mutations"].select { |m| %w[mixin_removal declaration_removal attr_accessor].include?(m["mutator"]) }
+      assert_equal 10, decl_muts.size
+      assert(decl_muts.all? { |m| m["method_scope"].nil? })
     end
   end
 end

@@ -45,6 +45,7 @@ module Rbymtnts
       MethodScopeResolver.each_node_with_scope(parse_result.value) do |node, method_scope|
         @mutators.each do |mutator|
           def_line = (mutator.name == Mutators::MethodBody::NAME) ? node.location.start_line : nil
+          mutation_scope = mutation_method_scope(node, mutator, method_scope)
 
           mutator.mutate(node).each do |location, replacement|
             next if line_ranges && !GitDiff.ranges_overlap?(line_ranges, location.start_line, location.end_line)
@@ -57,7 +58,7 @@ module Rbymtnts
               location,
               replacement,
               active_seen,
-              method_scope: method_scope,
+              method_scope: mutation_scope,
               def_line: def_line
             )
             next unless candidate
@@ -132,6 +133,14 @@ module Rbymtnts
       return [""] if decoded.empty?
 
       decoded.split("\n", -1).map { |line| line.chomp("\r") }
+    end
+
+    def mutation_method_scope(node, mutator, method_scope)
+      if (node.is_a?(Prism::ClassNode) || node.is_a?(Prism::ModuleNode)) && Mutators::ClassDeclaration === mutator
+        nil
+      else
+        method_scope
+      end
     end
 
     def decode_chunk(chunk, source_encoding)
