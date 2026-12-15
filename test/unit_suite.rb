@@ -22,7 +22,7 @@ SLOW_TEST_CLASSES = %w[
 ].freeze
 
 test_files = Dir.glob(File.expand_path("test_*.rb", __dir__))
-  .reject { |path| File.basename(path) == "test_e2e_cli.rb" }
+  .reject { |path| File.basename(path).start_with?("test_e2e_") }
   .sort
 fast_files, slow_files = test_files.partition { |path| !SLOW_TEST_FILES.include?(File.basename(path)) }
 
