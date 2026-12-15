@@ -5,7 +5,7 @@ require "prism"
 module Rbymtnts
   module Mutators
     class SuperclassRemoval
-      include ClassDeclaration
+      include HeredocGuard
 
       NAME = "superclass_removal"
 

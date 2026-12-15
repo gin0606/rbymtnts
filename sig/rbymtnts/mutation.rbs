@@ -78,15 +78,22 @@ module Rbymtnts
       ) -> Array[[Prism::Location, String]]
     end
 
+    module HeredocGuard
+      private
+
+      def contains_heredoc?: (Prism::Node root) -> bool
+      def heredoc_node?: (Prism::Node node) -> bool
+    end
+
     module ClassDeclaration
+      include HeredocGuard
+
       private
 
       def class_body_declarations: (Prism::Node node, Array[Symbol] names) -> Array[Prism::CallNode]
       def extract_body_statements: (Prism::Node? body) -> Array[Prism::Node]
       def collect_begin_statements: (Prism::BeginNode begin_node) -> Array[Prism::Node]
       def declaration_call?: (Prism::CallNode node, Array[Symbol] names) -> bool
-      def contains_heredoc?: (Prism::Node root) -> bool
-      def heredoc_node?: (Prism::Node node) -> bool
       def mutate_declaration_removals: (Prism::Node node, Array[Symbol] names) -> Array[[Prism::Location, String]]
     end
 
@@ -98,6 +105,8 @@ module Rbymtnts
     end
 
     class Conditional
+      include HeredocGuard
+
       NAME: String
 
       def name: () -> String
@@ -110,8 +119,6 @@ module Rbymtnts
         before_loc: Prism::Location?,
         after_loc: Prism::Location?
       ) -> Array[[Prism::Location, String]]
-      def contains_heredoc?: (Prism::Node root) -> bool
-      def heredoc_node?: (Prism::Node node) -> bool
       def boolean_literal_value: (Prism::Node node) -> bool?
     end
 
@@ -204,7 +211,7 @@ module Rbymtnts
     end
 
     class SuperclassRemoval
-      include ClassDeclaration
+      include HeredocGuard
 
       NAME: String
 
