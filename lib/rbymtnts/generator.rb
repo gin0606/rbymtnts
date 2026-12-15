@@ -114,7 +114,7 @@ module Rbymtnts
     end
 
     def extract_diff_lines(binary, source_encoding, start_offset, end_offset, replacement_bytes)
-      prev_newline = (start_offset > 0) ? binary.rindex("\n".b, start_offset - 1) : nil
+      prev_newline = (start_offset > 0) ? binary.rindex("\n".b, start_offset - 1) : nil # rbymtnts:disable numeric_literal -- AST mutation start_offset never points at a newline byte, so rindex at start_offset is equivalent
       line_start = prev_newline ? prev_newline + 1 : 0
 
       next_newline = binary.index("\n".b, end_offset)

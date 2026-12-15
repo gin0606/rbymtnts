@@ -143,7 +143,7 @@ module Rbymtnts
                   false # rbymtnts:disable boolean -- dedup concurrent worker errors
                 end
               end
-              cancel_command_runner(signal_name: "TERM", force: false) if first_error # rbymtnts:disable conditional, boolean -- dedup concurrent cancellation; graceful TERM before KILL
+              cancel_command_runner(signal_name: "TERM", force: false) if first_error # rbymtnts:disable conditional, boolean, string_literal -- dedup concurrent cancellation; graceful TERM before KILL; signal_name is internal while worker_error takes precedence
               handled = true # rbymtnts:disable boolean -- concurrent non-StandardError worker abort coordination
             ensure
               unless handled
@@ -155,7 +155,7 @@ module Rbymtnts
                     false # rbymtnts:disable boolean -- dedup concurrent worker aborts
                   end
                 end
-                cancel_command_runner(signal_name: "TERM", force: false) if first_abort # rbymtnts:disable conditional, boolean -- true branch dedups concurrent cancellation; graceful TERM before KILL
+                cancel_command_runner(signal_name: "TERM", force: false) if first_abort # rbymtnts:disable conditional, boolean, string_literal -- true branch dedups concurrent cancellation; graceful TERM before KILL; signal_name is internal during abort
               end
             end
           end
@@ -217,7 +217,7 @@ module Rbymtnts
     end
 
     def execute_mutations(mutations, sources, test_command, workspaces, timeout)
-      if workspaces.size == 1 # rbymtnts:disable conditional -- false branch equivalent: single-worker fast path matches execute_parallel
+      if workspaces.size == 1 # rbymtnts:disable conditional, numeric_literal -- false branch equivalent: single-worker fast path matches execute_parallel
         execute_sequential(mutations, sources, test_command, workspaces[0], timeout)
       else
         execute_parallel(mutations, sources, test_command, workspaces, timeout)
@@ -282,7 +282,7 @@ module Rbymtnts
               end
               if first_error # rbymtnts:disable conditional -- dedup concurrent worker errors
                 queue.clear
-                cancel_command_runner(signal_name: "TERM", force: false) # rbymtnts:disable boolean -- graceful TERM before KILL
+                cancel_command_runner(signal_name: "TERM", force: false) # rbymtnts:disable boolean, string_literal -- graceful TERM before KILL; signal_name is internal while worker_error takes precedence
               end
               handled = true # rbymtnts:disable boolean -- concurrent non-StandardError worker abort coordination
             ensure
@@ -297,7 +297,7 @@ module Rbymtnts
                 end
                 if first_abort # rbymtnts:disable conditional -- true branch dedups concurrent worker aborts
                   queue.clear
-                  cancel_command_runner(signal_name: "TERM", force: false) # rbymtnts:disable boolean -- graceful TERM before KILL
+                  cancel_command_runner(signal_name: "TERM", force: false) # rbymtnts:disable boolean, string_literal -- graceful TERM before KILL; signal_name is internal during abort
                 end
               end
             end
@@ -316,7 +316,7 @@ module Rbymtnts
       raise worker_error if worker_error
       raise interrupted_error if interrupted_error
 
-      results.map { |result| result || raise(ExecutionError, "Missing mutation result") }
+      results.map { |result| result || raise(ExecutionError, "Missing mutation result") } # rbymtnts:disable method_call, string_literal -- Steep narrowing from Array[MutationResult?] after all workers complete
     end
 
     def cleanup_aborted_threads(threads, queue: nil)

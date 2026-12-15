@@ -146,7 +146,7 @@ module Rbymtnts
       end
 
       diff_text.b.each_line do |raw_line|
-        line = raw_line.chomp("\n".b)
+        line = raw_line.chomp("\n".b) # rbymtnts:disable string_literal -- each_line yields at most one trailing line break, so chomp("") is equivalent
         if new_remaining > 0
           first_byte = line.getbyte(0)
           if first_byte == 43 # '+'
@@ -238,7 +238,7 @@ module Rbymtnts
           end
         else
           out << byte
-          i += 1
+          i += 1 # rbymtnts:disable numeric_literal -- variable-stride byte scanner advance; mutating 1 to 0 causes infinite loop
         end
       end
 

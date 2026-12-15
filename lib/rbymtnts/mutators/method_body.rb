@@ -163,7 +163,7 @@ module Rbymtnts
         slice = def_node.slice.b.byteslice(0, end_offset - def_start) || "".b
         if slice.end_with?("\r\n".b)
           end_offset - 2
-        elsif slice.end_with?("\n".b) # rbymtnts:disable conditional -- heredoc before def end always ends with line break
+        elsif slice.end_with?("\n".b) # rbymtnts:disable conditional, string_literal -- heredoc before def end always ends with line break
           end_offset - 1
         else
           end_offset

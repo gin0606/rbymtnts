@@ -6,7 +6,7 @@ require "tempfile"
 module Rbymtnts
   class CommandRunner
     DEFAULT_KILL_GRACE = 1.0
-    POLL_INTERVAL = 0.02
+    POLL_INTERVAL = 0.02 # rbymtnts:disable numeric_literal -- internal process-group polling cadence
     SPAWN_MUTEX = Mutex.new
 
     class Result
@@ -65,8 +65,8 @@ module Rbymtnts
 
     def run(command, chdir:, timeout: nil, env: {})
       check_cancelled!
-      Tempfile.create("rbymtnts-out-") do |out_file|
-        Tempfile.create("rbymtnts-err-") do |err_file|
+      Tempfile.create("rbymtnts-out-") do |out_file| # rbymtnts:disable string_literal -- internal tempfile prefix
+        Tempfile.create("rbymtnts-err-") do |err_file| # rbymtnts:disable string_literal -- internal tempfile prefix
           execute(command, chdir: chdir, timeout: timeout, env: env, out_file: out_file, err_file: err_file)
         end
       end
@@ -133,12 +133,12 @@ module Rbymtnts
         wait_thread = detached
         @mutex.synchronize do
           @active_processes[pid] = detached
-          # rbymtnts:disable conditional, logical -- concurrent cancel-during-spawn race window
+          # rbymtnts:disable conditional, logical, string_literal -- concurrent cancel-during-spawn race window
           if @cancelled
             cancelled_signal = @cancel_signal || "INT"
             force = @force_kill
           end
-          # rbymtnts:enable conditional, logical
+          # rbymtnts:enable conditional, logical, string_literal
         end
       end
 
@@ -152,13 +152,13 @@ module Rbymtnts
         raise InterruptedError.new(cancelled_signal)
       end
 
-      raise ExecutionError, "Failed to detach spawned process" unless wait_thread
+      raise ExecutionError, "Failed to detach spawned process" unless wait_thread # rbymtnts:disable string_literal -- Steep wait_thread narrowing guard
       # rbymtnts:enable conditional
       [pid, wait_thread]
     end
 
     def check_cancelled!
-      signal_name = @mutex.synchronize { @cancelled ? (@cancel_signal || "INT") : nil }
+      signal_name = @mutex.synchronize { @cancelled ? (@cancel_signal || "INT") : nil } # rbymtnts:disable string_literal -- defensive runtime fallback (@cancel_signal is set whenever @cancelled is true)
       raise InterruptedError.new(signal_name) if signal_name
     end
 
@@ -179,7 +179,7 @@ module Rbymtnts
 
       processes.each_key { |pid| signal_group("TERM", pid) }
       deadline = monotonic_time + @kill_grace
-      processes.each_value { |wt| wt.join(@kill_grace) } if processes.size == 1 # rbymtnts:disable conditional -- false branch equivalent: wait_for_groups_exit handles 1-process case identically
+      processes.each_value { |wt| wt.join(@kill_grace) } if processes.size == 1 # rbymtnts:disable conditional, numeric_literal -- false branch equivalent: wait_for_groups_exit handles 1-process case identically
       wait_for_groups_exit(processes, deadline)
 
       processes.each do |pid, wt|

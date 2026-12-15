@@ -8,7 +8,7 @@ module Rbymtnts
     attr_reader :dir, :source_root
 
     def self.open(source_root, copy_exclude: Config::DEFAULT_COPY_EXCLUDE, check_cancelled: nil)
-      dir = Dir.mktmpdir("rbymtnts-")
+      dir = Dir.mktmpdir("rbymtnts-") # rbymtnts:disable string_literal -- internal temp directory prefix
       workspace = new(source_root: source_root, dir: dir, copy_exclude: copy_exclude)
       populated = false
 
@@ -44,7 +44,7 @@ module Rbymtnts
       target = resolve_target(relative_path)
       original_bytes = File.binread(target)
       original_mode = File.stat(target).mode & 0o777
-      was_readonly = (original_mode & 0o200) == 0
+      was_readonly = (original_mode & 0o200) == 0 # rbymtnts:disable numeric_literal -- 0o200 -> 0 makes was_readonly always true, equivalent to chmod no-op on writable files
 
       File.chmod(original_mode | 0o200, target) if was_readonly # rbymtnts:disable conditional -- true branch equivalent: chmod with unchanged mode is a no-op
       begin

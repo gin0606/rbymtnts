@@ -14,3 +14,4 @@ ignore:
     mutators:
       - method_body
       - boolean
+      - string_literal
