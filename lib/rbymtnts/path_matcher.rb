@@ -5,9 +5,7 @@ module Rbymtnts
     BASE_FLAGS = File::FNM_PATHNAME | File::FNM_EXTGLOB
 
     def self.normalize(pattern)
-      normalized = pattern.dup
-      normalized = normalized.delete_prefix("./") while normalized.start_with?("./")
-      normalized
+      pattern.sub(/\A(?:\.\/)+/, "")
     end
 
     def initialize(patterns, dotmatch: false)

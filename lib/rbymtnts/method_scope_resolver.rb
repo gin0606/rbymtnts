@@ -198,12 +198,9 @@ module Rbymtnts
           yield node, scope.method_scope
         else
           yield node, scope.method_scope
-          children = node.compact_child_nodes
-          idx = children.length - 1
-          while idx >= 0
-            node_stack << children[idx]
+          node.compact_child_nodes.reverse_each do |child|
+            node_stack << child
             scope_stack << scope
-            idx -= 1
           end
         end
       end

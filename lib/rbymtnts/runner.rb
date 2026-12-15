@@ -398,7 +398,7 @@ module Rbymtnts
       thread = Thread.new do
         cancel_thread = nil #: Thread?
         first = true
-        while (byte = read_io.read(1))
+        while (byte = read_io.getc)
           sig = (byte == "T") ? "TERM" : "INT"
           if first
             first = false
