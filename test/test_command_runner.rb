@@ -8,6 +8,8 @@ class TestCommandRunner < Minitest::Test
   include ProcessTestHelper
 
   def test_runs_successful_and_failing_commands_in_chdir
+    assert_equal 1.0, Rbymtnts::CommandRunner::DEFAULT_KILL_GRACE
+
     Dir.mktmpdir do |dir|
       runner = Rbymtnts::CommandRunner.new(kill_grace: 2.0)
 
@@ -347,8 +349,12 @@ class TestCommandRunner < Minitest::Test
       assert File.file?(fast_ready) && File.file?(slow_ready)
 
       runner.cancel
-      assert_instance_of Rbymtnts::InterruptedError, fast_thread.value
-      assert_instance_of Rbymtnts::InterruptedError, slow_thread.value
+      fast_err = fast_thread.value
+      slow_err = slow_thread.value
+      assert_instance_of Rbymtnts::InterruptedError, fast_err
+      assert_instance_of Rbymtnts::InterruptedError, slow_err
+      assert_equal "INT", fast_err.signal_name
+      assert_equal "INT", slow_err.signal_name
       assert File.file?(slow_cleaned), "Default cancel must send SIGTERM and wait for all groups during kill_grace"
       assert_equal "cleaned", File.read(slow_cleaned)
 

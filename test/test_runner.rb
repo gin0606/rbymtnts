@@ -30,14 +30,16 @@ class TestRunner < Minitest::Test
     Dir.mktmpdir do |dir|
       create_sample_file(dir)
       stub = StubCommandRunner.new([
-        cmd_result(exit_status: 1, duration: 0.1, stderr: "1 failure")
+        cmd_result(exit_status: 1, duration: 0.1, stderr: "1 failure", stdout: "details on stdout")
       ])
       config = Rbymtnts::Config.load(root: dir, test_command: "rake test")
       runner = Rbymtnts::Runner.new(config: config, root: dir, command_runner: stub)
 
       error = assert_raises(Rbymtnts::BaselineError) { runner.run }
-      assert_match(/Baseline test command failed \(exited with status 1\)/, error.message)
-      assert_match(/1 failure/, error.message)
+      assert_equal(
+        "Baseline test command failed (exited with status 1): rake test\n1 failure\ndetails on stdout",
+        error.message
+      )
       assert_equal 1, stub.calls.size
     end
   end
@@ -118,7 +120,8 @@ class TestRunner < Minitest::Test
       config = Rbymtnts::Config.load(root: dir, list: true)
       runner = Rbymtnts::Runner.new(config: config, root: dir)
 
-      assert_raises(Rbymtnts::ConfigError) { runner.run }
+      error = assert_raises(Rbymtnts::ConfigError) { runner.run }
+      assert_equal "test_command is required", error.message
     end
   end
 
@@ -429,13 +432,18 @@ class TestRunner < Minitest::Test
       assert_in_delta 50.0, summary.score, 0.01
 
       report = Rbymtnts::Reporter::Text.new.format(run_result)
-      assert_includes report, "SURVIVED [conditional] lib/sample.rb:2"
-      assert_includes report, "  -  if x"
-      assert_includes report, "  +  if false"
-      assert_includes report, "TIMEOUT [boolean] lib/sample.rb:3"
-      assert_includes report, "  -    true"
-      assert_includes report, "  +    false"
-      assert_includes report, "Summary: total=4 killed=2 survived=1 timeout=1 ignored=0 score=50.00%"
+      expected_report = <<~TEXT
+        SURVIVED [conditional] lib/sample.rb:2
+          -  if x
+          +  if false
+
+        TIMEOUT [boolean] lib/sample.rb:3
+          -    true
+          +    false
+
+        Summary: total=4 killed=2 survived=1 timeout=1 ignored=0 score=50.00%
+      TEXT
+      assert_equal expected_report, report
     end
   end
 
@@ -513,9 +521,10 @@ class TestRunner < Minitest::Test
       assert_equal 5, list_result.ignored_count
 
       formatted_list = Rbymtnts::Reporter::Text.new.format_list(list_result.mutations, ignored_count: list_result.ignored_count)
-      assert_includes formatted_list, "lib/sample.rb:3 [boolean] true -> false"
-      refute_includes formatted_list, "lib/sample.rb:7"
-      assert_includes formatted_list, "Total: 1 mutations (ignored: 5)"
+      assert_equal(
+        "lib/sample.rb:3 [boolean] true -> false\nTotal: 1 mutations (ignored: 5)\n",
+        formatted_list
+      )
 
       run_result = runner.run
       assert_equal 2, stub.calls.size # baseline + 1 active mutant only
@@ -1577,6 +1586,12 @@ class TestRunner < Minitest::Test
       assert_in_delta 2.0, run_json["timeout_seconds"], 0.001
       assert_equal %w[killed survived timeout], run_json["mutations"].map { |m| m["status"] }
       assert_equal %w[method_body conditional conditional], run_json["mutations"].map { |m| m["mutator"] }
+      assert_equal 3, run_json["mutations"][0]["start_line"]
+      assert_equal 5, run_json["mutations"][0]["end_line"]
+      assert_equal 3, run_json["mutations"][1]["start_line"]
+      assert_equal 3, run_json["mutations"][1]["end_line"]
+      assert_equal "x", run_json["mutations"][1]["original"]
+      assert_equal "true", run_json["mutations"][1]["replacement"]
       assert_equal ["    if x"], run_json["mutations"][1]["before_lines"]
       assert_equal ["    if true"], run_json["mutations"][1]["after_lines"]
       assert_equal "Sample#run", run_json["mutations"][1]["method_scope"]

@@ -10,6 +10,27 @@ class TestCLI < Minitest::Test
 
   def test_help_and_version_return_0_and_first_flag_wins
     Dir.mktmpdir do |dir|
+      expected_help = <<~HELP
+        Usage: rbymtnts [options] [PATH ...]
+            -c, --config PATH                Path to configuration file (default: .rbymtnts.yml)
+                --test-command COMMAND       Command to run tests
+            -j, --jobs N                     Number of parallel workers (default: 1)
+                --timeout SECONDS            Timeout in seconds per mutant
+                --format FORMAT              Output format: text or json (default: text)
+                --base REF                   Mutate only lines changed since merge-base with REF (including uncommitted and untracked)
+                --uncommitted                Mutate only uncommitted changes (staged, unstaged, untracked)
+                --list                       List generated mutations without running tests
+            -v, --version                    Show version
+            -h, --help                       Show this help message
+      HELP
+
+      out_h = StringIO.new
+      err_h = StringIO.new
+      code_h = Rbymtnts::CLI.run(["-h"], stdout: out_h, stderr: err_h, root: dir)
+      assert_equal 0, code_h
+      assert_equal "", err_h.string
+      assert_equal expected_help, out_h.string
+
       out = StringIO.new
       err = StringIO.new
       argv = ["--help", "--version", "--jobs", "0", "--format", "invalid"]
@@ -20,15 +41,7 @@ class TestCLI < Minitest::Test
       assert_equal 0, code
       assert_equal original_argv, argv
       assert_equal "", err.string
-      assert_includes out.string, "Usage: rbymtnts [options] [PATH ...]"
-      assert_includes out.string, "--config"
-      assert_includes out.string, "--test-command"
-      assert_includes out.string, "--jobs"
-      assert_includes out.string, "--timeout"
-      assert_includes out.string, "--format"
-      assert_includes out.string, "--base"
-      assert_includes out.string, "--uncommitted"
-      assert_includes out.string, "--list"
+      assert_equal expected_help, out.string
 
       out_v = StringIO.new
       err_v = StringIO.new

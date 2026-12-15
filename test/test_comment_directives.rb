@@ -570,7 +570,8 @@ class TestCommentDirectives < Minitest::Test
 
   def test_raises_directive_error_on_unknown_mutators_invalid_syntax_and_invalid_placement
     cases = [
-      ["x = true # rbymtnts:disable bogus\n", /lib\/bad\.rb:1:.*Unknown mutator.*bogus/],
+      ["x = true # rbymtnts:disable bogus\n", %r{lib/bad\.rb:1: Unknown mutator\(s\) in directive: bogus \(valid: #{Regexp.escape(Rbymtnts::Mutators::NAMES.join(", "))}\)}],
+      ["x = true # rbymtnts:disable bogus_b, bogus_a\n", /Unknown mutator\(s\) in directive: bogus_a, bogus_b \(valid: /],
       ["# rbymtnts:disable-next-line boolean, bogus\nx = true\n", /Unknown mutator.*bogus/],
       ["# rbymtnts:enable bogus\n", /Unknown mutator.*bogus/],
       ["# rbymtnts:\n", /Invalid rbymtnts directive/],

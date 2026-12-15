@@ -947,6 +947,12 @@ class TestMutators < Minitest::Test
     assert_equal 1, rescue_mutations.size
     assert_equal "def fallback\n  nil\nend\n", rescue_mutations.first.apply(heredoc_rescue)
 
+    # Character literals (?a) have opening_loc "?" and closing_loc nil, not heredoc openers
+    char_literal_src = "def char\n  ?a\nend\n"
+    char_mutations = generator.generate("lib/char_lit.rb", char_literal_src)
+    assert_equal 1, char_mutations.size
+    assert_equal "def char\n  nil\nend\n", char_mutations.first.apply(char_literal_src)
+
     # Endless def heredoc or heredoc closing after `end` is skipped safely
     assert_equal [], generator.generate("lib/endless_hd.rb", "def f = <<~TXT\n  hello\nTXT\n")
     assert_equal [], generator.generate("lib/after_end_hd.rb", "def f; <<~TXT; end\nhello\nTXT\n")
@@ -1145,7 +1151,7 @@ class TestMutators < Minitest::Test
     assert_equal 1, invalid_mutations.size
     assert_equal Encoding::UTF_8, invalid_mutations.first.replacement.encoding
     assert invalid_mutations.first.replacement.valid_encoding?
-    assert_includes reporter.format_list(invalid_mutations), "lib/invalid_utf8.rb:1-3 [logical]"
+    assert_includes reporter.format_list(invalid_mutations), "lib/invalid_utf8.rb:1-3 [logical] not( a # caf\uFFFD ) -> ( a # caf\uFFFD )"
     assert_equal "x = (\n  a # caf\xE9\n)\n".b, invalid_mutations.first.apply(invalid_comment_source)
 
     binary_source = "# encoding: binary\n!\"\\xFF\"\n".b
@@ -1372,7 +1378,7 @@ class TestMutators < Minitest::Test
     many_err = assert_raises(Rbymtnts::ExecutionError) do
       Rbymtnts::Generator.parse_source(many_errors_source, file_path: "lib/many.rb")
     end
-    assert_includes many_err.message, "line 2:"
+    assert_match(/line 2: .+; line 4: /, many_err.message)
     refute_includes many_err.message, "line 8:"
   end
 

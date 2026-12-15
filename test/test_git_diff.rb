@@ -167,6 +167,13 @@ class TestGitDiff < Minitest::Test
     assert_nil Rbymtnts::GitDiff.parse_plus_path("+++ ")
     assert_nil Rbymtnts::GitDiff.parse_plus_path('+++ ""')
     assert_nil Rbymtnts::GitDiff.parse_plus_path("+++ b/")
+    assert_nil Rbymtnts::GitDiff.parse_plus_path("+++ /dev/null")
+    assert_equal(
+      "lib/\a\b\f\n\r\t\v\\\".rb",
+      Rbymtnts::GitDiff.parse_plus_path('+++ "b/lib/\a\b\f\n\r\t\v\\\\\".rb"')
+    )
+    assert_equal "\\".b, Rbymtnts::GitDiff::SIMPLE_ESCAPES["\\".b]
+    assert_equal "\"".b, Rbymtnts::GitDiff::SIMPLE_ESCAPES["\"".b]
     assert_equal "lib/日本語.rb", Rbymtnts::GitDiff.parse_plus_path("+++ b/lib/日本語.rb\t2026-01-01\r\n")
     assert_equal "\x82\xa0".b, Rbymtnts::GitDiff.decode_path("\x82\xa0".b)
   end
@@ -253,6 +260,25 @@ class TestGitDiff < Minitest::Test
     assert_equal(
       {"lib/trunc.rb" => [1..1], "lib/after_trunc.rb" => [2..2]},
       Rbymtnts::GitDiff.parse_diff(truncated_hunk)
+    )
+
+    # Hunks ending in '+' or ' ' must decrement new_remaining to 0 so a following +++ header is parsed, not swallowed
+    adjacent_plus_headers = <<~DIFF
+      +++ b/lib/after_add.rb
+      @@ -1 +1 @@
+      -old
+      +new
+      +++ b/lib/after_ctx.rb
+      @@ -1,2 +1,2 @@
+      +added
+       ctx_tail
+      +++ b/lib/third.rb
+      @@ -3 +3 @@
+      +final
+    DIFF
+    assert_equal(
+      {"lib/after_add.rb" => [1..1], "lib/after_ctx.rb" => [1..1], "lib/third.rb" => [3..3]},
+      Rbymtnts::GitDiff.parse_diff(adjacent_plus_headers)
     )
   end
 
@@ -344,6 +370,8 @@ class TestGitDiff < Minitest::Test
     refute Rbymtnts::GitDiff.ranges_overlap?([1...3], 3, 3)
     refute Rbymtnts::GitDiff.ranges_overlap?([5..3], 3, 5)
     refute Rbymtnts::GitDiff.ranges_overlap?([1..5], 5, 3)
+    refute Rbymtnts::GitDiff.ranges_overlap?([1..5], 0, 2)
+    refute Rbymtnts::GitDiff.ranges_overlap?([0..2], 1, 1)
     assert Rbymtnts::GitDiff.ranges_overlap?([1..1], 1, 1)
     assert_nil Rbymtnts::GitDiff.normalize_range(1..)
     assert_nil Rbymtnts::GitDiff.normalize_range(..5)
@@ -431,6 +459,7 @@ class TestGitDiff < Minitest::Test
         assert_equal [2..2, 4..4], root_base.ranges_for("pkg/lib/feature.rb")
         assert_equal [1..3], root_base.ranges_for("pkg/lib/staged_new.rb")
         assert_equal :all, root_base.ranges_for("pkg/lib/untracked.rb")
+        assert_equal Encoding::UTF_8, root_base.untracked.first.encoding
         refute root_base.include_file?("pkg/lib/renamed.rb"), "unchanged rename must be 0 lines even with diff.renames=false"
         refute root_base.include_file?("pkg/lib/ignored.rb"), ".gitignore file must be excluded"
         assert_equal [1..1], root_base.ranges_for("outside.rb")
@@ -470,9 +499,12 @@ class TestGitDiff < Minitest::Test
         diff = Rbymtnts::GitDiff.new(root: dir)
 
         # Invalid option combinations
-        assert_raises(Rbymtnts::ConfigError) { diff.collect(base: "main", uncommitted: true) }
-        assert_raises(Rbymtnts::ConfigError) { diff.collect }
-        assert_raises(Rbymtnts::ConfigError) { diff.collect(base: "   ") }
+        err_both = assert_raises(Rbymtnts::ConfigError) { diff.collect(base: "main", uncommitted: true) }
+        assert_equal "Cannot specify both --base and --uncommitted", err_both.message
+        err_neither = assert_raises(Rbymtnts::ConfigError) { diff.collect }
+        assert_equal "Either --base or --uncommitted must be specified", err_neither.message
+        err_blank = assert_raises(Rbymtnts::ConfigError) { diff.collect(base: "   ") }
+        assert_equal "base must be a non-empty string", err_blank.message
 
         # Non-git directory
         err = assert_raises(Rbymtnts::GitError) { diff.collect(uncommitted: true) }
@@ -517,7 +549,9 @@ class TestGitDiff < Minitest::Test
 
         # Empty-string GIT_DIR must be ignored by git_env rather than resolved against Dir.pwd
         ENV["GIT_DIR"] = ""
-        refute diff.send(:git_env).key?("GIT_DIR")
+        sanitized_env = diff.send(:git_env)
+        refute sanitized_env.key?("GIT_DIR")
+        assert_equal "", sanitized_env["GIT_DIFF_OPTS"]
 
         # Fallback messages when git exits non-zero with empty stderr vs non-empty stderr
         ok_status = Struct.new(:exitstatus) { def success? = true }.new(0)

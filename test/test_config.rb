@@ -126,13 +126,14 @@ class TestConfig < Minitest::Test
       File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
         test_command: ruby -e true
         bogus_option: 123
+        42: numeric_key
       YAML
 
       error = assert_raises(Rbymtnts::ConfigError) do
         Rbymtnts::Config.load(root: dir)
       end
 
-      assert_match(/bogus_option/, error.message)
+      assert_equal "Unknown configuration key(s): 42, bogus_option", error.message
     end
   end
 
@@ -186,7 +187,7 @@ class TestConfig < Minitest::Test
       )
     end
 
-    assert_raises(Rbymtnts::ConfigError) do
+    list_err = assert_raises(Rbymtnts::ConfigError) do
       Rbymtnts::Config.new(
         test_command: "ok",
         paths: [],
@@ -197,6 +198,34 @@ class TestConfig < Minitest::Test
         list: "true"
       )
     end
+    assert_equal "list must be a boolean", list_err.message
+
+    paths_err = assert_raises(Rbymtnts::ConfigError) do
+      Rbymtnts::Config.new(test_command: "ok", paths: "lib/a.rb", exclude: [], jobs: 1, timeout: nil, copy_exclude: [])
+    end
+    assert_equal "paths must be an array of non-empty strings", paths_err.message
+
+    exclude_err = assert_raises(Rbymtnts::ConfigError) do
+      Rbymtnts::Config.new(test_command: "ok", paths: [], exclude: "lib/a.rb", jobs: 1, timeout: nil, copy_exclude: [])
+    end
+    assert_equal "exclude must be an array of non-empty strings", exclude_err.message
+
+    copy_exclude_err = assert_raises(Rbymtnts::ConfigError) do
+      Rbymtnts::Config.new(test_command: "ok", paths: [], exclude: [], jobs: 1, timeout: nil, copy_exclude: "tmp")
+    end
+    assert_equal "copy_exclude must be an array of non-empty strings", copy_exclude_err.message
+
+    disabled_err = assert_raises(Rbymtnts::ConfigError) do
+      Rbymtnts::Config.new(test_command: "ok", paths: [], exclude: [], jobs: 1, timeout: nil, copy_exclude: [], disabled_mutators: ["unknown"])
+    end
+    assert_match(/Unknown mutator\(s\) in disabled_mutators: unknown/, disabled_err.message)
+
+    default_items = [+"lib/**/*.rb"]
+    validated_default = Rbymtnts::Config.validate_string_array(nil, "paths", default: default_items)
+    assert_equal ["lib/**/*.rb"], validated_default
+    assert_predicate validated_default, :frozen?
+    assert_predicate validated_default.first, :frozen?
+    refute_predicate default_items.first, :frozen?
 
     config = Rbymtnts::Config.new(
       test_command: +"ruby -e true",
@@ -248,24 +277,25 @@ class TestConfig < Minitest::Test
   def test_validates_field_types_and_ranges
     Dir.mktmpdir do |dir|
       invalid_configs = [
-        "test_command: '   '\n",
-        "test_command: 123\n",
-        "test_command: ok\njobs: 0\n",
-        "test_command: ok\njobs: -1\n",
-        "test_command: ok\njobs: 1.5\n",
-        "test_command: ok\ntimeout: 0\n",
-        "test_command: ok\ntimeout: -5\n",
-        "test_command: ok\ntimeout: '10'\n",
-        "test_command: ok\npaths: lib/a.rb\n",
-        "test_command: ok\nexclude: ['']\n",
-        "test_command: ok\ncopy_exclude: [123]\n"
+        ["test_command: '   '\n", /\Atest_command must be a non-empty string\z/],
+        ["test_command: 123\n", /\Atest_command must be a non-empty string\z/],
+        ["test_command: ok\njobs: 0\n", /\Ajobs must be an integer >= 1\z/],
+        ["test_command: ok\njobs: -1\n", /\Ajobs must be an integer >= 1\z/],
+        ["test_command: ok\njobs: 1.5\n", /\Ajobs must be an integer >= 1\z/],
+        ["test_command: ok\ntimeout: 0\n", /\Atimeout must be a positive number\z/],
+        ["test_command: ok\ntimeout: -5\n", /\Atimeout must be a positive number\z/],
+        ["test_command: ok\ntimeout: '10'\n", /\Atimeout must be a positive number\z/],
+        ["test_command: ok\npaths: lib/a.rb\n", /\Apaths must be an array of non-empty strings\z/],
+        ["test_command: ok\nexclude: ['']\n", /\Aexclude must be an array of non-empty strings\z/],
+        ["test_command: ok\ncopy_exclude: [123]\n", /\Acopy_exclude must be an array of non-empty strings\z/]
       ]
 
-      invalid_configs.each do |yaml|
+      invalid_configs.each do |yaml, pattern|
         File.write(File.join(dir, ".rbymtnts.yml"), yaml)
-        assert_raises(Rbymtnts::ConfigError, "Expected ConfigError for:\n#{yaml}") do
+        error = assert_raises(Rbymtnts::ConfigError, "Expected ConfigError for:\n#{yaml}") do
           Rbymtnts::Config.load(root: dir)
         end
+        assert_match pattern, error.message
       end
     end
   end
@@ -738,7 +768,10 @@ class TestConfig < Minitest::Test
         ["enabled_mutators: alias_swap\n", /enabled_mutators must be an array/],
         ["enabled_mutators:\n  - ''\n", /enabled_mutators must be an array/],
         ["enabled_mutators:\n  - 123\n", /enabled_mutators must be an array/],
-        ["enabled_mutators:\n  - unknown_opt\n", /Unknown mutator\(s\) in enabled_mutators: unknown_opt/],
+        [
+          "enabled_mutators:\n  - unknown_b\n  - unknown_a\n",
+          /\AUnknown mutator\(s\) in enabled_mutators: unknown_a, unknown_b \(valid: #{Regexp.escape(Rbymtnts::Mutators::NAMES.join(", "))}\)\z/
+        ],
         [
           "enabled_mutators:\n  - alias_swap\ndisabled_mutators:\n  - alias_swap\n",
           /cannot be in both enabled_mutators and disabled_mutators: alias_swap/
@@ -763,7 +796,7 @@ class TestConfig < Minitest::Test
     end
 
     # Direct Config.new also validates enabled_mutators and rejects overlap
-    assert_raises(Rbymtnts::ConfigError) do
+    enabled_err = assert_raises(Rbymtnts::ConfigError) do
       Rbymtnts::Config.new(
         test_command: "ok",
         paths: [],
@@ -774,6 +807,7 @@ class TestConfig < Minitest::Test
         enabled_mutators: ["unknown"]
       )
     end
+    assert_match(/Unknown mutator\(s\) in enabled_mutators: unknown/, enabled_err.message)
 
     overlap_error = assert_raises(Rbymtnts::ConfigError) do
       Rbymtnts::Config.new(
@@ -800,7 +834,7 @@ class TestConfig < Minitest::Test
         ["ignore: lib/a.rb\n", /ignore must be an array/],
         ["ignore:\n  - lib/a.rb\n", /ignore\[0\] must be a mapping/],
         ["ignore:\n  - {}\n", /ignore\[0\] must specify at least one/],
-        ["ignore:\n  - unknown_field: foo\n", /Unknown key\(s\) in ignore\[0\]: unknown_field/],
+        ["ignore:\n  - unknown_field: foo\n    99: bar\n", /\AUnknown key\(s\) in ignore\[0\]: 99, unknown_field\z/],
         ["ignore:\n  - path:\n", /ignore\[0\]\.path must be a non-empty string/],
         ["ignore:\n  - path: '   '\n", /ignore\[0\]\.path must be a non-empty string/],
         ["ignore:\n  - path: 123\n", /ignore\[0\]\.path must be a non-empty string/],
@@ -849,16 +883,20 @@ class TestConfig < Minitest::Test
   end
 
   def test_ignore_rule_direct_constructor_equality_and_empty_config_defaults
-    assert_raises(Rbymtnts::ConfigError) { Rbymtnts::IgnoreRule.new }
-    assert_raises(Rbymtnts::ConfigError) { Rbymtnts::IgnoreRule.new(path: " ") }
+    empty_err = assert_raises(Rbymtnts::ConfigError) { Rbymtnts::IgnoreRule.new }
+    assert_equal "ignore rule must specify at least one of path, method, or mutators", empty_err.message
+    path_err = assert_raises(Rbymtnts::ConfigError) { Rbymtnts::IgnoreRule.new(path: " ") }
+    assert_equal "ignore.path must be a non-empty string", path_err.message
     assert_raises(Rbymtnts::ConfigError) { Rbymtnts::IgnoreRule.new(path: "/abs/a.rb") }
     assert_raises(Rbymtnts::ConfigError) { Rbymtnts::IgnoreRule.new(path: "../a.rb") }
     assert_raises(Rbymtnts::ConfigError) { Rbymtnts::IgnoreRule.new(path: "./") }
     assert_raises(Rbymtnts::ConfigError) { Rbymtnts::IgnoreRule.new(path: ".//lib/a.rb") }
     assert_raises(Rbymtnts::ConfigError) { Rbymtnts::IgnoreRule.new(path: "lib/a\0b.rb") }
-    assert_raises(Rbymtnts::ConfigError) { Rbymtnts::IgnoreRule.new(method_scope: "") }
+    method_err = assert_raises(Rbymtnts::ConfigError) { Rbymtnts::IgnoreRule.new(method_scope: "") }
+    assert_equal "ignore.method must be a non-empty string", method_err.message
     assert_raises(Rbymtnts::ConfigError) { Rbymtnts::IgnoreRule.new(method_scope: "legacy") }
-    assert_raises(Rbymtnts::ConfigError) { Rbymtnts::IgnoreRule.new(mutators: []) }
+    mutators_err = assert_raises(Rbymtnts::ConfigError) { Rbymtnts::IgnoreRule.new(mutators: []) }
+    assert_equal "ignore.mutators must be a non-empty array of valid mutator names", mutators_err.message
     assert_raises(Rbymtnts::ConfigError) { Rbymtnts::IgnoreRule.new(mutators: ["bogus"]) }
 
     rule1 = Rbymtnts::IgnoreRule.new(path: +"lib/a.rb", method_scope: +"A#b", mutators: [+"boolean", +"boolean"])
