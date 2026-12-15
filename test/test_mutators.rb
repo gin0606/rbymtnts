@@ -110,11 +110,12 @@ class TestMutators < Minitest::Test
     ternary_src = "def m(x, a, b) = x==1?a:b\n"
     ternary_mutations = generator.generate("lib/ternary.rb", ternary_src)
     assert_equal ["(true)", "(false)"], ternary_mutations.map(&:replacement)
-    ternary_mutations.each do |m|
-      parsed = Prism.parse(m.apply(ternary_src), version: "current")
-      assert_predicate parsed, :success?
-      body_node = parsed.value.statements.body.first.body.body.first
-      assert_instance_of Prism::IfNode, body_node
+    ternary_mutations.zip([Prism::TrueNode, Prism::FalseNode]).each do |m, expected_bool|
+      assert_conditional_ast(m.apply(ternary_src), expected_bool) do |stmts|
+        body_node = stmts.first.body.body.first
+        assert_instance_of Prism::IfNode, body_node
+        body_node
+      end
     end
 
     num_ternary = "x>0?1:2\n"
@@ -155,8 +156,19 @@ class TestMutators < Minitest::Test
     assert_includes applied, source.sub("unless(y)", "unless(false)")
     assert_includes applied, source.sub("if(true)", "if(false)")
 
-    applied.each do |code|
-      assert Prism.parse(code).success?, "Expected valid Ruby:\n#{code}"
+    expected_checks = [
+      [0, Prism::IfNode, Prism::TrueNode],
+      [0, Prism::IfNode, Prism::FalseNode],
+      [1, Prism::UnlessNode, Prism::TrueNode],
+      [1, Prism::UnlessNode, Prism::FalseNode],
+      [2, Prism::IfNode, Prism::FalseNode]
+    ]
+    mutations.zip(expected_checks).each do |mutation, (stmt_index, expected_node, expected_bool)|
+      assert_conditional_ast(mutation.apply(source), expected_bool) do |stmts|
+        node = stmts[stmt_index]
+        assert_instance_of expected_node, node
+        node
+      end
     end
   end
 
@@ -167,92 +179,211 @@ class TestMutators < Minitest::Test
     start_zero_mutations = generator.generate("lib/start_zero.rb", start_zero_src)
     assert_equal ["true", "false"], start_zero_mutations.map(&:replacement)
     assert_equal ["true ? 1 : a", "false ? 1 : a"], start_zero_mutations.map { |m| m.apply(start_zero_src) }
+    start_zero_mutations.zip([Prism::TrueNode, Prism::FalseNode]).each do |m, expected_bool|
+      node = assert_conditional_ast(m.apply(start_zero_src), expected_bool) { |stmts| stmts.first }
+      assert_instance_of Prism::IfNode, node
+      assert_instance_of expected_bool, node.predicate
+    end
 
     eof_adjacent_src = "1 if(x)"
     eof_adjacent_mutations = generator.generate("lib/eof_adj.rb", eof_adjacent_src)
     assert_equal ["(true)", "(false)"], eof_adjacent_mutations.map(&:replacement)
     assert_equal ["1 if(true)", "1 if(false)"], eof_adjacent_mutations.map { |m| m.apply(eof_adjacent_src) }
+    eof_adjacent_mutations.zip([Prism::TrueNode, Prism::FalseNode]).each do |m, expected_bool|
+      node = assert_conditional_ast(m.apply(eof_adjacent_src), expected_bool) { |stmts| stmts.first }
+      assert_instance_of Prism::IfNode, node
+    end
 
     eof_spaced_src = "1 if x"
     eof_spaced_mutations = generator.generate("lib/eof_spaced.rb", eof_spaced_src)
     assert_equal ["true", "false"], eof_spaced_mutations.map(&:replacement)
     assert_equal ["1 if true", "1 if false"], eof_spaced_mutations.map { |m| m.apply(eof_spaced_src) }
+    eof_spaced_mutations.zip([Prism::TrueNode, Prism::FalseNode]).each do |m, expected_bool|
+      node = assert_conditional_ast(m.apply(eof_spaced_src), expected_bool) { |stmts| stmts.first }
+      assert_instance_of Prism::IfNode, node
+      assert_instance_of expected_bool, node.predicate
+    end
 
     spaced_then_src = "if (x) then 1 end"
     spaced_then_mutations = generator.generate("lib/spaced_then.rb", spaced_then_src)
     assert_equal ["true", "false"], spaced_then_mutations.map(&:replacement)
     assert_equal ["if true then 1 end", "if false then 1 end"], spaced_then_mutations.map { |m| m.apply(spaced_then_src) }
+    spaced_then_mutations.zip([Prism::TrueNode, Prism::FalseNode]).each do |m, expected_bool|
+      node = assert_conditional_ast(m.apply(spaced_then_src), expected_bool) { |stmts| stmts.first }
+      assert_instance_of Prism::IfNode, node
+      refute_nil node.then_keyword_loc
+      assert_instance_of expected_bool, node.predicate
+    end
 
     semicolon_src = "if (x); 1; end"
     semicolon_mutations = generator.generate("lib/semicolon.rb", semicolon_src)
     assert_equal ["true", "false"], semicolon_mutations.map(&:replacement)
     assert_equal ["if true; 1; end", "if false; 1; end"], semicolon_mutations.map { |m| m.apply(semicolon_src) }
+    semicolon_mutations.zip([Prism::TrueNode, Prism::FalseNode]).each do |m, expected_bool|
+      node = assert_conditional_ast(m.apply(semicolon_src), expected_bool) { |stmts| stmts.first }
+      assert_instance_of Prism::IfNode, node
+      assert_instance_of expected_bool, node.predicate
+    end
+
+    preceding_question_src = "def f; a ?foo ? 1 : 2 : 3; end"
+    preceding_question_mutations = generator.generate("lib/preceding_q.rb", preceding_question_src).select { |m| m.original == "foo" }
+    assert_equal ["true", "false"], preceding_question_mutations.map(&:replacement)
+    assert_equal [
+      "def f; a ?true ? 1 : 2 : 3; end",
+      "def f; a ?false ? 1 : 2 : 3; end"
+    ], preceding_question_mutations.map { |m| m.apply(preceding_question_src) }
+    preceding_question_mutations.zip([Prism::TrueNode, Prism::FalseNode]).each do |m, expected_bool|
+      node = assert_conditional_ast(m.apply(preceding_question_src), expected_bool) do |stmts|
+        outer = stmts.first.body.body.first
+        assert_instance_of Prism::IfNode, outer
+        outer.statements.body.first
+      end
+      assert_instance_of Prism::IfNode, node
+      assert_instance_of expected_bool, node.predicate
+    end
   end
 
-  # SUSPECTED_BUG: Conditional currently only checks before_loc on if/unless keywords and after_loc on ternary `?`.
-  # Adjacent tokens without whitespace (`then`, modifier trailing keywords `end`/`else`/`if`/`rescue`, and ternary
-  # leading keywords `return`/`and`/`when`) are not wrapped in parentheses, causing syntax-error drops or silent
-  # misparses (e.g., `truethen`, `trueelse`, `returntrue` CallNodes).
-  # Expected behavior: wrap in `(true)` / `(false)` whenever the byte immediately before predicate matches
-  # `[A-Za-z0-9_]` or immediately after matches `[A-Za-z0-9_?]`, preserving the intended IfNode/UnlessNode AST.
-  def test_conditional_mutator_adjacent_token_wrapping_suspected_bug
+  def test_conditional_mutator_wraps_spaceless_then_and_preserves_ast
     generator = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::Conditional.new])
 
-    dropped_cases = [
-      "if (x)then 1 end",
-      "unless (x)then 1 end",
-      "if (true)then 1 end",
-      "unless (false)then 1 end",
-      "def f; 1 if (x)end",
-      "def f; 1 unless (x)end",
-      "case v; when(x) ? 1 : 2; end"
+    then_cases = [
+      ["if (x)then 1 end", "(x)", ["(true)", "(false)"], [Prism::TrueNode, Prism::FalseNode], Prism::IfNode],
+      ["if \"a\"then 1 end", "\"a\"", ["(true)", "(false)"], [Prism::TrueNode, Prism::FalseNode], Prism::IfNode],
+      ["if 1then 2 end", "1", ["(true)", "(false)"], [Prism::TrueNode, Prism::FalseNode], Prism::IfNode],
+      ["unless (x)then 1 end", "(x)", ["(true)", "(false)"], [Prism::TrueNode, Prism::FalseNode], Prism::UnlessNode],
+      ["if (x)then\n  1\nend", "(x)", ["(true)", "(false)"], [Prism::TrueNode, Prism::FalseNode], Prism::IfNode],
+      ["unless (x)then\n  1\nend", "(x)", ["(true)", "(false)"], [Prism::TrueNode, Prism::FalseNode], Prism::UnlessNode],
+      ["if (x)then; 1; end", "(x)", ["(true)", "(false)"], [Prism::TrueNode, Prism::FalseNode], Prism::IfNode],
+      ["if (x)then 1; end", "(x)", ["(true)", "(false)"], [Prism::TrueNode, Prism::FalseNode], Prism::IfNode],
+      ["if (true)then 1 end", "(true)", ["(false)"], [Prism::FalseNode], Prism::IfNode],
+      ["if (true)then\n  1\nend", "(true)", ["(false)"], [Prism::FalseNode], Prism::IfNode],
+      ["unless (false)then 1 end", "(false)", ["(true)"], [Prism::TrueNode], Prism::UnlessNode]
     ]
-    dropped_cases.each do |src|
-      assert_equal [], generator.generate("lib/dropped.rb", src), "Expected current drop for #{src.inspect}"
+    then_cases.each do |src, orig, expected_repls, expected_bools, expected_node_class|
+      mutations = generator.generate("lib/then.rb", src)
+      assert_equal expected_repls, mutations.map(&:replacement), "Unexpected replacements for #{src.inspect}"
+      assert_equal Array.new(expected_repls.size, orig), mutations.map(&:original)
+      mutations.zip(expected_bools).each do |m, expected_bool|
+        node = assert_conditional_ast(m.apply(src), expected_bool) { |stmts| stmts.first }
+        assert_instance_of expected_node_class, node
+        refute_nil node.then_keyword_loc, "Expected then_keyword_loc for #{m.apply(src).inspect}"
+        assert_equal 1, node.statements.body.size
+        assert_instance_of Prism::IntegerNode, node.statements.body.first
+      end
     end
 
-    elsif_one_line = "if a\n  1\nelsif (x)then 2 end"
-    elsif_one_line_mutations = generator.generate("lib/elsif_one_line.rb", elsif_one_line)
-    assert_equal ["a", "a"], elsif_one_line_mutations.map(&:original)
+    ["if a\n  1\nelsif (x)then 2 end", "if a\n  1\nelsif (x)then\n  2\nend"].each do |src|
+      mutations = generator.generate("lib/elsif.rb", src).select { |m| m.original == "(x)" }
+      assert_equal ["(true)", "(false)"], mutations.map(&:replacement), "Unexpected replacements for #{src.inspect}"
+      mutations.zip([Prism::TrueNode, Prism::FalseNode]).each do |m, expected_bool|
+        node = assert_conditional_ast(m.apply(src), expected_bool) { |stmts| stmts.first.subsequent }
+        assert_instance_of Prism::IfNode, node
+        refute_nil node.then_keyword_loc
+        assert_instance_of Prism::IntegerNode, node.statements.body.first
+      end
+    end
+  end
 
-    misparsed_cases = {
-      "if (x)then\n  1\nend" => ["if truethen\n  1\nend", "if falsethen\n  1\nend"],
-      "unless (x)then\n  1\nend" => ["unless truethen\n  1\nend", "unless falsethen\n  1\nend"],
-      "if (x)then; 1; end" => ["if truethen; 1; end", "if falsethen; 1; end"],
-      "if (x)then 1; end" => ["if truethen 1; end", "if falsethen 1; end"],
-      "if (true)then\n  1\nend" => ["if falsethen\n  1\nend"],
-      "1 if (x)rescue 2" => ["1 if truerescue 2", "1 if falserescue 2"],
-      "1 unless (x)rescue 2" => ["1 unless truerescue 2", "1 unless falserescue 2"],
-      "def f(x); return(x) ? 1 : 2; end" => [
-        "def f(x); returntrue ? 1 : 2; end",
-        "def f(x); returnfalse ? 1 : 2; end"
-      ],
-      "a and(x) ? 1 : 2" => ["a andtrue ? 1 : 2", "a andfalse ? 1 : 2"]
-    }
-    misparsed_cases.each do |src, expected_applied|
-      mutations = generator.generate("lib/misparse.rb", src)
-      assert_equal expected_applied, mutations.map { |m| m.apply(src) }, "Unexpected current output for #{src.inspect}"
+  def test_conditional_mutator_wraps_adjacent_modifier_and_ternary_keywords_and_preserves_ast
+    generator = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::Conditional.new])
+
+    [
+      ["def f; 1 if (x)end", Prism::IfNode],
+      ["def f; 1 unless (x)end", Prism::UnlessNode]
+    ].each do |src, expected_node_class|
+      mutations = generator.generate("lib/mod_end.rb", src)
+      assert_equal ["(true)", "(false)"], mutations.map(&:replacement), "Unexpected replacements for #{src.inspect}"
+      mutations.zip([Prism::TrueNode, Prism::FalseNode]).each do |m, expected_bool|
+        node = assert_conditional_ast(m.apply(src), expected_bool) { |stmts| stmts.first.body.body.first }
+        assert_instance_of expected_node_class, node
+      end
     end
 
-    multi_node_misparses = {
-      "if a\n  1\nelsif (x)then\n  2\nend" => [
-        "if a\n  1\nelsif truethen\n  2\nend",
-        "if a\n  1\nelsif falsethen\n  2\nend"
-      ],
-      "if a; 1 if (x)else 2 end" => [
-        "if a; 1 if trueelse 2 end",
-        "if a; 1 if falseelse 2 end"
-      ],
-      "if a; 1 unless (x)else 2 end" => [
-        "if a; 1 unless trueelse 2 end",
-        "if a; 1 unless falseelse 2 end"
-      ],
-      "1 if (x)if y" => ["1 if trueif y", "1 if falseif y"],
-      "1 unless (x)if y" => ["1 unless trueif y", "1 unless falseif y"]
-    }
-    multi_node_misparses.each do |src, expected_applied|
-      target_mutations = generator.generate("lib/multi_misparse.rb", src).select { |m| m.original == "(x)" }
-      assert_equal expected_applied, target_mutations.map { |m| m.apply(src) }, "Unexpected current output for #{src.inspect}"
+    [
+      ["if a; 1 if (x)else 2 end", Prism::IfNode],
+      ["if a; 1 unless (x)else 2 end", Prism::UnlessNode]
+    ].each do |src, expected_node_class|
+      mutations = generator.generate("lib/mod_else.rb", src).select { |m| m.original == "(x)" }
+      assert_equal ["(true)", "(false)"], mutations.map(&:replacement), "Unexpected replacements for #{src.inspect}"
+      mutations.zip([Prism::TrueNode, Prism::FalseNode]).each do |m, expected_bool|
+        node = assert_conditional_ast(m.apply(src), expected_bool) do |stmts|
+          outer = stmts.first
+          assert_instance_of Prism::IfNode, outer
+          assert_instance_of Prism::ElseNode, outer.subsequent
+          outer.statements.body.first
+        end
+        assert_instance_of expected_node_class, node
+      end
+    end
+
+    [
+      ["1 if (x)if y", Prism::IfNode],
+      ["1 unless (x)if y", Prism::UnlessNode]
+    ].each do |src, expected_node_class|
+      mutations = generator.generate("lib/mod_if.rb", src).select { |m| m.original == "(x)" }
+      assert_equal ["(true)", "(false)"], mutations.map(&:replacement), "Unexpected replacements for #{src.inspect}"
+      mutations.zip([Prism::TrueNode, Prism::FalseNode]).each do |m, expected_bool|
+        node = assert_conditional_ast(m.apply(src), expected_bool) do |stmts|
+          outer = stmts.first
+          assert_instance_of Prism::IfNode, outer
+          assert_instance_of Prism::CallNode, outer.predicate
+          assert_equal :y, outer.predicate.name
+          outer.statements.body.first
+        end
+        assert_instance_of expected_node_class, node
+      end
+    end
+
+    [
+      ["1 if (x)rescue 2", Prism::IfNode],
+      ["1 unless (x)rescue 2", Prism::UnlessNode]
+    ].each do |src, expected_node_class|
+      mutations = generator.generate("lib/mod_rescue.rb", src)
+      assert_equal ["(true)", "(false)"], mutations.map(&:replacement), "Unexpected replacements for #{src.inspect}"
+      mutations.zip([Prism::TrueNode, Prism::FalseNode]).each do |m, expected_bool|
+        node = assert_conditional_ast(m.apply(src), expected_bool) do |stmts|
+          rescue_node = stmts.first
+          assert_instance_of Prism::RescueModifierNode, rescue_node
+          rescue_node.expression
+        end
+        assert_instance_of expected_node_class, node
+      end
+    end
+
+    return_src = "def f(x); return(x) ? 1 : 2; end"
+    return_mutations = generator.generate("lib/ternary_return.rb", return_src)
+    assert_equal ["(true)", "(false)"], return_mutations.map(&:replacement)
+    return_mutations.zip([Prism::TrueNode, Prism::FalseNode]).each do |m, expected_bool|
+      node = assert_conditional_ast(m.apply(return_src), expected_bool) do |stmts|
+        ret = stmts.first.body.body.first
+        assert_instance_of Prism::ReturnNode, ret
+        ret.arguments.arguments.first
+      end
+      assert_instance_of Prism::IfNode, node
+    end
+
+    and_src = "a and(x) ? 1 : 2"
+    and_mutations = generator.generate("lib/ternary_and.rb", and_src)
+    assert_equal ["(true)", "(false)"], and_mutations.map(&:replacement)
+    and_mutations.zip([Prism::TrueNode, Prism::FalseNode]).each do |m, expected_bool|
+      node = assert_conditional_ast(m.apply(and_src), expected_bool) do |stmts|
+        and_node = stmts.first
+        assert_instance_of Prism::AndNode, and_node
+        and_node.right
+      end
+      assert_instance_of Prism::IfNode, node
+    end
+
+    when_src = "case v; when(x) ? 1 : 2; end"
+    when_mutations = generator.generate("lib/ternary_when.rb", when_src)
+    assert_equal ["(true)", "(false)"], when_mutations.map(&:replacement)
+    when_mutations.zip([Prism::TrueNode, Prism::FalseNode]).each do |m, expected_bool|
+      node = assert_conditional_ast(m.apply(when_src), expected_bool) do |stmts|
+        case_node = stmts.first
+        assert_instance_of Prism::CaseNode, case_node
+        case_node.conditions.first.conditions.first
+      end
+      assert_instance_of Prism::IfNode, node
     end
   end
 
@@ -2085,5 +2216,25 @@ class TestMutators < Minitest::Test
       assert_equal Encoding::UTF_8, m.original.encoding
       assert_predicate m.original, :valid_encoding?
     end
+  end
+
+  private
+
+  def assert_conditional_ast(code, expected_bool_class)
+    parsed = Prism.parse(code, version: "current")
+    assert_predicate parsed, :success?, "Expected valid Ruby:\n#{code}"
+    node = yield(parsed.value.statements.body)
+    predicate = unwrap_parens(node.predicate)
+    assert_instance_of expected_bool_class, predicate, "Expected #{expected_bool_class} predicate in:\n#{code}"
+    node
+  end
+
+  def unwrap_parens(node)
+    while node.is_a?(Prism::ParenthesesNode)
+      assert_instance_of Prism::StatementsNode, node.body
+      assert_equal 1, node.body.body.size
+      node = node.body.body.first
+    end
+    node
   end
 end

@@ -108,17 +108,17 @@ module Rbymtnts
       include HeredocGuard
 
       NAME: String
+      PRECEDING_ADJACENT_BYTE: Regexp
+      FOLLOWING_ADJACENT_BYTE: Regexp
 
       def name: () -> String
       def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
 
       private
 
-      def candidates_for: (
-        Prism::Node predicate,
-        before_loc: Prism::Location?,
-        after_loc: Prism::Location?
-      ) -> Array[[Prism::Location, String]]
+      def candidates_for: (Prism::Node predicate) -> Array[[Prism::Location, String]]
+      def adjacent_before?: (Prism::Location loc) -> bool
+      def adjacent_after?: (Prism::Location loc) -> bool
       def boolean_literal_value: (Prism::Node node) -> bool?
     end
 

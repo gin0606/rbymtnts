@@ -8,6 +8,8 @@ module Rbymtnts
       include HeredocGuard
 
       NAME = "conditional"
+      PRECEDING_ADJACENT_BYTE = /\A[A-Za-z0-9_]\z/n
+      FOLLOWING_ADJACENT_BYTE = /\A[A-Za-z0-9_?]\z/n
 
       def name
         NAME
@@ -15,11 +17,8 @@ module Rbymtnts
 
       def mutate(node)
         case node
-        when Prism::IfNode
-          after_loc = node.if_keyword_loc.nil? ? node.then_keyword_loc : nil # rbymtnts:disable conditional -- true branch wraps adjacent then_keyword_loc on if/elsif; v1 only wraps ternary ?
-          candidates_for(node.predicate, before_loc: node.if_keyword_loc, after_loc: after_loc)
-        when Prism::UnlessNode
-          candidates_for(node.predicate, before_loc: node.keyword_loc, after_loc: nil)
+        when Prism::IfNode, Prism::UnlessNode
+          candidates_for(node.predicate)
         else
           []
         end
@@ -27,13 +26,11 @@ module Rbymtnts
 
       private
 
-      def candidates_for(predicate, before_loc:, after_loc:)
+      def candidates_for(predicate)
         return [] if contains_heredoc?(predicate)
 
         loc = predicate.location
-        adjacent_before = !before_loc.nil? && before_loc.end_offset == loc.start_offset
-        adjacent_after = !after_loc.nil? && after_loc.start_offset == loc.end_offset
-        wrap = adjacent_before || adjacent_after
+        wrap = adjacent_before?(loc) || adjacent_after?(loc)
         current_bool = boolean_literal_value(predicate)
 
         [true, false].filter_map do |target|
@@ -42,6 +39,18 @@ module Rbymtnts
           replacement = wrap ? "(#{target})" : target.to_s
           [loc, replacement]
         end
+      end
+
+      def adjacent_before?(loc)
+        return false if loc.start_offset == 0
+
+        prev_byte = loc.copy(start_offset: loc.start_offset - 1, length: 1).slice.b
+        PRECEDING_ADJACENT_BYTE.match?(prev_byte)
+      end
+
+      def adjacent_after?(loc)
+        next_byte = loc.copy(start_offset: loc.end_offset, length: 1).slice.b
+        FOLLOWING_ADJACENT_BYTE.match?(next_byte)
       end
 
       def boolean_literal_value(node)
