@@ -52,6 +52,7 @@ module Rbymtnts
     private
 
     def execute: (Config config) -> Integer
+    def emit_timeout_warning: (Integer timeout_count) -> void
     def build_reporter: (String format) -> _Reporter
     def parse_options: (Array[String] argv) -> Options
     def parse_jobs: (String value) -> Integer

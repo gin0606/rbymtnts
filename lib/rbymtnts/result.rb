@@ -66,7 +66,7 @@ module Rbymtnts
       survived = @results.count(&:survived?)
       timeout_count = @results.count(&:timeout?)
       total = @results.size
-      score = total.zero? ? 100.0 : (killed.to_f / total * 100.0).round(2).to_f
+      score = total.zero? ? 100.0 : ((killed + timeout_count).to_f / total * 100.0).round(2).to_f
 
       Summary.new(
         total: total,
@@ -83,7 +83,7 @@ module Rbymtnts
     end
 
     def passed?
-      unresolved_results.empty?
+      @results.none?(&:survived?)
     end
   end
 end

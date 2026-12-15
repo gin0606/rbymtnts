@@ -77,7 +77,20 @@ module Rbymtnts
 
       run_result = runner.run
       @stdout.write(reporter.format(run_result))
+      emit_timeout_warning(run_result.summary.timeout)
       run_result.passed? ? EXIT_OK : EXIT_UNRESOLVED
+    end
+
+    def emit_timeout_warning(timeout_count)
+      return if timeout_count.zero?
+
+      noun = (timeout_count == 1) ? "1 mutation timed out and was" : "#{timeout_count} mutations timed out and were"
+      @stderr.puts(
+        "Warning: #{noun} counted as detected. " \
+        "If unexpected, re-run with a higher --timeout to check for surviving mutations."
+      )
+    rescue IOError, SystemCallError
+      nil
     end
 
     def build_reporter(format)

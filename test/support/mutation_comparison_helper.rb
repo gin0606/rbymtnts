@@ -633,7 +633,7 @@ module MutationComparisonHelper
         "CLI summary mismatch: expected #{expected_summary.inspect}, got #{actual_summary.inspect}"
     end
 
-    expected_exit = (survived == 0 && timeout == 0) ? 0 : 1
+    expected_exit = (survived == 0) ? 0 : 1
     unless cli_exit_status == expected_exit
       raise ComparisonError,
         "CLI exit status mismatch: expected #{expected_exit}, got #{cli_exit_status.inspect}"

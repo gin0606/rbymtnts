@@ -47,7 +47,7 @@ class TestE2ECLI < Minitest::Test
     end
   end
 
-  def test_timeout_mutant_exits_1_and_respects_cli_timeout_override
+  def test_timeout_mutant_exits_0_with_warning_and_respects_cli_timeout_override
     Dir.mktmpdir do |dir|
       write_file(dir, "lib/looper.rb", <<~RUBY)
         class Looper
@@ -80,16 +80,148 @@ class TestE2ECLI < Minitest::Test
         timeout: 30
       YAML
 
-      stdout, stderr, status = run_cli(["--timeout", "2.0"], chdir: dir)
+      stdout, stderr, status = run_cli(["--timeout", "1.0"], chdir: dir)
 
-      assert_equal 1, status.exitstatus, "stderr: #{stderr}\nstdout: #{stdout}"
-      assert_progress_only_stderr(stderr, expected_total: 3, workers: 1)
+      assert_equal 0, status.exitstatus, "stderr: #{stderr}\nstdout: #{stdout}"
+      assert_progress_with_timeout_warning_stderr(stderr, expected_total: 3, workers: 1, expected_timeouts: 1)
       assert_includes stderr, "TIMEOUT"
       refute_includes stdout, "Running baseline"
+      refute_includes stdout, "Warning:"
       assert_includes stdout, "TIMEOUT [conditional] lib/looper.rb:3"
       assert_includes stdout, "  -    if flag"
       assert_includes stdout, "  +    if true"
-      assert_includes stdout, "Summary: total=3 killed=2 survived=0 timeout=1 ignored=0 score=66.67%"
+      assert_includes stdout, "Summary: total=3 killed=2 survived=0 timeout=1 ignored=0 score=100.00%"
+
+      json_out, json_err, json_status = run_cli(["--timeout", "1.0", "--format", "json"], chdir: dir)
+      assert_equal 0, json_status.exitstatus, "stderr: #{json_err}\nstdout: #{json_out}"
+      assert_progress_with_timeout_warning_stderr(json_err, expected_total: 3, workers: 1, expected_timeouts: 1)
+      refute_includes json_out, "Warning:"
+      parsed = JSON.parse(json_out)
+      assert_equal(
+        {"total" => 3, "killed" => 2, "survived" => 0, "timeout" => 1, "ignored" => 0, "score" => 100.0},
+        parsed["summary"]
+      )
+      assert_equal %w[killed timeout killed], parsed["mutations"].map { |m| m["status"] }
+    end
+  end
+
+  def test_mixed_killed_survived_and_timeout_exits_1_with_66_67_score_and_warning
+    Dir.mktmpdir do |dir|
+      write_file(dir, "lib/tri.rb", <<~RUBY)
+        class Tri
+          def self.run(flag, delay)
+            if flag
+              sleep delay
+              :waited
+            else
+              :skipped
+            end
+          end
+        end
+      RUBY
+      write_file(dir, "test/tri_test.rb", <<~RUBY)
+        require "minitest/autorun"
+        require "tri"
+
+        class TriTest < Minitest::Test
+          def test_skipped
+            assert_equal :skipped, Tri.run(false, 4.0)
+          end
+        end
+      RUBY
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        test_command: "#{RbConfig.ruby} -Ilib:test test/tri_test.rb"
+      YAML
+
+      # 3 mutations: method_body -> killed, conditional true -> timeout, conditional false -> survived
+      stdout, stderr, status = run_cli(["--timeout", "1.0"], chdir: dir)
+      assert_equal 1, status.exitstatus, "stderr: #{stderr}\nstdout: #{stdout}"
+      assert_progress_with_timeout_warning_stderr(stderr, expected_total: 3, workers: 1, expected_timeouts: 1)
+      refute_includes stdout, "Warning:"
+      assert_includes stdout, "TIMEOUT [conditional] lib/tri.rb:3"
+      assert_includes stdout, "  +    if true"
+      assert_includes stdout, "SURVIVED [conditional] lib/tri.rb:3"
+      assert_includes stdout, "  +    if false"
+      assert_includes stdout, "Summary: total=3 killed=1 survived=1 timeout=1 ignored=0 score=66.67%"
+
+      json_out, json_err, json_status = run_cli(["--timeout", "1.0", "--format", "json"], chdir: dir)
+      assert_equal 1, json_status.exitstatus, "stderr: #{json_err}\nstdout: #{json_out}"
+      assert_progress_with_timeout_warning_stderr(json_err, expected_total: 3, workers: 1, expected_timeouts: 1)
+      refute_includes json_out, "Warning:"
+      parsed = JSON.parse(json_out)
+      assert_equal(
+        {"total" => 3, "killed" => 1, "survived" => 1, "timeout" => 1, "ignored" => 0, "score" => 66.67},
+        parsed["summary"]
+      )
+      assert_equal %w[killed timeout survived], parsed["mutations"].map { |m| m["status"] }
+    end
+  end
+
+  def test_all_timeout_mutants_exit_0_with_100_score_and_plural_warning
+    Dir.mktmpdir do |dir|
+      write_file(dir, "lib/fast.rb", <<~RUBY)
+        class Fast
+          def self.enabled?
+            true
+          end
+        end
+      RUBY
+      write_file(dir, "test/fast_test.rb", <<~RUBY)
+        require "minitest/autorun"
+        require "fast"
+
+        class FastTest < Minitest::Test
+          def test_enabled
+            sleep 4.0 unless Fast.enabled? == true
+            assert true
+          end
+        end
+      RUBY
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        test_command: "#{RbConfig.ruby} -Ilib:test test/fast_test.rb"
+      YAML
+
+      # 2 mutations: method_body -> nil (timeout), boolean -> false (timeout)
+      stdout, stderr, status = run_cli(["--timeout", "1.0"], chdir: dir)
+      assert_equal 0, status.exitstatus, "stderr: #{stderr}\nstdout: #{stdout}"
+      assert_progress_with_timeout_warning_stderr(stderr, expected_total: 2, workers: 1, expected_timeouts: 2)
+      refute_includes stdout, "Warning:"
+      assert_includes stdout, "TIMEOUT [method_body] lib/fast.rb:3"
+      assert_includes stdout, "TIMEOUT [boolean] lib/fast.rb:3"
+      assert_includes stdout, "Summary: total=2 killed=0 survived=0 timeout=2 ignored=0 score=100.00%"
+
+      json_out, json_err, json_status = run_cli(["--timeout", "1.0", "--format", "json"], chdir: dir)
+      assert_equal 0, json_status.exitstatus, "stderr: #{json_err}\nstdout: #{json_out}"
+      assert_progress_with_timeout_warning_stderr(json_err, expected_total: 2, workers: 1, expected_timeouts: 2)
+      refute_includes json_out, "Warning:"
+      parsed = JSON.parse(json_out)
+      assert_equal(
+        {"total" => 2, "killed" => 0, "survived" => 0, "timeout" => 2, "ignored" => 0, "score" => 100.0},
+        parsed["summary"]
+      )
+      assert_equal %w[timeout timeout], parsed["mutations"].map { |m| m["status"] }
+    end
+  end
+
+  def test_zero_active_mutations_exits_0_with_100_score_and_no_warning
+    Dir.mktmpdir do |dir|
+      write_file(dir, "lib/noop.rb", "def noop\n  nil\nend\n")
+      write_file(dir, ".rbymtnts.yml", "test_command: \"#{RbConfig.ruby} -e 'exit 0'\"\n")
+
+      stdout, stderr, status = run_cli([], chdir: dir)
+      assert_equal 0, status.exitstatus, "stderr: #{stderr}\nstdout: #{stdout}"
+      assert_equal "", stderr
+      assert_equal "Summary: total=0 killed=0 survived=0 timeout=0 ignored=0 score=100.00%\n", stdout
+
+      json_out, json_err, json_status = run_cli(["--format", "json"], chdir: dir)
+      assert_equal 0, json_status.exitstatus, "stderr: #{json_err}\nstdout: #{json_out}"
+      assert_equal "", json_err
+      parsed = JSON.parse(json_out)
+      assert_equal(
+        {"total" => 0, "killed" => 0, "survived" => 0, "timeout" => 0, "ignored" => 0, "score" => 100.0},
+        parsed["summary"]
+      )
+      assert_equal [], parsed["mutations"]
     end
   end
 
@@ -100,6 +232,20 @@ class TestE2ECLI < Minitest::Test
       assert_equal 2, status.exitstatus
       assert_equal "", stdout
       assert_match(/Baseline test command failed/, stderr)
+      refute_includes stderr, "Warning:"
+    end
+
+    Dir.mktmpdir do |dir|
+      write_file(dir, "lib/sample.rb", "def flag\n  true\nend\n")
+      stdout, stderr, status = run_cli(
+        ["--test-command", "#{RbConfig.ruby} -e 'sleep 4.0'", "--timeout", "0.5"],
+        chdir: dir
+      )
+
+      assert_equal 2, status.exitstatus
+      assert_equal "", stdout
+      assert_match(/Baseline test command failed \(timed out after 0\.5s\)/, stderr)
+      refute_includes stderr, "Warning:"
     end
   end
 
@@ -948,11 +1094,12 @@ class TestE2ECLI < Minitest::Test
       # Full run with --format json: 2 killed, 2 survived (untested), 1 timeout (if flag -> if true), 2 ignored
       stdout, stderr, status = run_cli(["--timeout", "1.5", "--format", "json"], chdir: dir)
       assert_equal 1, status.exitstatus, "stderr: #{stderr}\nstdout: #{stdout}"
-      assert_progress_only_stderr(stderr, expected_total: 5, workers: 1)
+      assert_progress_with_timeout_warning_stderr(stderr, expected_total: 5, workers: 1, expected_timeouts: 1)
+      refute_includes stdout, "Warning:"
 
       parsed = JSON.parse(stdout)
       assert_equal(
-        {"total" => 5, "killed" => 2, "survived" => 2, "timeout" => 1, "ignored" => 2, "score" => 40.0},
+        {"total" => 5, "killed" => 2, "survived" => 2, "timeout" => 1, "ignored" => 2, "score" => 60.0},
         parsed["summary"]
       )
       assert_in_delta 1.5, parsed["timeout_seconds"], 0.001
@@ -1713,6 +1860,22 @@ class TestE2ECLI < Minitest::Test
   def assert_progress_only_stderr(stderr, expected_total:, workers:)
     lines = stderr.lines.map(&:chomp)
     assert_equal 2 + expected_total, lines.size, "Unexpected stderr lines:\n#{stderr}"
+    assert_progress_lines(lines, expected_total: expected_total, workers: workers)
+  end
+
+  def assert_progress_with_timeout_warning_stderr(stderr, expected_total:, workers:, expected_timeouts:)
+    lines = stderr.lines.map(&:chomp)
+    assert_equal 3 + expected_total, lines.size, "Unexpected stderr lines:\n#{stderr}"
+    assert_progress_lines(lines[0...(2 + expected_total)], expected_total: expected_total, workers: workers)
+    expected_noun = (expected_timeouts == 1) ? "1 mutation timed out and was" : "#{expected_timeouts} mutations timed out and were"
+    assert_equal(
+      "Warning: #{expected_noun} counted as detected. " \
+      "If unexpected, re-run with a higher --timeout to check for surviving mutations.",
+      lines.last
+    )
+  end
+
+  def assert_progress_lines(lines, expected_total:, workers:)
     assert_equal "Running baseline...", lines[0]
     worker_label = (workers == 1) ? "1 worker" : "#{workers} workers"
     mutation_label = (expected_total == 1) ? "1 mutation" : "#{expected_total} mutations"

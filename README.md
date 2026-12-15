@@ -79,7 +79,7 @@ bundle exec rbymtnts -j 4 --timeout 15
 ```
 
 - **`stdout`** receives the final mutation report (`text` or `json`) or `--list` output.
-- **`stderr`** receives real-time progress logs (baseline timing, per-mutant status) and error messages. `--list` does not emit progress logs.
+- **`stderr`** receives real-time progress logs (baseline timing, per-mutant status), warnings (such as when mutations time out), and error messages. `--list` does not emit progress logs.
 
 ## CLI Options
 
@@ -106,11 +106,19 @@ Positional `[PATH ...]` arguments accept files, directories (searched recursivel
 
 | Code | Meaning |
 | --- | --- |
-| `0` | All active mutations were killed (`0` survived, `0` timed out), no active mutations were generated, or `--list` / `--version` / `--help` succeeded. |
-| `1` | One or more mutations survived or timed out. |
-| `2` | Execution error (invalid CLI arguments or configuration, missing `test_command`, invalid comment directive, baseline test failure, or Git error). |
+| `0` | All active mutations were detected (`0` survived; both `killed` and `timeout` count as detected), no active mutations were generated, or `--list` / `--version` / `--help` succeeded. |
+| `1` | One or more mutations survived. |
+| `2` | Execution error (invalid CLI arguments or configuration, missing `test_command`, invalid comment directive, baseline test failure or timeout, or Git error). |
 
 On `SIGINT` or `SIGTERM`, `rbymtnts` terminates active worker process groups, removes temporary workspaces, and exits with `128 + signal_number` (e.g. `130` for `SIGINT`, `143` for `SIGTERM`).
+
+### Score & Timeouts
+
+Mutation score (in both `text` and `json` output) is `(killed + timeout) / total * 100`, rounded to 2 decimal places (`100.00%` when `total == 0`). `ignored` mutations are excluded from `total` and the score. Individual `timeout` results and counts remain separate from `killed` in `text` diffs, summaries, and `json` entries.
+
+Mutant timeouts count as detected because mutations such as infinite loops prevent the test suite from completing normally. Because exceeding the time limit cannot distinguish an infinite loop from a slow test run, a slow mutation that would otherwise survive can be miscounted as detected. Whenever one or more mutations time out, `rbymtnts` prints a warning to `stderr` so you can re-run with a higher `--timeout` (or `timeout` in `.rbymtnts.yml`) to verify whether those mutations survive. Baseline timeouts still fail with exit code `2`.
+
+Counting timeouts as detected does not shorten wait time when a mutation loops until the timeout. If a known infinite-loop mutation slows down runs, you can optionally exclude it with a [comment directive](#ignoring-mutations-with-comments) (e.g. `# rbymtnts:disable numeric_literal -- infinite loop on 0 step`); note that excluded mutations are counted under `ignored` and removed from mutation testing altogether.
 
 ## Configuration (`.rbymtnts.yml`)
 

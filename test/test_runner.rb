@@ -429,7 +429,7 @@ class TestRunner < Minitest::Test
       assert_equal 1, summary.survived
       assert_equal 1, summary.timeout
       assert_equal 0, summary.ignored
-      assert_in_delta 50.0, summary.score, 0.01
+      assert_in_delta 75.0, summary.score, 0.01
 
       report = Rbymtnts::Reporter::Text.new.format(run_result)
       expected_report = <<~TEXT
@@ -441,10 +441,41 @@ class TestRunner < Minitest::Test
           -    true
           +    false
 
-        Summary: total=4 killed=2 survived=1 timeout=1 ignored=0 score=50.00%
+        Summary: total=4 killed=2 survived=1 timeout=1 ignored=0 score=75.00%
       TEXT
       assert_equal expected_report, report
     end
+  end
+
+  def test_run_result_counts_timeout_as_detected_while_preserving_unresolved_details
+    mutation = Rbymtnts::Generator.new.generate("lib/a.rb", "def f\n  true\nend\n").first
+    killed = Rbymtnts::MutationResult.new(mutation: mutation, status: :killed, duration: 0.1)
+    survived = Rbymtnts::MutationResult.new(mutation: mutation, status: :survived, duration: 0.1)
+    timeout = Rbymtnts::MutationResult.new(mutation: mutation, status: :timeout, duration: 1.0)
+
+    # 2 killed + 1 timeout -> passed, 100%, timeout remains in unresolved_results for text output
+    killed_and_timeout = Rbymtnts::RunResult.new(results: [killed, killed, timeout], ignored_count: 2)
+    assert_predicate killed_and_timeout, :passed?
+    assert_equal 1, killed_and_timeout.unresolved_results.size
+    assert_predicate killed_and_timeout.unresolved_results.first, :timeout?
+    assert_equal 3, killed_and_timeout.summary.total
+    assert_equal 2, killed_and_timeout.summary.killed
+    assert_equal 0, killed_and_timeout.summary.survived
+    assert_equal 1, killed_and_timeout.summary.timeout
+    assert_equal 2, killed_and_timeout.summary.ignored
+    assert_in_delta 100.0, killed_and_timeout.summary.score, 0.001
+
+    # 1 killed + 1 survived + 1 timeout -> failed, 66.67%
+    mixed = Rbymtnts::RunResult.new(results: [killed, survived, timeout])
+    refute_predicate mixed, :passed?
+    assert_equal 2, mixed.unresolved_results.size
+    assert_in_delta 66.67, mixed.summary.score, 0.001
+
+    # All timeout -> passed, 100%
+    all_timeout = Rbymtnts::RunResult.new(results: [timeout, timeout])
+    assert_predicate all_timeout, :passed?
+    assert_equal 2, all_timeout.unresolved_results.size
+    assert_in_delta 100.0, all_timeout.summary.score, 0.001
   end
 
   def test_propagates_io_error_during_mutant_execution
@@ -1578,7 +1609,7 @@ class TestRunner < Minitest::Test
           "survived" => 1,
           "timeout" => 1,
           "ignored" => 1,
-          "score" => 33.33
+          "score" => 66.67
         },
         run_json["summary"]
       )

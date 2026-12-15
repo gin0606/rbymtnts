@@ -379,6 +379,27 @@ class TestMutationComparisonHelper < Minitest::Test
     end
     assert_includes err_timeout.message, 'manual="timeout", cli="killed"'
 
+    # Timeout without survived expects exit status 0
+    matched_timeout = verify_cli_run_matches(
+      original_sources: originals,
+      expected_mutations: [expected_const],
+      manual_results_by_key: manual_timeout,
+      run_json: {"summary" => {"total" => 1, "killed" => 0, "survived" => 0, "timeout" => 1}, "mutations" => [base_entry.merge("status" => "timeout")]},
+      cli_exit_status: 0
+    )
+    assert_equal %w[timeout], matched_timeout.map(&:status)
+
+    err_timeout_exit = assert_raises(MutationComparisonHelper::ComparisonError) do
+      verify_cli_run_matches(
+        original_sources: originals,
+        expected_mutations: [expected_const],
+        manual_results_by_key: manual_timeout,
+        run_json: {"summary" => {"total" => 1, "killed" => 0, "survived" => 0, "timeout" => 1}, "mutations" => [base_entry.merge("status" => "timeout")]},
+        cli_exit_status: 1
+      )
+    end
+    assert_includes err_timeout_exit.message, "CLI exit status mismatch: expected 0, got 1"
+
     err_invalid_status = assert_raises(MutationComparisonHelper::ComparisonError) do
       verify_cli_run_matches(
         original_sources: originals,

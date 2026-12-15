@@ -316,10 +316,13 @@ class TestE2EMutationComparison < Minitest::Test
     assert_equal "killed", report.status_for(expected_require)
     assert_equal "killed", report.status_for(expected_extend)
     assert_equal true, match.manual_result.timed_out
-    assert_equal 1, report.cli_exit_status
+    assert_equal 0, report.cli_exit_status
     assert_equal 1, report.run_json.dig("summary", "timeout")
     assert_equal 2, report.run_json.dig("summary", "killed")
     assert_equal 0, report.run_json.dig("summary", "survived")
+    assert_in_delta 100.0, report.run_json.dig("summary", "score"), 0.001
+    assert_includes report.cli_stderr, "Warning: 1 mutation timed out and was counted as detected."
+    assert_includes report.cli_stderr, "--timeout"
   end
 
   def test_baseline_failure_is_distinguished_from_killed_and_preserves_original_files
