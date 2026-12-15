@@ -199,7 +199,7 @@ class TestMutators < Minitest::Test
 
   def test_default_mutators_include_all_default_categories
     assert_equal(
-      %w[boolean conditional logical comparison arithmetic method_body method_call safe_navigation numeric_literal string_literal],
+      %w[boolean conditional logical comparison arithmetic method_body method_call safe_navigation numeric_literal string_literal superclass_removal mixin_removal declaration_removal attr_accessor],
       Rbymtnts::Generator.default_mutators.map(&:name)
     )
     refute_includes Rbymtnts::Generator.default_mutators.map(&:name), "alias_swap"
@@ -1076,7 +1076,7 @@ class TestMutators < Minitest::Test
     assert_equal ["false"], crlf[0].after_lines
   end
 
-  def test_characterizes_split_display_lines_trailing_empty_line_and_suspected_bug_on_empty_lf_line
+  def test_split_display_lines_preserves_trailing_and_empty_lines_across_lf_and_crlf
     trailing_newline_mutator = Object.new
     def trailing_newline_mutator.name
       "trailing_newline"
@@ -1102,14 +1102,10 @@ class TestMutators < Minitest::Test
       []
     end
 
-    # SUSPECTED_BUG: When an entire unindented LF line is replaced with "", String#split("\n", -1)
-    # returns [] instead of [""], unlike CRLF which yields [""] after chomp("\r").
-    # Expected behavior: after_lines should be [""] for both LF and CRLF so the blank replacement
-    # line is represented consistently in diffs and source reconstruction.
     lf_cleared = Rbymtnts::Generator.new(mutators: [clear_line_mutator]).generate("lib/lf.rb", "class A\ntrue\nend\n")
     assert_equal 1, lf_cleared.size
     assert_equal ["true"], lf_cleared[0].before_lines
-    assert_equal [], lf_cleared[0].after_lines
+    assert_equal [""], lf_cleared[0].after_lines
 
     crlf_cleared = Rbymtnts::Generator.new(mutators: [clear_line_mutator]).generate("lib/crlf_clear.rb", "class A\r\ntrue\r\nend\r\n")
     assert_equal 1, crlf_cleared.size
@@ -1510,5 +1506,488 @@ class TestMutators < Minitest::Test
     bin_mutations = generator.generate("lib/bin_data.rb", bin_source)
     assert_equal %w[string_literal], bin_mutations.map(&:mutator)
     assert_equal "# encoding: binary\nDATA_BYTES = \"\"\n".b, bin_mutations.first.apply(bin_source)
+  end
+
+  def test_superclass_removal_mutator_removes_superclass_across_forms_and_skips_non_targets
+    source = <<~RUBY
+      class Child < Base
+        def own; :ok; end
+      end
+
+      class Compact < Base; end
+      class CompactWithBody < Base; def own; :ok; end; end
+      class Tight<Base;end
+      class ::Ns::Sub < ::Root::Base # keep comment
+      end
+      class Dynamic < Struct.new(:a, :b)
+        def c; a; end
+      end
+      class Multiline <
+        Base
+        def own; :ok; end
+      end
+      class ExplicitObject < Object
+      end
+
+      class NoSuper
+      end
+      module PlainModule
+      end
+      class << self
+      end
+      DynamicClass = Class.new(Base)
+      class HeredocSuper < const_get(<<~NAME.strip)
+        Base
+      NAME
+      end
+      class InterpHeredocSuper < const_get(<<~NAME.strip)
+        \#{prefix}Base
+      NAME
+      end
+      class BacktickHeredocSuper < const_get(<<~`CMD`.strip)
+        Base
+      CMD
+      end
+      class InterpBacktickHeredocSuper < const_get(<<~`CMD`.strip)
+        \#{prefix}Base
+      CMD
+      end
+    RUBY
+
+    generator = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::SuperclassRemoval.new])
+    mutations = generator.generate("lib/hierarchy.rb", source)
+
+    assert_equal 8, mutations.size
+    assert mutations.all? { |m| m.mutator == "superclass_removal" }
+    assert mutations.all? { |m| m.replacement == "" }
+
+    applied = mutations.map { |m| m.apply(source) }
+    assert_includes applied, source.sub("class Child < Base", "class Child")
+    assert_includes applied, source.sub("class Compact < Base; end", "class Compact; end")
+    assert_includes applied, source.sub("class CompactWithBody < Base; def own; :ok; end; end", "class CompactWithBody; def own; :ok; end; end")
+    assert_includes applied, source.sub("class Tight<Base;end", "class Tight;end")
+    assert_includes applied, source.sub("class ::Ns::Sub < ::Root::Base # keep comment", "class ::Ns::Sub # keep comment")
+    assert_includes applied, source.sub("class Dynamic < Struct.new(:a, :b)", "class Dynamic")
+    assert_includes applied, source.sub("class Multiline <\n  Base", "class Multiline")
+    assert_includes applied, source.sub("class ExplicitObject < Object", "class ExplicitObject")
+
+    multiline = mutations.find { |m| m.original.include?("\n") }
+    refute_nil multiline
+    assert_equal 13, multiline.start_line
+    assert_equal 14, multiline.end_line
+    assert_equal ["class Multiline <", "  Base"], multiline.before_lines
+    assert_equal ["class Multiline"], multiline.after_lines
+
+    applied.each do |code|
+      assert Prism.parse(code, version: "current").success?, "Expected valid Ruby:\n#{code}"
+    end
+
+    # Direct non-ClassNode call returns []
+    int_node = Prism.parse("1", version: "current").value.statements.body.first
+    assert_equal [], Rbymtnts::Mutators::SuperclassRemoval.new.mutate(int_node)
+  end
+
+  def test_mixin_removal_mutator_targets_independent_class_and_module_declarations_only
+    source = <<~RUBY
+      include TopLevelMixin
+
+      class Service
+        include Auditable
+        extend ClassHelpers, Trackable
+        prepend(Instrumentation)
+        include(*EXTRA_MODS)
+        include Module.new { def dyn; 1; end }
+        include A; extend B # keep comment
+      include Unindented
+        include(
+          MultiA,
+          MultiB
+        )
+
+        # Excluded forms inside class body
+        self.include SelfRecv
+        other.extend OtherRecv
+        other.prepend OtherRecv
+        include
+        extend()
+        prepend(&blk)
+        include WithBlock do
+        end
+        x = include Assigned
+        include Conditional if true
+        include UnlessMod unless false
+        include Rescued rescue nil
+        include(Chained).tap {}
+        (include Parenthesized)
+        private include Wrapped
+        include const_get(<<~MOD.strip)
+          HeredocMod
+        MOD
+        include const_get(<<~MOD.strip)
+          \#{prefix}InterpMod
+        MOD
+        include const_get(<<~`CMD`.strip)
+          BacktickMod
+        CMD
+        include const_get(<<~`CMD`.strip)
+          \#{prefix}InterpBacktickMod
+        CMD
+        include = 1
+        self.include = 2
+
+        def inside_method
+          include MethodCall
+          extend MethodCall
+          prepend MethodCall
+          class << self
+            include ScopedSingletonMixin
+          end
+        end
+
+        Class.new do
+          include InsideBlock
+        end
+      end
+
+      module Feature
+        extend self
+        include ModA
+      rescue LoadError
+        include ModFallback1
+      rescue StandardError
+        include ModFallback2
+      else
+        extend ModElse
+      ensure
+        prepend ModEnsure
+      end
+
+      class EmptyBeforeRescue
+      rescue StandardError
+        include OnlyInRescue
+      end
+
+      class EmptyRescueBody
+        include BeforeEmptyRescue
+      rescue StandardError
+      else
+      ensure
+      end
+
+      class Compact; include InlineMixin; end
+      class CompactNoSemi; prepend InlinePrepend end
+      class << self
+        extend RootSingletonExt
+      end
+    RUBY
+
+    generator = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::MixinRemoval.new])
+    mutations = generator.generate("lib/service.rb", source)
+
+    assert mutations.all? { |m| m.mutator == "mixin_removal" }
+    assert mutations.all? { |m| m.replacement == "" }
+
+    expected_originals = [
+      "include Auditable",
+      "extend ClassHelpers, Trackable",
+      "prepend(Instrumentation)",
+      "include(*EXTRA_MODS)",
+      "include Module.new { def dyn; 1; end }",
+      "include A",
+      "extend B",
+      "include Unindented",
+      "include(\n    MultiA,\n    MultiB\n  )",
+      "include ScopedSingletonMixin",
+      "extend self",
+      "include ModA",
+      "include ModFallback1",
+      "include ModFallback2",
+      "extend ModElse",
+      "prepend ModEnsure",
+      "include OnlyInRescue",
+      "include BeforeEmptyRescue",
+      "include InlineMixin",
+      "prepend InlinePrepend",
+      "extend RootSingletonExt"
+    ]
+    assert_equal expected_originals, mutations.map(&:original)
+
+    scoped = mutations.find { |m| m.original == "include ScopedSingletonMixin" }
+    assert_equal "Service#inside_method", scoped.method_scope
+
+    unindented = mutations.find { |m| m.original == "include Unindented" }
+    assert_equal ["include Unindented"], unindented.before_lines
+    assert_equal [""], unindented.after_lines
+
+    applied = mutations.map { |m| m.apply(source) }
+    assert_includes applied, source.sub("include A; extend B # keep comment", "; extend B # keep comment")
+    assert_includes applied, source.sub("include A; extend B # keep comment", "include A;  # keep comment")
+    assert_includes applied, source.sub("class Compact; include InlineMixin; end", "class Compact; ; end")
+    assert_includes applied, source.sub("class CompactNoSemi; prepend InlinePrepend end", "class CompactNoSemi;  end")
+
+    applied.each do |code|
+      assert Prism.parse(code, version: "current").success?, "Expected valid Ruby:\n#{code}"
+    end
+  end
+
+  def test_declaration_removal_mutator_targets_independent_alias_method_and_delegate_only
+    source = <<~RUBY
+      alias_method :top_a, :top_b
+      delegate :top, to: :other
+
+      class Account
+        alias_method :full_name, :name
+        alias_method("display_name", "name")
+        alias_method(*ALIAS_PAIR)
+        delegate :email, to: :profile
+        delegate :city,
+          :zip,
+          to: :address,
+          prefix: true
+        delegate :a, to: :x; alias_method :b, :c # keep comment
+      delegate :unindented, to: :target
+        delegate(*%w[first second], to: :target)
+
+        # Excluded forms
+        alias legacy_alias name
+        self.alias_method :s_a, :s_b
+        obj.delegate :d_a, to: :x
+        alias_method
+        delegate()
+        delegate :blocked, to: :x do
+        end
+        delegate :blk_arg, to: :x, &blk
+        res = alias_method :assigned, :name
+        delegate :cond, to: :x if true
+        private alias_method :priv_a, :name
+        delegate :heredoc_del, to: <<~TARGET.strip
+          profile
+        TARGET
+        delegate :xstr_del, to: <<~`CMD`.strip
+          profile
+        CMD
+
+        def helper
+          alias_method :in_def, :other
+          delegate :in_def, to: :x
+        end
+
+        items.each do
+          delegate :in_block, to: :x
+        end
+      end
+
+      module Delegating
+        delegate :ping, to: :client
+      rescue StandardError
+        alias_method :fallback, :default
+      end
+
+      class << self
+        alias_method :build, :new
+      end
+    RUBY
+
+    generator = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::DeclarationRemoval.new])
+    mutations = generator.generate("lib/account.rb", source)
+
+    assert mutations.all? { |m| m.mutator == "declaration_removal" }
+    assert mutations.all? { |m| m.replacement == "" }
+
+    expected_originals = [
+      "alias_method :full_name, :name",
+      'alias_method("display_name", "name")',
+      "alias_method(*ALIAS_PAIR)",
+      "delegate :email, to: :profile",
+      "delegate :city,\n    :zip,\n    to: :address,\n    prefix: true",
+      "delegate :a, to: :x",
+      "alias_method :b, :c",
+      "delegate :unindented, to: :target",
+      "delegate(*%w[first second], to: :target)",
+      "delegate :ping, to: :client",
+      "alias_method :fallback, :default",
+      "alias_method :build, :new"
+    ]
+    assert_equal expected_originals, mutations.map(&:original)
+
+    multiline = mutations.find { |m| m.original.start_with?("delegate :city") }
+    assert_equal 9, multiline.start_line
+    assert_equal 12, multiline.end_line
+
+    mutations.each do |m|
+      mutated = m.apply(source)
+      assert Prism.parse(mutated, version: "current").success?, "Expected valid Ruby:\n#{mutated}"
+    end
+  end
+
+  def test_attr_accessor_mutator_removes_all_three_and_swaps_attr_accessor_to_reader_and_writer
+    source = <<~RUBY
+      attr_accessor :top_level
+
+      class Record
+        attr_reader :id, :code
+        attr_writer :secret
+        attr_accessor :title, :body
+        attr_accessor(:status)
+        attr_accessor "label"
+        attr_accessor(
+          :multi_a,
+          :multi_b
+        )
+        attr_reader :x; attr_writer :y # keep comment
+      attr_reader :unindented
+        attr_reader("part_" "name")
+        attr_accessor(*%w[alpha beta])
+        attr_accessor <<~ATTR_NAME.strip
+          from_heredoc
+        ATTR_NAME
+        attr_accessor <<~`CMD`.strip
+          \#{prefix}from_xstr_heredoc
+        CMD
+        attr_reader <<~READER_NAME.strip
+          heredoc_reader
+        READER_NAME
+
+        # Excluded forms
+        attr :legacy
+        attr :legacy_rw, true
+        self.attr_accessor :self_recv
+        obj.attr_reader :obj_recv
+        attr_reader
+        attr_writer()
+        attr_accessor(&blk)
+        attr_accessor :with_blk do
+        end
+        private attr_reader :priv_read
+        private attr_accessor :priv_acc
+        x = attr_accessor :assigned
+        attr_writer :cond if true
+
+        def helper
+          attr_reader :in_def
+          attr_writer :in_def
+          attr_accessor :in_def
+        end
+
+        Class.new do
+          attr_accessor :in_block
+        end
+      end
+
+      module HasAttrs
+        attr_reader :mod_attr
+      ensure
+        attr_accessor :ensured_attr
+      end
+
+      class << self
+        attr_writer :config
+      end
+    RUBY
+
+    generator = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::AttrAccessor.new])
+    mutations = generator.generate("lib/record.rb", source)
+
+    assert mutations.all? { |m| m.mutator == "attr_accessor" }
+
+    expected_pairs = [
+      ["attr_reader :id, :code", ""],
+      ["attr_writer :secret", ""],
+      ["attr_accessor :title, :body", ""],
+      ["attr_accessor", "attr_reader"],
+      ["attr_accessor", "attr_writer"],
+      ["attr_accessor(:status)", ""],
+      ["attr_accessor", "attr_reader"],
+      ["attr_accessor", "attr_writer"],
+      ['attr_accessor "label"', ""],
+      ["attr_accessor", "attr_reader"],
+      ["attr_accessor", "attr_writer"],
+      ["attr_accessor(\n    :multi_a,\n    :multi_b\n  )", ""],
+      ["attr_accessor", "attr_reader"],
+      ["attr_accessor", "attr_writer"],
+      ["attr_reader :x", ""],
+      ["attr_writer :y", ""],
+      ["attr_reader :unindented", ""],
+      ['attr_reader("part_" "name")', ""],
+      ["attr_accessor(*%w[alpha beta])", ""],
+      ["attr_accessor", "attr_reader"],
+      ["attr_accessor", "attr_writer"],
+      # Heredoc attr_accessor skips removal, keeps reader/writer swaps
+      ["attr_accessor", "attr_reader"],
+      ["attr_accessor", "attr_writer"],
+      ["attr_accessor", "attr_reader"],
+      ["attr_accessor", "attr_writer"],
+      ["attr_reader :mod_attr", ""],
+      ["attr_accessor :ensured_attr", ""],
+      ["attr_accessor", "attr_reader"],
+      ["attr_accessor", "attr_writer"],
+      ["attr_writer :config", ""]
+    ]
+    assert_equal expected_pairs, mutations.map { |m| [m.original, m.replacement] }
+
+    applied = mutations.map { |m| m.apply(source) }
+    assert_includes applied, source.sub("attr_accessor :title, :body", "")
+    assert_includes applied, source.sub("attr_accessor :title, :body", "attr_reader :title, :body")
+    assert_includes applied, source.sub("attr_accessor :title, :body", "attr_writer :title, :body")
+    assert_includes applied, source.sub("attr_accessor(:status)", "attr_reader(:status)")
+    assert_includes applied, source.sub("attr_accessor(:status)", "attr_writer(:status)")
+    assert_includes applied, source.sub("attr_accessor <<~ATTR_NAME.strip", "attr_reader <<~ATTR_NAME.strip")
+    assert_includes applied, source.sub("attr_accessor <<~ATTR_NAME.strip", "attr_writer <<~ATTR_NAME.strip")
+    assert_includes applied, source.sub("attr_reader :x; attr_writer :y # keep comment", "; attr_writer :y # keep comment")
+    assert_includes applied, source.sub("attr_reader :x; attr_writer :y # keep comment", "attr_reader :x;  # keep comment")
+
+    applied.each do |code|
+      assert Prism.parse(code, version: "current").success?, "Expected valid Ruby:\n#{code}"
+    end
+  end
+
+  def test_declaration_mutators_preserve_multibyte_and_non_utf8_encodings
+    euc_source = <<~RUBY.encode("EUC-JP")
+      # encoding: euc-jp
+      class Child子クラス < Base親クラス
+        include Mod共通機能
+        alias_method :別名, :元名
+        attr_accessor :名前
+      end
+    RUBY
+
+    sjis_source = <<~RUBY.encode("Shift_JIS")
+      # encoding: shift_jis
+      class Child子クラス < Base親クラス
+        extend Mod拡張機能
+        delegate :参照, to: :委譲先
+        attr_reader :項目
+      end
+    RUBY
+
+    generator = Rbymtnts::Generator.new(
+      mutators: Rbymtnts::Mutators.build(%w[superclass_removal mixin_removal declaration_removal attr_accessor])
+    )
+
+    euc_mutations = generator.generate("lib/euc_decl.rb", euc_source)
+    assert_equal %w[superclass_removal mixin_removal declaration_removal attr_accessor attr_accessor attr_accessor],
+      euc_mutations.map(&:mutator)
+    euc_mutations.each do |m|
+      mutated = m.apply(euc_source.b)
+      assert Prism.parse(mutated, version: "current").success?
+      assert_equal Encoding::UTF_8, m.original.encoding
+      assert_predicate m.original, :valid_encoding?
+    end
+    assert_equal euc_source.sub(" < Base親クラス".encode("EUC-JP"), "".encode("EUC-JP")).b,
+      euc_mutations[0].apply(euc_source.b)
+    assert_equal euc_source.sub("attr_accessor :名前".encode("EUC-JP"), "attr_reader :名前".encode("EUC-JP")).b,
+      euc_mutations[4].apply(euc_source.b)
+    assert_equal euc_source.sub("attr_accessor :名前".encode("EUC-JP"), "attr_writer :名前".encode("EUC-JP")).b,
+      euc_mutations[5].apply(euc_source.b)
+
+    sjis_mutations = generator.generate("lib/sjis_decl.rb", sjis_source)
+    assert_equal %w[superclass_removal mixin_removal declaration_removal attr_accessor],
+      sjis_mutations.map(&:mutator)
+    sjis_mutations.each do |m|
+      mutated = m.apply(sjis_source.b)
+      assert Prism.parse(mutated, version: "current").success?
+      assert_equal Encoding::UTF_8, m.original.encoding
+      assert_predicate m.original, :valid_encoding?
+    end
   end
 end

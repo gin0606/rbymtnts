@@ -78,6 +78,18 @@ module Rbymtnts
       ) -> Array[[Prism::Location, String]]
     end
 
+    module ClassDeclaration
+      private
+
+      def class_body_declarations: (Prism::Node node, Array[Symbol] names) -> Array[Prism::CallNode]
+      def extract_body_statements: (Prism::Node? body) -> Array[Prism::Node]
+      def collect_begin_statements: (Prism::BeginNode begin_node) -> Array[Prism::Node]
+      def declaration_call?: (Prism::CallNode node, Array[Symbol] names) -> bool
+      def contains_heredoc?: (Prism::Node root) -> bool
+      def heredoc_node?: (Prism::Node node) -> bool
+      def mutate_declaration_removals: (Prism::Node node, Array[Symbol] names) -> Array[[Prism::Location, String]]
+    end
+
     class Boolean
       NAME: String
 
@@ -186,6 +198,46 @@ module Rbymtnts
 
     class StringLiteral
       NAME: String
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+    end
+
+    class SuperclassRemoval
+      include ClassDeclaration
+
+      NAME: String
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+    end
+
+    class MixinRemoval
+      include ClassDeclaration
+
+      NAME: String
+      TARGET_NAMES: Array[Symbol]
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+    end
+
+    class DeclarationRemoval
+      include ClassDeclaration
+
+      NAME: String
+      TARGET_NAMES: Array[Symbol]
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+    end
+
+    class AttrAccessor
+      include ClassDeclaration
+
+      NAME: String
+      TARGET_NAMES: Array[Symbol]
+      ACCESSOR_REPLACEMENTS: Array[String]
 
       def name: () -> String
       def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]

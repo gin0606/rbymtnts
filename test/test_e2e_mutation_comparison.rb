@@ -46,13 +46,19 @@ class TestE2EMutationComparison < Minitest::Test
       expected_source: original_policy.sub('require "declarative_config"', 'require ""'),
       label: 'declaration_arg string_literal "declarative_config" -> ""'
     )
+    expected_extend = expected_mutation(
+      file_path: "lib/policy.rb",
+      mutator: "mixin_removal",
+      expected_source: original_policy.sub("extend DeclarativeConfig", ""),
+      label: "declaration_arg mixin_removal extend DeclarativeConfig -> removed"
+    )
     expected_boolean = expected_mutation(
       file_path: "lib/policy.rb",
       mutator: "boolean",
       expected_file: fixture_expected("declaration_arg", "boolean_strict_mode_false.rb"),
       label: "declaration_arg boolean true -> false"
     )
-    expected = [expected_require, expected_boolean]
+    expected = [expected_require, expected_extend, expected_boolean]
 
     killed_report = compare_cli_with_manual(
       project_dir: project_dir,
@@ -60,6 +66,7 @@ class TestE2EMutationComparison < Minitest::Test
       test_command: "#{RbConfig.ruby} -Ilib:support checks/detecting.rb"
     )
     assert_equal "killed", killed_report.status_for(expected_require)
+    assert_equal "killed", killed_report.status_for(expected_extend)
     assert_equal "killed", killed_report.status_for(expected_boolean)
     assert_equal 0, killed_report.cli_exit_status
 
@@ -69,6 +76,7 @@ class TestE2EMutationComparison < Minitest::Test
       test_command: "#{RbConfig.ruby} -Ilib:support checks/non_detecting.rb"
     )
     assert_equal "killed", survived_report.status_for(expected_require)
+    assert_equal "killed", survived_report.status_for(expected_extend)
     assert_equal "survived", survived_report.status_for(expected_boolean)
     assert_equal 1, survived_report.cli_exit_status
   end
@@ -82,6 +90,12 @@ class TestE2EMutationComparison < Minitest::Test
       expected_source: original_ext.sub('require "extension_registry"', 'require ""'),
       label: 'block_method string_literal "extension_registry" -> ""'
     )
+    expected_extend = expected_mutation(
+      file_path: "lib/collection_extensions.rb",
+      mutator: "mixin_removal",
+      expected_source: original_ext.sub("extend ExtensionRegistry", ""),
+      label: "block_method mixin_removal extend ExtensionRegistry -> removed"
+    )
     expected_boolean = expected_mutation(
       file_path: "lib/collection_extensions.rb",
       mutator: "boolean",
@@ -94,7 +108,7 @@ class TestE2EMutationComparison < Minitest::Test
       expected_file: fixture_expected("block_method", "method_body_active_nil.rb"),
       label: "block_method method_body true -> nil"
     )
-    expected = [expected_require, expected_boolean, expected_body]
+    expected = [expected_require, expected_extend, expected_boolean, expected_body]
 
     killed_report = compare_cli_with_manual(
       project_dir: project_dir,
@@ -102,6 +116,7 @@ class TestE2EMutationComparison < Minitest::Test
       test_command: "#{RbConfig.ruby} -Ilib:support checks/detecting.rb"
     )
     assert_equal "killed", killed_report.status_for(expected_require)
+    assert_equal "killed", killed_report.status_for(expected_extend)
     assert_equal "killed", killed_report.status_for(expected_boolean)
     assert_equal "killed", killed_report.status_for(expected_body)
     assert_equal 0, killed_report.cli_exit_status
@@ -112,6 +127,7 @@ class TestE2EMutationComparison < Minitest::Test
       test_command: "#{RbConfig.ruby} -Ilib:support checks/non_detecting.rb"
     )
     assert_equal "killed", mixed_report.status_for(expected_require)
+    assert_equal "killed", mixed_report.status_for(expected_extend)
     assert_equal "survived", mixed_report.status_for(expected_boolean)
     assert_equal "killed", mixed_report.status_for(expected_body)
     assert_equal 1, mixed_report.cli_exit_status
@@ -126,6 +142,12 @@ class TestE2EMutationComparison < Minitest::Test
       expected_source: original_ext.sub('require "extension_registry"', 'require ""'),
       label: 'block_method string_literal "extension_registry" -> ""'
     )
+    expected_extend = expected_mutation(
+      file_path: "lib/collection_extensions.rb",
+      mutator: "mixin_removal",
+      expected_source: original_ext.sub("extend ExtensionRegistry", ""),
+      label: "block_method mixin_removal extend ExtensionRegistry -> removed"
+    )
     expected_boolean = expected_mutation(
       file_path: "lib/collection_extensions.rb",
       mutator: "boolean",
@@ -139,7 +161,7 @@ class TestE2EMutationComparison < Minitest::Test
       label: "block_method method_body true -> nil"
     )
     test_command = "#{RbConfig.ruby} -Ilib:support checks/non_detecting.rb"
-    expected = [expected_require, expected_boolean, expected_body]
+    expected = [expected_require, expected_extend, expected_boolean, expected_body]
 
     sequential = compare_cli_with_manual(
       project_dir: project_dir,
@@ -155,9 +177,11 @@ class TestE2EMutationComparison < Minitest::Test
     )
 
     assert_equal "killed", sequential.status_for(expected_require)
+    assert_equal "killed", sequential.status_for(expected_extend)
     assert_equal "survived", sequential.status_for(expected_boolean)
     assert_equal "killed", sequential.status_for(expected_body)
     assert_equal sequential.status_for(expected_require), parallel.status_for(expected_require)
+    assert_equal sequential.status_for(expected_extend), parallel.status_for(expected_extend)
     assert_equal sequential.status_for(expected_boolean), parallel.status_for(expected_boolean)
     assert_equal sequential.status_for(expected_body), parallel.status_for(expected_body)
   end
@@ -214,8 +238,9 @@ class TestE2EMutationComparison < Minitest::Test
         test_command: "#{RbConfig.ruby} -Ilib:support checks/detecting.rb"
       )
     end
-    assert_includes err_extra.message, "unexpected CLI (2)"
+    assert_includes err_extra.message, "unexpected CLI (3)"
     assert_includes err_extra.message, "[string_literal]"
+    assert_includes err_extra.message, "[mixin_removal]"
     assert_includes err_extra.message, "[method_body]"
   end
 
@@ -228,6 +253,12 @@ class TestE2EMutationComparison < Minitest::Test
       expected_source: original_boot.sub('require "boot_support"', 'require ""'),
       label: 'load_failure string_literal "boot_support" -> ""'
     )
+    expected_extend = expected_mutation(
+      file_path: "lib/boot_config.rb",
+      mutator: "mixin_removal",
+      expected_source: original_boot.sub("extend BootSupport", ""),
+      label: "load_failure mixin_removal extend BootSupport -> removed"
+    )
     expected_boolean = expected_mutation(
       file_path: "lib/boot_config.rb",
       mutator: "boolean",
@@ -237,7 +268,7 @@ class TestE2EMutationComparison < Minitest::Test
 
     report = compare_cli_with_manual(
       project_dir: project_dir,
-      expected_mutations: [expected_require, expected_boolean],
+      expected_mutations: [expected_require, expected_extend, expected_boolean],
       test_command: "#{RbConfig.ruby} -Ilib:support checks/check.rb"
     )
 
@@ -245,6 +276,7 @@ class TestE2EMutationComparison < Minitest::Test
     match = report.match_for(expected_boolean)
     assert_equal "killed", match.status
     assert_equal "killed", report.status_for(expected_require)
+    assert_equal "killed", report.status_for(expected_extend)
     assert_equal 0, report.cli_exit_status
     refute_includes match.manual_result.stdout, "BOOT_CHECK_BODY_REACHED"
     assert_includes match.manual_result.stderr, "LoadError"
@@ -259,6 +291,12 @@ class TestE2EMutationComparison < Minitest::Test
       expected_source: original_wait.sub('require "wait_support"', 'require ""'),
       label: 'timeout string_literal "wait_support" -> ""'
     )
+    expected_extend = expected_mutation(
+      file_path: "lib/wait_config.rb",
+      mutator: "mixin_removal",
+      expected_source: original_wait.sub("extend WaitSupport", ""),
+      label: "timeout mixin_removal extend WaitSupport -> removed"
+    )
     expected_boolean = expected_mutation(
       file_path: "lib/wait_config.rb",
       mutator: "boolean",
@@ -268,7 +306,7 @@ class TestE2EMutationComparison < Minitest::Test
 
     report = compare_cli_with_manual(
       project_dir: project_dir,
-      expected_mutations: [expected_require, expected_boolean],
+      expected_mutations: [expected_require, expected_extend, expected_boolean],
       test_command: "#{RbConfig.ruby} -Ilib:support checks/check.rb",
       timeout: 1.5
     )
@@ -276,10 +314,11 @@ class TestE2EMutationComparison < Minitest::Test
     match = report.match_for(expected_boolean)
     assert_equal "timeout", match.status
     assert_equal "killed", report.status_for(expected_require)
+    assert_equal "killed", report.status_for(expected_extend)
     assert_equal true, match.manual_result.timed_out
     assert_equal 1, report.cli_exit_status
     assert_equal 1, report.run_json.dig("summary", "timeout")
-    assert_equal 1, report.run_json.dig("summary", "killed")
+    assert_equal 2, report.run_json.dig("summary", "killed")
     assert_equal 0, report.run_json.dig("summary", "survived")
   end
 
@@ -927,6 +966,250 @@ class TestE2EMutationComparison < Minitest::Test
       )
       expected.each { |m| assert_equal "survived", survived_report.status_for(m) }
       assert_equal 1, survived_report.cli_exit_status
+    end
+  end
+
+  def test_superclass_mixin_declaration_and_attr_accessor_mutators_match_manual_execution
+    support_source = <<~RUBY
+      class BaseModel
+        def inherited_marker
+          :from_base
+        end
+      end
+
+      module Auditable
+        def audited_tag
+          :audited
+        end
+      end
+
+      module ClassMeta
+        def meta_kind
+          :document
+        end
+      end
+
+      module Wrapper
+        def label
+          :"wrapped_\#{super}"
+        end
+      end
+
+      module SimpleDelegate
+        def delegate(*methods, to:)
+          methods.each do |method_name|
+            define_method(method_name) { send(to).send(method_name) }
+          end
+        end
+      end
+    RUBY
+
+    original_source = <<~RUBY
+      require "decl_support"
+
+      class Document < BaseModel
+        include Auditable
+        extend ClassMeta
+        extend SimpleDelegate
+        prepend Wrapper
+
+        attr_reader :id
+        attr_writer :secret
+        attr_accessor :title
+
+        def label
+          :doc
+        end
+
+        alias_method :headline, :label
+        delegate :author,
+          to: :metadata
+
+        # Non-target calls must emit zero declaration mutations
+        private attr_reader :hidden
+        alias legacy_label label
+        attr :legacy_attr
+
+        def initialize(id:, title:, metadata:)
+          @id = id
+          @title = title
+          @metadata = metadata
+          @hidden = :internal
+        end
+
+        def metadata
+          @metadata
+        end
+
+        def secret_value
+          @secret
+        end
+
+        def call_like_names
+          include(:noop)
+          delegate(:noop)
+          attr_accessor(:noop)
+        end
+
+        private
+
+        def include(_arg)
+          :local_include
+        end
+
+        def delegate(_arg)
+          :local_delegate
+        end
+
+        def attr_accessor(_arg)
+          :local_attr
+        end
+      end
+
+      class CompactDoc < BaseModel; def own; :compact; end; end
+    RUBY
+
+    full_detecting = <<~RUBY
+      require "document"
+
+      meta = Struct.new(:author).new(:alice)
+      doc = Document.new(id: :d1, title: :init, metadata: meta)
+
+      abort("superclass") unless Document < BaseModel && doc.inherited_marker == :from_base
+      abort("compact superclass") unless CompactDoc < BaseModel && CompactDoc.new.inherited_marker == :from_base && CompactDoc.new.own == :compact
+      abort("include") unless doc.audited_tag == :audited
+      abort("extend") unless Document.meta_kind == :document
+      abort("prepend") unless doc.label == :wrapped_doc
+      abort("attr_reader") unless doc.id == :d1
+      doc.secret = :top
+      abort("attr_writer") unless doc.secret_value == :top
+      abort("attr_accessor read") unless doc.title == :init
+      doc.title = :updated
+      abort("attr_accessor write") unless doc.title == :updated
+      abort("alias_method") unless doc.headline == :wrapped_doc
+      abort("delegate") unless doc.author == :alice
+    RUBY
+
+    # Checks reader of :title only (does not call title=); leaves attr_accessor -> attr_reader survived
+    # while killing attr_accessor removal and attr_accessor -> attr_writer.
+    # Also omits superclass, include, extend(ClassMeta), prepend, attr_reader, attr_writer, alias_method checks.
+    reader_only_check = <<~RUBY
+      require "document"
+
+      meta = Struct.new(:author).new(:alice)
+      doc = Document.new(id: :d1, title: :init, metadata: meta)
+
+      abort("title read") unless doc.title == :init
+      abort("delegate") unless doc.author == :alice
+      abort("compact own") unless CompactDoc.new.own == :compact
+    RUBY
+
+    # Checks writer of :title only (does not call doc.title); leaves attr_accessor -> attr_writer survived
+    # while killing attr_accessor removal and attr_accessor -> attr_reader.
+    writer_only_check = <<~RUBY
+      require "document"
+
+      meta = Struct.new(:author).new(:alice)
+      doc = Document.new(id: :d1, title: :init, metadata: meta)
+
+      doc.title = :updated
+      abort("title ivar") unless doc.instance_variable_get(:@title) == :updated
+      abort("delegate") unless doc.author == :alice
+      abort("compact own") unless CompactDoc.new.own == :compact
+    RUBY
+
+    with_inline_project(
+      "support/decl_support.rb" => support_source,
+      "lib/document.rb" => original_source,
+      "checks/full_detecting.rb" => full_detecting,
+      "checks/reader_only.rb" => reader_only_check,
+      "checks/writer_only.rb" => writer_only_check
+    ) do |project_dir|
+      mut = lambda do |mutator, from, to, label|
+        expected_mutation(
+          file_path: "lib/document.rb",
+          mutator: mutator,
+          expected_source: original_source.sub(from, to),
+          label: label
+        )
+      end
+
+      super_doc = mut.call("superclass_removal", "class Document < BaseModel", "class Document", "Document < BaseModel removed")
+      super_compact = mut.call("superclass_removal", "class CompactDoc < BaseModel; def own", "class CompactDoc; def own", "CompactDoc < BaseModel removed")
+      mix_include = mut.call("mixin_removal", "include Auditable", "", "include Auditable removed")
+      mix_extend_meta = mut.call("mixin_removal", "extend ClassMeta", "", "extend ClassMeta removed")
+      mix_extend_del = mut.call("mixin_removal", "extend SimpleDelegate", "", "extend SimpleDelegate removed")
+      mix_prepend = mut.call("mixin_removal", "prepend Wrapper", "", "prepend Wrapper removed")
+      decl_alias = mut.call("declaration_removal", "alias_method :headline, :label", "", "alias_method removed")
+      decl_delegate = mut.call("declaration_removal", "delegate :author,\n    to: :metadata", "", "delegate removed")
+      attr_reader_del = mut.call("attr_accessor", "attr_reader :id", "", "attr_reader removed")
+      attr_writer_del = mut.call("attr_accessor", "attr_writer :secret", "", "attr_writer removed")
+      attr_acc_del = mut.call("attr_accessor", "attr_accessor :title", "", "attr_accessor removed")
+      attr_acc_reader = mut.call("attr_accessor", "attr_accessor :title", "attr_reader :title", "attr_accessor -> attr_reader")
+      attr_acc_writer = mut.call("attr_accessor", "attr_accessor :title", "attr_writer :title", "attr_accessor -> attr_writer")
+
+      expected = [
+        super_doc,
+        super_compact,
+        mix_include,
+        mix_extend_meta,
+        mix_extend_del,
+        mix_prepend,
+        decl_alias,
+        decl_delegate,
+        attr_reader_del,
+        attr_writer_del,
+        attr_acc_del,
+        attr_acc_reader,
+        attr_acc_writer
+      ]
+
+      config_yaml = <<~YAML
+        disabled_mutators:
+          - method_body
+          - string_literal
+      YAML
+
+      full_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: expected,
+        test_command: "#{RbConfig.ruby} -Ilib:support checks/full_detecting.rb",
+        config_yaml: config_yaml
+      )
+      expected.each { |m| assert_equal "killed", full_report.status_for(m) }
+      assert_equal 0, full_report.cli_exit_status
+
+      reader_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: expected,
+        test_command: "#{RbConfig.ruby} -Ilib:support checks/reader_only.rb",
+        config_yaml: config_yaml
+      )
+      assert_equal "survived", reader_report.status_for(super_doc)
+      assert_equal "survived", reader_report.status_for(super_compact)
+      assert_equal "survived", reader_report.status_for(mix_include)
+      assert_equal "survived", reader_report.status_for(mix_extend_meta)
+      assert_equal "killed", reader_report.status_for(mix_extend_del)
+      assert_equal "survived", reader_report.status_for(mix_prepend)
+      assert_equal "survived", reader_report.status_for(decl_alias)
+      assert_equal "killed", reader_report.status_for(decl_delegate)
+      assert_equal "survived", reader_report.status_for(attr_reader_del)
+      assert_equal "survived", reader_report.status_for(attr_writer_del)
+      assert_equal "killed", reader_report.status_for(attr_acc_del)
+      assert_equal "survived", reader_report.status_for(attr_acc_reader)
+      assert_equal "killed", reader_report.status_for(attr_acc_writer)
+      assert_equal 1, reader_report.cli_exit_status
+
+      writer_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: expected,
+        test_command: "#{RbConfig.ruby} -Ilib:support checks/writer_only.rb",
+        config_yaml: config_yaml
+      )
+      assert_equal "killed", writer_report.status_for(attr_acc_del)
+      assert_equal "killed", writer_report.status_for(attr_acc_reader)
+      assert_equal "survived", writer_report.status_for(attr_acc_writer)
+      assert_equal 1, writer_report.cli_exit_status
     end
   end
 

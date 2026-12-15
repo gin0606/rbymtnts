@@ -199,6 +199,35 @@ class TestCommentDirectives < Minitest::Test
     refute directives.disabled?(9, "string_literal")
   end
 
+  def test_directives_ignore_declaration_mutators_inline_next_line_and_block
+    source = <<~RUBY
+      class Child < Base # rbymtnts:disable superclass_removal -- required hierarchy
+        # rbymtnts:disable-next-line mixin_removal
+        include Auditable
+        extend Trackable
+        # rbymtnts:disable declaration_removal, attr_accessor
+        alias_method :full_name, :name
+        delegate :email,
+          to: :profile
+        attr_accessor :title
+        # rbymtnts:enable declaration_removal, attr_accessor
+        attr_reader :code
+      end
+    RUBY
+
+    directives = Rbymtnts::CommentDirectives.parse(source, file_path: "lib/child.rb")
+    generator = Rbymtnts::Generator.new(
+      mutators: Rbymtnts::Mutators.build(%w[superclass_removal mixin_removal declaration_removal attr_accessor])
+    )
+    active, ignored_count = generator.generate_filtered("lib/child.rb", source) { |m| directives.ignored?(m) }
+
+    assert_equal 2, active.size
+    assert_equal ["mixin_removal", "attr_accessor"], active.map(&:mutator)
+    assert_equal ["extend Trackable", "attr_reader :code"], active.map(&:original)
+    # Ignored: superclass_removal(1) + include(1) + alias_method(1) + delegate(1) + attr_accessor(3) = 7
+    assert_equal 7, ignored_count
+  end
+
   def test_multibyte_inline_vs_standalone_distinction_bom_crlf_and_non_utf8
     source = <<~RUBY
       "あいうえお" # rbymtnts:disable

@@ -12,7 +12,11 @@ module Rbymtnts
       MethodCall::NAME => MethodCall,
       SafeNavigation::NAME => SafeNavigation,
       NumericLiteral::NAME => NumericLiteral,
-      StringLiteral::NAME => StringLiteral
+      StringLiteral::NAME => StringLiteral,
+      SuperclassRemoval::NAME => SuperclassRemoval,
+      MixinRemoval::NAME => MixinRemoval,
+      DeclarationRemoval::NAME => DeclarationRemoval,
+      AttrAccessor::NAME => AttrAccessor
     }.freeze
 
     OPTIONAL_REGISTRY = {

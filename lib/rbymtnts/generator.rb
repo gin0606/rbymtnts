@@ -128,7 +128,10 @@ module Rbymtnts
     end
 
     def split_display_lines(chunk, source_encoding)
-      decode_chunk(chunk, source_encoding).split("\n", -1).map { |line| line.chomp("\r") }
+      decoded = decode_chunk(chunk, source_encoding)
+      return [""] if decoded.empty?
+
+      decoded.split("\n", -1).map { |line| line.chomp("\r") }
     end
 
     def decode_chunk(chunk, source_encoding)
