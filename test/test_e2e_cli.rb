@@ -2141,6 +2141,155 @@ class TestE2ECLI < Minitest::Test
     end
   end
 
+  def test_visibility_removal_config_directives_diff_mode_and_unselected_by_default
+    with_clean_git_env do
+      Dir.mktmpdir do |dir|
+        init_git_repo(dir)
+
+        write_file(dir, "lib/account.rb", <<~RUBY)
+          class Account
+            def self.build; new; end
+            private_class_method :build
+
+            def balance; :balance; end
+            def pin; :pin; end
+            private :balance, :pin
+          end
+        RUBY
+        write_file(dir, "lib/legacy/vault.rb", <<~RUBY)
+          class Vault
+            private
+            def secret; :secret; end
+          end
+        RUBY
+        write_file(dir, "test/account_test.rb", <<~RUBY)
+          require "minitest/autorun"
+          require "account"
+          require "legacy/vault"
+
+          class AccountTest < Minitest::Test
+            def test_visibility
+              refute Account.respond_to?(:build)
+              account = Account.send(:build)
+              refute account.respond_to?(:balance)
+              assert_equal :balance, account.send(:balance)
+              assert_equal :pin, account.send(:pin)
+              assert_equal :secret, Vault.new.send(:secret)
+            end
+          end
+        RUBY
+        test_cmd = "#{RbConfig.ruby} -Ilib:test test/account_test.rb"
+        write_file(dir, ".rbymtnts.yml", <<~YAML)
+          test_command: "#{test_cmd}"
+          disabled_mutators:
+            - method_body
+        YAML
+        run_git!(dir, "add", ".")
+        run_git!(dir, "commit", "-m", "initial")
+
+        # 1. Default config: visibility_removal is neither generated nor counted in ignored (method_body only)
+        def_out, def_err, def_status = run_cli(["--list"], chdir: dir)
+        assert_equal 0, def_status.exitstatus, "stderr: #{def_err}"
+        refute_includes def_out, "[visibility_removal]"
+        assert_includes def_out, "Total: 0 mutations (ignored: 4)"
+
+        # 2. enabled_mutators + path ignore rule: text and JSON list
+        write_file(dir, ".rbymtnts.yml", <<~YAML)
+          test_command: "#{test_cmd}"
+          enabled_mutators:
+            - visibility_removal
+          disabled_mutators:
+            - method_body
+          ignore:
+            - path: lib/legacy
+              mutators:
+                - visibility_removal
+        YAML
+        list_out, list_err, list_status = run_cli(["--list"], chdir: dir)
+        assert_equal 0, list_status.exitstatus, "stderr: #{list_err}"
+        assert_equal "", list_err
+        assert_includes list_out, "lib/account.rb:3 [visibility_removal] private_class_method :build -> "
+        assert_includes list_out, "lib/account.rb:7 [visibility_removal] :balance, -> "
+        assert_includes list_out, "lib/account.rb:7 [visibility_removal] , :pin -> "
+        refute_includes list_out, "lib/legacy/vault.rb"
+        # Ignored: method_body(4) + visibility_removal in lib/legacy(1) = 5
+        assert_includes list_out, "Total: 3 mutations (ignored: 5)"
+
+        json_out, json_err, json_status = run_cli(["--list", "--format", "json"], chdir: dir)
+        assert_equal 0, json_status.exitstatus, "stderr: #{json_err}"
+        list_json = JSON.parse(json_out)
+        assert_equal(
+          [
+            [3, "visibility_removal", nil, ["  "]],
+            [7, "visibility_removal", nil, ["  private :pin"]],
+            [7, "visibility_removal", nil, ["  private :balance"]]
+          ],
+          list_json["mutations"].map { |m| [m["start_line"], m["mutator"], m["method_scope"], m["after_lines"]] }
+        )
+        assert_equal 5, list_json["ignored"]
+
+        # 3. Run (text): build and balance removals are killed, pin removal survives
+        run_out, run_err, run_status = run_cli([], chdir: dir)
+        assert_equal 1, run_status.exitstatus, "stderr: #{run_err}\nstdout: #{run_out}"
+        assert_progress_only_stderr(run_err, expected_total: 3, workers: 1)
+        assert_includes run_out, "SURVIVED [visibility_removal] lib/account.rb:7"
+        assert_includes run_out, "Summary: total=3 killed=2 survived=1 timeout=0 ignored=5 score=66.67%"
+
+        # 4. Branch change and uncommitted change with an inline directive
+        run_git!(dir, "checkout", "-b", "feature")
+        write_file(dir, "lib/account.rb", <<~RUBY)
+          class Account
+            def self.build; new; end
+            private_class_method :build
+
+            def balance; :balance; end
+            def pin; :pin; end
+            private :balance, :pin
+            protected # rbymtnts:disable visibility_removal -- kept for subclasses
+            public
+            def summary; :summary; end
+          end
+        RUBY
+        run_git!(dir, "add", ".rbymtnts.yml", "lib/account.rb")
+        run_git!(dir, "commit", "-m", "add branch lines")
+
+        write_file(dir, "lib/account.rb", <<~RUBY)
+          class Account
+            def self.build; new; end
+            private_class_method :build
+
+            def balance; :balance; end
+            def pin; :pin; end
+            private :balance, :pin
+            protected # rbymtnts:disable visibility_removal -- kept for subclasses
+            public
+            def summary; :summary; end
+            private
+            def helper; :helper; end
+          end
+        RUBY
+
+        # --uncommitted --list extracts only the new `private` on line 11
+        unc_out, unc_err, unc_status = run_cli(["--uncommitted", "--list"], chdir: dir)
+        assert_equal 0, unc_status.exitstatus, "stderr: #{unc_err}"
+        assert_includes unc_out, "lib/account.rb:11 [visibility_removal] private -> "
+        # Ignored: method_body for `def helper` on line 12
+        assert_includes unc_out, "Total: 1 mutations (ignored: 1)"
+
+        # --base main --format json runs lines 8-12: `public` and `private` removals survive; inline `protected` is ignored
+        base_out, base_err, base_status = run_cli(["--base", "main", "--format", "json"], chdir: dir)
+        assert_equal 1, base_status.exitstatus, "stderr: #{base_err}\nstdout: #{base_out}"
+        parsed = JSON.parse(base_out)
+        assert_equal(
+          [[9, "public", "survived"], [11, "private", "survived"]],
+          parsed["mutations"].map { |m| [m["start_line"], m["original"], m["status"]] }
+        )
+        # Ignored: visibility_removal inline(1) + method_body for summary and helper(2) = 3
+        assert_equal 3, parsed.dig("summary", "ignored")
+      end
+    end
+  end
+
   private
 
   def run_cli(args, chdir:, env: {})

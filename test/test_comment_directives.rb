@@ -290,6 +290,44 @@ class TestCommentDirectives < Minitest::Test
     assert_equal 11, ignored_c
   end
 
+  def test_directives_ignore_visibility_removal_inline_next_line_block_and_unselected
+    source = <<~RUBY
+      class Account
+        private :pin, :token # rbymtnts:disable visibility_removal -- intentionally hidden
+        # rbymtnts:disable-next-line visibility_removal
+        protected
+        def compare_key; end
+        public
+        def summary; end
+        # rbymtnts:disable visibility_removal
+        private def audit; end
+        private_class_method :build,
+          :create
+        # rbymtnts:enable visibility_removal
+        private
+        def internal; end
+        private :a,
+                :b, # rbymtnts:disable visibility_removal -- only b
+                :c
+      end
+    RUBY
+
+    directives = Rbymtnts::CommentDirectives.parse(source, file_path: "lib/account.rb")
+    generator = Rbymtnts::Generator.for_mutators(%w[mixin_removal visibility_removal])
+    active, ignored_count = generator.generate_filtered("lib/account.rb", source) { |m| directives.ignored?(m) }
+
+    # An end-of-line directive inside a multi-line list ignores only the name on its line.
+    assert_equal [[6, "public"], [13, "private"], [15, ":a"], [17, ":c"]], active.map { |m| [m.start_line, m.original] }
+    # Ignored: line 2 (2 names) + line 4 (1) + line 9 (1) + lines 10-11 (2 names) + line 16 (1) = 7
+    assert_equal 7, ignored_count
+
+    # Without visibility_removal selected, the same directives are valid and nothing is generated or ignored
+    default_active, default_ignored = Rbymtnts::Generator.for_mutators(%w[mixin_removal])
+      .generate_filtered("lib/account.rb", source) { |m| directives.ignored?(m) }
+    assert_empty default_active
+    assert_equal 0, default_ignored
+  end
+
   def test_multibyte_inline_vs_standalone_distinction_bom_crlf_and_non_utf8
     source = <<~RUBY
       "あいうえお" # rbymtnts:disable

@@ -568,7 +568,7 @@ class TestConfig < Minitest::Test
 
   def test_loads_disabled_mutators_and_ignore_rules_and_matches_and_conditions
     expected_default_mutators = %w[boolean conditional logical comparison arithmetic method_body method_call safe_navigation numeric_literal numeric_boundary string_literal superclass_removal mixin_removal declaration_removal attr_accessor statement_removal]
-    expected_optional_mutators = %w[alias_swap cardinality_swap]
+    expected_optional_mutators = %w[alias_swap cardinality_swap visibility_removal]
     expected_known_mutators = expected_default_mutators + expected_optional_mutators
     assert_equal expected_default_mutators, Rbymtnts::Mutators::DEFAULT_NAMES
     assert_equal expected_optional_mutators, Rbymtnts::Mutators::OPTIONAL_NAMES
@@ -708,7 +708,7 @@ class TestConfig < Minitest::Test
       assert_equal %w[cardinality_swap], card_config.enabled_mutators
       assert_equal Rbymtnts::Mutators::DEFAULT_NAMES + %w[cardinality_swap], card_config.generator_mutators
 
-      # Enabling both optional mutators selects all known mutators
+      # Enabling both swap mutators selects them in registry order without visibility_removal
       File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
         test_command: ruby -e true
         enabled_mutators:
@@ -717,7 +717,7 @@ class TestConfig < Minitest::Test
       YAML
       both_config = Rbymtnts::Config.load(root: dir)
       assert_equal %w[cardinality_swap alias_swap], both_config.enabled_mutators
-      assert_equal Rbymtnts::Mutators::NAMES, both_config.generator_mutators
+      assert_equal Rbymtnts::Mutators::DEFAULT_NAMES + %w[alias_swap cardinality_swap], both_config.generator_mutators
 
       # Enabling an already-default mutator is allowed without duplicating generator_mutators
       File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
@@ -791,7 +791,7 @@ class TestConfig < Minitest::Test
               - cardinality_swap
       YAML
       combined = Rbymtnts::Config.load(root: dir)
-      assert_equal Rbymtnts::Mutators::NAMES, combined.generator_mutators
+      assert_equal Rbymtnts::Mutators::DEFAULT_NAMES + %w[alias_swap cardinality_swap], combined.generator_mutators
       assert combined.ignored?(build_mutation(file_path: "lib/a.rb", mutator: "method_body", method_scope: nil))
       assert combined.ignored?(build_mutation(file_path: "lib/a.rb", mutator: "alias_swap", method_scope: nil))
       assert combined.ignored?(build_mutation(file_path: "lib/a.rb", mutator: "cardinality_swap", method_scope: nil))
@@ -1044,6 +1044,49 @@ class TestConfig < Minitest::Test
       YAML
       err = assert_raises(Rbymtnts::ConfigError) { Rbymtnts::Config.load(root: dir) }
       assert_match(/cannot be in both enabled_mutators and disabled_mutators: numeric_boundary/, err.message)
+    end
+  end
+
+  def test_visibility_removal_config_enable_disable_ignore_and_conflict
+    Dir.mktmpdir do |dir|
+      default_config = Rbymtnts::Config.load(root: dir, list: true)
+      refute_includes default_config.generator_mutators, "visibility_removal"
+
+      File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+        test_command: ruby -e true
+        enabled_mutators:
+          - visibility_removal
+        ignore:
+          - path: lib/legacy/**/*.rb
+            mutators:
+              - visibility_removal
+      YAML
+      enabled_config = Rbymtnts::Config.load(root: dir)
+      assert_equal Rbymtnts::Mutators::DEFAULT_NAMES + %w[visibility_removal], enabled_config.generator_mutators
+      assert enabled_config.ignored?(build_mutation(file_path: "lib/legacy/account.rb", mutator: "visibility_removal", method_scope: nil))
+      refute enabled_config.ignored?(build_mutation(file_path: "lib/legacy/account.rb", mutator: "mixin_removal", method_scope: nil))
+      refute enabled_config.ignored?(build_mutation(file_path: "lib/account.rb", mutator: "visibility_removal", method_scope: nil))
+
+      # Disabling the unselected optional mutator is allowed and keeps it out of generation
+      File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+        test_command: ruby -e true
+        disabled_mutators:
+          - visibility_removal
+      YAML
+      disabled_config = Rbymtnts::Config.load(root: dir)
+      assert_equal %w[visibility_removal], disabled_config.disabled_mutators
+      assert_equal Rbymtnts::Mutators::DEFAULT_NAMES, disabled_config.generator_mutators
+      assert disabled_config.ignored?(build_mutation(file_path: "lib/any.rb", mutator: "visibility_removal", method_scope: nil))
+
+      File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+        test_command: ruby -e true
+        enabled_mutators:
+          - visibility_removal
+        disabled_mutators:
+          - visibility_removal
+      YAML
+      err = assert_raises(Rbymtnts::ConfigError) { Rbymtnts::Config.load(root: dir) }
+      assert_match(/cannot be in both enabled_mutators and disabled_mutators: visibility_removal/, err.message)
     end
   end
 

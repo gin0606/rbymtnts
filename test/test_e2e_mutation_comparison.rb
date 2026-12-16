@@ -1618,6 +1618,106 @@ class TestE2EMutationComparison < Minitest::Test
     end
   end
 
+  def test_visibility_removal_callability_and_kept_definitions_match_manual_execution
+    original_source = <<~RUBY
+      class Account
+        def self.build; :build; end
+        private_class_method :build
+        private_class_method def self.secret_factory; :secret_factory; end
+
+        def balance; :balance; end
+        def statement; :statement; end
+        private :balance, :statement
+        private
+        def pin; :pin; end
+        public
+        def summary; :summary; end
+        protected def compare_key; :compare_key; end
+
+        class << self
+          private
+          def audit; :audit; end
+        end
+      end
+    RUBY
+
+    # Checks the external callability of every method (and that each definition is kept)
+    detecting_check = <<~RUBY
+      require "account"
+
+      %i[build secret_factory audit].each do |name|
+        abort("singleton \#{name} callable") if Account.respond_to?(name)
+        abort("singleton \#{name} lost") unless Account.send(name) == name
+      end
+      account = Account.new
+      %i[balance statement pin compare_key].each do |name|
+        abort("\#{name} callable") if account.respond_to?(name)
+        abort("\#{name} lost") unless account.send(name) == name
+      end
+      abort("summary hidden") unless account.summary == :summary
+    RUBY
+
+    # Calls every method through send only, so visibility changes are not observed
+    definition_only_check = <<~RUBY
+      require "account"
+
+      %i[build secret_factory audit].each do |name|
+        abort("singleton \#{name} lost") unless Account.send(name) == name
+      end
+      account = Account.new
+      %i[balance statement pin summary compare_key].each do |name|
+        abort("\#{name} lost") unless account.send(name) == name
+      end
+    RUBY
+
+    with_inline_project(
+      "lib/account.rb" => original_source,
+      "checks/detecting.rb" => detecting_check,
+      "checks/definition_only.rb" => definition_only_check
+    ) do |project_dir|
+      mut = lambda do |from, to, label|
+        assert_equal 1, original_source.scan(from).size, "Ambiguous fragment for #{label}"
+        expected_mutation(
+          file_path: "lib/account.rb",
+          mutator: "visibility_removal",
+          expected_source: original_source.sub(from) { to },
+          label: label
+        )
+      end
+
+      expected = [
+        mut.call("  private_class_method :build\n", "  \n", "private_class_method :build removed"),
+        mut.call("private_class_method def self.secret_factory", "def self.secret_factory", "private_class_method def modifier removed"),
+        mut.call("private :balance, :statement", "private :statement", ":balance removed"),
+        mut.call("private :balance, :statement", "private :balance", ":statement removed"),
+        mut.call("  private\n  def pin", "  \n  def pin", "private before pin removed"),
+        mut.call("  public\n  def summary", "  \n  def summary", "public after private removed"),
+        mut.call("protected def compare_key", "def compare_key", "protected def modifier removed"),
+        mut.call("    private\n    def audit", "    \n    def audit", "singleton class private removed")
+      ]
+      config_yaml = "enabled_mutators:\n  - visibility_removal\ndisabled_mutators:\n  - method_body\n"
+
+      detecting_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: expected,
+        test_command: "#{RbConfig.ruby} -Ilib checks/detecting.rb",
+        config_yaml: config_yaml
+      )
+      expected.each { |m| assert_equal "killed", detecting_report.status_for(m), "Unexpected status for #{m.label}" }
+      assert_equal 0, detecting_report.cli_exit_status
+      assert_equal 8, detecting_report.run_json.dig("summary", "ignored")
+
+      definition_only_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: expected,
+        test_command: "#{RbConfig.ruby} -Ilib checks/definition_only.rb",
+        config_yaml: config_yaml
+      )
+      expected.each { |m| assert_equal "survived", definition_only_report.status_for(m), "Unexpected status for #{m.label}" }
+      assert_equal 1, definition_only_report.cli_exit_status
+    end
+  end
+
   private
 
   def fixture_project(name)

@@ -338,6 +338,44 @@ module Rbymtnts
       def name: () -> String
       def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
     end
+
+    class VisibilityRemoval
+      include ClassDeclaration
+
+      NAME: String
+      MODIFIER_NAMES: Array[Symbol]
+      TARGET_NAMES: Array[Symbol]
+      SEPARATOR: Regexp
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+
+      private
+
+      def visibility_calls: (Prism::Node node) -> Array[Prism::CallNode]
+      def mutate_call: (Prism::CallNode call) -> Array[[Prism::Location, String]]
+      def modifier_removal: (Prism::CallNode call, Prism::Node argument) -> [Prism::Location, String]
+      def array_name_removals: (Prism::CallNode call, Prism::ArrayNode array) -> Array[[Prism::Location, String]]
+      def name_removals: (Prism::CallNode call, Array[Prism::Node] items, Prism::Location? closing) -> Array[[Prism::Location, String]]
+      def removal_with_following_separator: (
+        Prism::Location location,
+        Prism::Node item,
+        Prism::Node neighbour,
+        Integer following,
+        continues: bool
+      ) -> [Prism::Location, String]
+      def removal_with_preceding_separator: (
+        Prism::Location location,
+        Prism::Node previous,
+        Prism::Node item,
+        Prism::Location? closing
+      ) -> [Prism::Location, String]
+      def trailing_comma_end: (Prism::Location location, Prism::Node last_item, Prism::Location? closing) -> Integer?
+      def slice: (Prism::Location location, Integer start_offset, Integer end_offset) -> String
+      def span: (Prism::Location location, Integer start_offset, Integer end_offset) -> Prism::Location
+      def unwrap_parentheses: (Prism::Node? node) -> Prism::Node?
+      def static_name?: (Prism::Node node) -> bool
+    end
   end
 
   class Generator

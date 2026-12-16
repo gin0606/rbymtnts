@@ -3445,7 +3445,504 @@ class TestMutators < Minitest::Test
     end
   end
 
+  def test_visibility_removal_is_optional_and_selectable
+    refute_includes Rbymtnts::Generator.default_mutators.map(&:name), "visibility_removal"
+    assert_equal %w[alias_swap cardinality_swap visibility_removal], Rbymtnts::Mutators::OPTIONAL_NAMES
+    assert_equal %w[visibility_removal], Rbymtnts::Mutators.build(%w[visibility_removal]).map(&:name)
+
+    source = "class Account\n  private\n  def pin; end\nend\n"
+    assert_empty Rbymtnts::Generator.new.generate("lib/account.rb", source).select { |m| m.mutator == "visibility_removal" }
+    assert_equal ["visibility_removal"],
+      Rbymtnts::Generator.for_mutators(["visibility_removal"]).generate("lib/account.rb", source).map(&:mutator)
+  end
+
+  def test_visibility_removal_targets_each_valid_form_in_class_module_and_singleton_class_bodies
+    source = <<~RUBY
+      class Account
+        def open_api; end
+        private
+        def hidden; end
+        protected
+        def guarded; end
+        public
+        def reopened; end
+        private()
+        private :open_api
+        protected :hidden, "guarded"
+        public :"hidden", %s(guarded), ?x
+        private [:a, :b]
+        private(%i[c d e])
+        public %w[f g]
+        private(:h, :i)
+        private def inline_a; end
+        protected def inline_b = 1
+        public(def inline_c; end)
+        private_class_method :build, "create"
+        public_class_method [:build]
+        private_class_method def self.factory; end
+        public_class_method(def self.open_factory = 1)
+        private; def after_semicolon; end # keep comment
+        class << self
+          private
+          def singleton_hidden; end
+          public :singleton_hidden
+        end
+      end
+
+      module Helpers
+        private
+        def helper; end
+      rescue StandardError
+        public :helper
+      else
+        private :helper
+      ensure
+        protected :helper
+      end
+    RUBY
+
+    generator = Rbymtnts::Generator.for_mutators(["visibility_removal"])
+    mutations = generator.generate("lib/account.rb", source)
+
+    expected = [
+      [3, "  private\n  def hidden", "  \n  def hidden"],
+      [5, "  protected\n  def guarded", "  \n  def guarded"],
+      [7, "  public\n  def reopened", "  \n  def reopened"],
+      [9, "  private()\n", "  \n"],
+      [10, "  private :open_api\n", "  \n"],
+      [11, "protected :hidden, \"guarded\"", "protected \"guarded\""],
+      [11, "protected :hidden, \"guarded\"", "protected :hidden"],
+      [12, "public :\"hidden\", %s(guarded), ?x", "public %s(guarded), ?x"],
+      [12, "public :\"hidden\", %s(guarded), ?x", "public :\"hidden\", ?x"],
+      [12, "public :\"hidden\", %s(guarded), ?x", "public :\"hidden\", %s(guarded)"],
+      [13, "private [:a, :b]", "private [:b]"],
+      [13, "private [:a, :b]", "private [:a]"],
+      [14, "private(%i[c d e])", "private(%i[d e])"],
+      [14, "private(%i[c d e])", "private(%i[c e])"],
+      [14, "private(%i[c d e])", "private(%i[c d])"],
+      [15, "public %w[f g]", "public %w[g]"],
+      [15, "public %w[f g]", "public %w[f]"],
+      [16, "private(:h, :i)", "private(:i)"],
+      [16, "private(:h, :i)", "private(:h)"],
+      [17, "private def inline_a; end", "def inline_a; end"],
+      [18, "protected def inline_b = 1", "def inline_b = 1"],
+      [19, "public(def inline_c; end)", "def inline_c; end"],
+      [20, "private_class_method :build, \"create\"", "private_class_method \"create\""],
+      [20, "private_class_method :build, \"create\"", "private_class_method :build"],
+      [21, "  public_class_method [:build]\n", "  \n"],
+      [22, "private_class_method def self.factory; end", "def self.factory; end"],
+      [23, "public_class_method(def self.open_factory = 1)", "def self.open_factory = 1"],
+      [24, "private; def after_semicolon; end # keep comment", "; def after_semicolon; end # keep comment"],
+      [26, "    private\n    def singleton_hidden", "    \n    def singleton_hidden"],
+      [28, "    public :singleton_hidden\n", "    \n"],
+      [33, "  private\n  def helper", "  \n  def helper"],
+      [36, "  public :helper\n", "  \n"],
+      [38, "  private :helper\n", "  \n"],
+      [40, "  protected :helper\n", "  \n"]
+    ]
+    assert_equal(
+      expected.map { |line, from, to| [line, replace_once(source, from, to)] },
+      mutations.map { |m| [m.start_line, m.apply(source)] }
+    )
+    assert mutations.all? { |m| m.mutator == "visibility_removal" && m.method_scope.nil? }
+    mutations.each { |m| assert Prism.parse(m.apply(source), version: "current").success? }
+  end
+
+  def test_visibility_removal_changes_only_the_removed_names_line_in_multiline_lists
+    source = <<~RUBY
+      module Lists
+        private :a,
+                :b
+        private :c, # about c
+                :d  # about d
+        private(:e, # about e
+                :f)
+        private :g, :h, # about h
+                :i
+        private [
+          :j, # about j
+          :k
+        ]
+        private :l, \\
+          :m
+        private def n
+          1
+        end
+        private(
+          def o; end
+        )
+        private :p,
+      =begin
+      An embedded document between names stays untouched.
+      =end
+          :q, :r
+        private %i[
+          y
+          z
+        ]
+        private(:w \\
+          , :x)
+        private(:cc, :dd # x, y
+        )
+        private:s1,
+          :s2
+        private:t1, ?t
+        private:t2,
+          %s(t3)
+      end
+    RUBY
+
+    mutations = Rbymtnts::Generator.for_mutators(["visibility_removal"]).generate("lib/lists.rb", source)
+
+    expected = [
+      # Without parentheses the first and last names on their own lines are replaced by a neighbouring name.
+      ["private :a,", "private :b,"],
+      [":a,\n          :b", ":a,\n          :a"],
+      ["private :c, # about c", "private :d, # about c"],
+      [":d  # about d", ":c  # about d"],
+      ["private(:e, # about e", "private(# about e"],
+      ["          :f)", "          )"],
+      ["private :g, :h, # about h", "private :h, # about h"],
+      ["private :g, :h, # about h", "private :g, # about h"],
+      ["# about h\n          :i", "# about h\n          :h"],
+      ["    :j, # about j", "    # about j"],
+      ["# about j\n    :k", "# about j\n    "],
+      ["private :l, \\", "private :m, \\"],
+      ["\\\n    :m", "\\\n    :l"],
+      ["private def n", "def n"],
+      ["private(\n    def o; end\n  )", "\n    def o; end\n  "],
+      ["private :p,", "private :q,"],
+      ["    :q, :r", "    :r"],
+      ["    :q, :r", "    :q"],
+      ["%i[\n    y", "%i[\n    "],
+      ["    z\n  ]", "    \n  ]"],
+      ["private(:w \\", "private(:x \\"],
+      ["    , :x)", "    , )"],
+      ["private(:cc, :dd # x, y", "private(:dd # x, y"],
+      ["private(:cc, :dd # x, y", "private(:cc # x, y"],
+      # A replacement for a name written right after the method name keeps a space before it.
+      ["private:s1,", "private :s2,"],
+      ["private:s1,\n    :s2", "private:s1,\n    :s1"],
+      ["private:t1, ?t", "private ?t"],
+      ["private:t1, ?t", "private:t1"],
+      ["private:t2,", "private %s(t3),"],
+      ["    %s(t3)", "    :t2"]
+    ]
+    assert_equal expected.map { |from, to| replace_once(source, from, to) }, mutations.map { |m| m.apply(source) }
+    # Each name's removal stays on that name's line, so line-based directives and diff filtering select only it.
+    # A parenthesized `def` spans the whole call.
+    assert_equal(
+      [2, 3, 4, 5, 6, 7, 8, 8, 9, 11, 12, 14, 15, 16, [19, 21], 22, 26, 26, 28, 29, 31, 32, 33, 33, 35, 36, 37, 37, 38, 39],
+      mutations.map { |m| (m.start_line == m.end_line) ? m.start_line : [m.start_line, m.end_line] }
+    )
+    # Mutants parse without new warnings, so suites run with -w and strict warnings do not detect them spuriously.
+    assert_empty Prism.parse(source, version: "current").warnings
+    mutations.each do |m|
+      result = Prism.parse(m.apply(source), version: "current")
+      assert result.success?
+      assert_empty result.warnings.map(&:message), "Unexpected warning in:\n#{m.apply(source)}"
+    end
+
+    # Each remaining name stays inside the original call (no statement split leaves a bare `private`).
+    mutations.each do |m|
+      body = Prism.parse(m.apply(source), version: "current").value.statements.body.first.body.body
+      bare = body.select { |stmt| stmt.is_a?(Prism::CallNode) && stmt.arguments.nil? }
+      assert_empty bare, "Unexpected bare visibility call in:\n#{m.apply(source)}"
+    end
+  end
+
+  def test_visibility_removal_keeps_parenthesized_contents_handles_trailing_commas_and_wrapped_arguments
+    source = <<~RUBY
+      class Account
+        private(def a = <<~SQL
+          SELECT 1
+        SQL
+        )
+        def c = <<~SQL
+          SELECT 2
+        SQL
+        private(
+          # Returns the cached token
+          def o; end # trailing, kept
+        )
+        private(
+          :c, # x
+          :d, # y
+        )
+        private [
+          :e,
+          :f,
+        ]
+        private(:g, :h,)
+        private (def d; end)
+        private (:c)
+        private((:d))
+        private ([:e, :f])
+        private (:g), (:h)
+        private((def z; end))
+        private(def t; end,)
+        private(
+          def u
+          end, # after
+        )
+        private_class_method(def self.v; end ,)
+        private((def w; end),)
+      end
+    RUBY
+
+    mutations = Rbymtnts::Generator.for_mutators(["visibility_removal"]).generate("lib/account.rb", source)
+
+    expected = [
+      ["private(def a = <<~SQL\n    SELECT 1\n  SQL\n  )", "def a = <<~SQL\n    SELECT 1\n  SQL\n  "],
+      ["private(\n    # Returns the cached token\n    def o; end # trailing, kept\n  )", "\n    # Returns the cached token\n    def o; end # trailing, kept\n  "],
+      ["    :c, # x", "    # x"],
+      ["    :d, # y", "    # y"],
+      ["    :e,\n", "    \n"],
+      ["    :f,\n", "    \n"],
+      ["private(:g, :h,)", "private(:h,)"],
+      ["private(:g, :h,)", "private(:g, )"],
+      ["  private (def d; end)", "  (def d; end)"],
+      ["  private (:c)\n", "  \n"],
+      ["  private((:d))\n", "  \n"],
+      ["private ([:e, :f])", "private ([:f])"],
+      ["private ([:e, :f])", "private ([:e])"],
+      ["private (:g), (:h)", "private (:h)"],
+      ["private (:g), (:h)", "private (:g)"],
+      ["  private((def z; end))", "  (def z; end)"],
+      # A trailing comma after a `def` argument is dropped with the modifier; comments after it stay.
+      ["private(def t; end,)", "def t; end"],
+      ["private(\n    def u\n    end, # after\n  )", "\n    def u\n    end # after\n  "],
+      ["private_class_method(def self.v; end ,)", "def self.v; end "],
+      ["private((def w; end),)", "(def w; end)"]
+    ]
+    assert_equal expected.map { |from, to| replace_once(source, from, to) }, mutations.map { |m| m.apply(source) }
+    mutations.each { |m| assert Prism.parse(m.apply(source), version: "current").success? }
+  end
+
+  def test_visibility_removal_excludes_non_targets
+    source = <<~RUBY
+      private
+      private :top_level
+
+      class Excluded
+        module_function
+        module_function :a
+        private_constant :X
+        public_constant :Y
+        private_class_method
+        private []
+        private %i[]
+        private name_var
+        private :a, name_var
+        private :"dyn_\#{x}"
+        private "dyn_\#{x}"
+        private *names
+        private :a, *names
+        private [:a, name_var]
+        private [*names]
+        private :a, [:b]
+        private [:a, :b], :c
+        private(def mixed; end, :b)
+        private attr_reader :q
+        private alias_method(:r, :s)
+        private(&blk)
+        private(:a, &blk)
+        private :a do
+        end
+        private { }
+        private(a: 1)
+        private <<~NAME
+          heredoc_name
+        NAME
+        private def a; end, def b; end
+        private :a, def c; end
+        private (:a; :b)
+        private ()
+        self.private :a
+        self.private
+        other.public :a
+        x = private :a
+        private :a if cond
+        private if cond
+        (private :a)
+        foo(private(:a))
+        memoize private def memo; end
+
+        def inside_method
+          private :a
+          private
+        end
+
+        Class.new do
+          private :a
+          private
+        end
+
+        included do
+          private
+          def concern_method; end
+        end
+
+        public :sentinel
+        private = 1
+        private
+      end
+    RUBY
+
+    mutations = Rbymtnts::Generator.for_mutators(["visibility_removal"]).generate("lib/excluded.rb", source)
+
+    # Only the sentinel is a target; the trailing `private` reads the local variable assigned by `private = 1`.
+    assert_equal [["public :sentinel", ""]], mutations.map { |m| [m.original, m.replacement] }
+  end
+
+  def test_visibility_removal_keeps_definitions_and_changes_only_external_callability
+    source = <<~RUBY
+      class Account
+        def self.build; :build; end
+        private_class_method :build
+        private_class_method def self.secret_factory; :secret_factory; end
+
+        def balance; :balance; end
+        def statement; :statement; end
+        private :balance, :statement
+        private
+        def pin; :pin; end
+        public
+        def summary; :summary; end
+        protected def compare_key; :compare_key; end
+
+        class << self
+          private
+          def audit; :audit; end
+        end
+      end
+    RUBY
+
+    profile = lambda do |code|
+      account = Module.new.module_eval("#{code}\nAccount", __FILE__, __LINE__)
+      instance = account.new
+      singleton = %i[build secret_factory audit].to_h { |m| [m, [account.respond_to?(m), account.send(m)]] }
+      instances = %i[balance statement pin summary compare_key].to_h { |m| [m, [instance.respond_to?(m), instance.send(m)]] }
+      singleton.merge(instances)
+    end
+
+    original = profile.call(source)
+    assert_equal(
+      {
+        build: [false, :build], secret_factory: [false, :secret_factory], audit: [false, :audit],
+        balance: [false, :balance], statement: [false, :statement], pin: [false, :pin],
+        summary: [true, :summary], compare_key: [false, :compare_key]
+      },
+      original
+    )
+
+    mutations = Rbymtnts::Generator.for_mutators(["visibility_removal"]).generate("lib/account.rb", source)
+    expected_changes = [
+      [3, {build: [true, :build]}],
+      [4, {secret_factory: [true, :secret_factory]}],
+      [8, {balance: [true, :balance]}],
+      [8, {statement: [true, :statement]}],
+      [9, {pin: [true, :pin]}],
+      [11, {summary: [false, :summary]}],
+      [13, {compare_key: [true, :compare_key]}],
+      [16, {audit: [true, :audit]}]
+    ]
+    assert_equal expected_changes.map(&:first), mutations.map(&:start_line)
+    mutations.zip(expected_changes).each do |mutation, (_line, changes)|
+      assert_equal original.merge(changes), profile.call(mutation.apply(source)), "Unexpected profile after #{mutation.location_label}"
+    end
+  end
+
+  def test_visibility_removal_preserves_bom_crlf_and_non_utf8_encodings
+    crlf_lines = [
+      "\xEF\xBB\xBFclass Account口座", "  private :残高, :暗証 # 秘密", "  private :a,", "    :b",
+      "  private(:c, # 注記", "    :d)", "  private :e, \\", "    :f", "  private(:g \\", "    , :h)",
+      "  private(def 明細; end, # 注記", "  )", "  private", "  def x; end", "end"
+    ]
+    crlf_source = crlf_lines.map { |line| "#{line}\r\n" }.join.b
+    generator = Rbymtnts::Generator.for_mutators(["visibility_removal"])
+    crlf_mutations = generator.generate("lib/crlf.rb", crlf_source)
+    expected = [
+      ["private :残高, :暗証", "private :暗証"],
+      ["private :残高, :暗証", "private :残高"],
+      ["private :a,", "private :b,"],
+      ["    :b\r\n", "    :a\r\n"],
+      ["private(:c, # 注記", "private(# 注記"],
+      ["    :d)", "    )"],
+      ["private :e, \\", "private :f, \\"],
+      ["    :f\r\n", "    :e\r\n"],
+      ["private(:g \\", "private(:h \\"],
+      ["    , :h)", "    , )"],
+      ["private(def 明細; end, # 注記\r\n  )", "def 明細; end # 注記\r\n  "],
+      ["  private\r\n  def x", "  \r\n  def x"]
+    ]
+    assert_equal(
+      expected.map { |from, to| replace_once(crlf_source, from.b, to.b) },
+      crlf_mutations.map { |m| m.apply(crlf_source) }
+    )
+    assert_equal ["  private :残高, :暗証 # 秘密"], crlf_mutations.first.before_lines
+    assert_equal ["  private :暗証 # 秘密"], crlf_mutations.first.after_lines
+
+    euc_source = <<~RUBY.encode("EUC-JP")
+      # encoding: euc-jp
+      class Account口座
+        private :残高, # 金額
+                :暗証
+        private(def 明細; "明細"; end, # 金額
+        )
+        private(:甲, :乙 # 金額
+        )
+      end
+    RUBY
+    # Byte-level matching keeps non-UTF-8 sources free of regexp encoding warnings.
+    euc_mutations = []
+    assert_silent { euc_mutations = generator.generate("lib/euc.rb", euc_source) }
+    euc_expected = [
+      ["private :残高,", "private :暗証,"],
+      ["          :暗証", "          :残高"],
+      ["private(def 明細; \"明細\"; end, # 金額\n  )", "def 明細; \"明細\"; end # 金額\n  "],
+      ["private(:甲, :乙", "private(:乙"],
+      ["private(:甲, :乙", "private(:甲"]
+    ]
+    assert_equal(
+      euc_expected.map { |from, to| replace_once(euc_source.b, from.encode("EUC-JP").b, to.encode("EUC-JP").b) },
+      euc_mutations.map { |m| m.apply(euc_source.b) }
+    )
+    euc_mutations.each { |m| assert Prism.parse(m.apply(euc_source.b), version: "current").success? }
+    assert_equal "def 明細; \"明細\"; end # 金額\n  ", euc_mutations.fetch(2).replacement
+
+    sjis_source = "# encoding: shift_jis\nclass Account口座\n  public :残高, :暗証\nend\n".encode("Shift_JIS")
+    sjis_mutations = generator.generate("lib/sjis.rb", sjis_source)
+    assert_equal(
+      [
+        sjis_source.sub("public :残高, :暗証".encode("Shift_JIS"), "public :暗証".encode("Shift_JIS")).b,
+        sjis_source.sub("public :残高, :暗証".encode("Shift_JIS"), "public :残高".encode("Shift_JIS")).b
+      ],
+      sjis_mutations.map { |m| m.apply(sjis_source.b) }
+    )
+
+    # Bytes that are invalid in the source encoding inside comments do not stop generation.
+    invalid_source = "class A\n  private :a, # caf\xE9\n    :b\n  private(def c; end, # caf\xE9\n  )\n  private(:d, :e # caf\xE9\n  )\nend\n".b
+    invalid_mutations = generator.generate("lib/invalid.rb", invalid_source)
+    invalid_expected = [
+      ["private :a,", "private :b,"],
+      ["    :b\n", "    :a\n"],
+      ["private(def c; end, # caf\xE9\n  )", "def c; end # caf\xE9\n  "],
+      ["private(:d, :e", "private(:e"],
+      ["private(:d, :e", "private(:d"]
+    ]
+    assert_equal(
+      invalid_expected.map { |from, to| replace_once(invalid_source, from.b, to.b) },
+      invalid_mutations.map { |m| m.apply(invalid_source) }
+    )
+  end
+
   private
+
+  def replace_once(source, from, to)
+    assert_equal 1, source.scan(from).size, "Expected exactly one #{from.inspect} in source"
+    source.sub(from) { to }
+  end
 
   def assert_conditional_ast(code, expected_bool_class)
     parsed = Prism.parse(code, version: "current")
