@@ -16,7 +16,8 @@ module Rbymtnts
       SuperclassRemoval::NAME => SuperclassRemoval,
       MixinRemoval::NAME => MixinRemoval,
       DeclarationRemoval::NAME => DeclarationRemoval,
-      AttrAccessor::NAME => AttrAccessor
+      AttrAccessor::NAME => AttrAccessor,
+      StatementRemoval::NAME => StatementRemoval
     }.freeze
 
     OPTIONAL_REGISTRY = {

@@ -1171,6 +1171,7 @@ class TestE2EMutationComparison < Minitest::Test
         disabled_mutators:
           - method_body
           - string_literal
+          - statement_removal
       YAML
 
       full_report = compare_cli_with_manual(
@@ -1213,6 +1214,226 @@ class TestE2EMutationComparison < Minitest::Test
       assert_equal "killed", writer_report.status_for(attr_acc_reader)
       assert_equal "survived", writer_report.status_for(attr_acc_writer)
       assert_equal 1, writer_report.cli_exit_status
+    end
+  end
+
+  def test_statement_removal_post_example_and_method_body_distinction_match_manual_execution
+    original_source = "def post(log,id); log.push(id); :ok; end\n"
+
+    return_only_check = <<~RUBY
+      require "poster"
+
+      log = []
+      abort("return mismatch") unless post(log, 42) == :ok
+    RUBY
+
+    side_effect_check = <<~RUBY
+      require "poster"
+
+      log = []
+      abort("return mismatch") unless post(log, 42) == :ok
+      abort("log mismatch") unless log == [42]
+    RUBY
+
+    with_inline_project(
+      "lib/poster.rb" => original_source,
+      "checks/return_only.rb" => return_only_check,
+      "checks/side_effect.rb" => side_effect_check
+    ) do |project_dir|
+      expected_body = expected_mutation(
+        file_path: "lib/poster.rb",
+        mutator: "method_body",
+        expected_source: "def post(log,id); nil; end\n",
+        label: "post method_body -> nil"
+      )
+      expected_stmt = expected_mutation(
+        file_path: "lib/poster.rb",
+        mutator: "statement_removal",
+        expected_source: "def post(log,id); ; :ok; end\n",
+        label: "post statement_removal log.push(id) -> removed"
+      )
+
+      # Return-only check kills method_body (:ok -> nil) while statement_removal survives
+      return_only_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: [expected_body, expected_stmt],
+        test_command: "#{RbConfig.ruby} -Ilib checks/return_only.rb"
+      )
+      assert_equal "killed", return_only_report.status_for(expected_body)
+      assert_equal "survived", return_only_report.status_for(expected_stmt)
+      assert_equal 1, return_only_report.cli_exit_status
+      assert_equal 0, return_only_report.run_json.dig("summary", "ignored")
+
+      # Checking both return value and array push kills both method_body and statement_removal
+      full_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: [expected_body, expected_stmt],
+        test_command: "#{RbConfig.ruby} -Ilib checks/side_effect.rb"
+      )
+      assert_equal "killed", full_report.status_for(expected_body)
+      assert_equal "killed", full_report.status_for(expected_stmt)
+      assert_equal 0, full_report.cli_exit_status
+      assert_equal 0, full_report.run_json.dig("summary", "ignored")
+
+      # Text output for --list and run reflects statement_removal accurately
+      list_out, list_err, list_status = run_cli_raw(["--list", "lib/poster.rb"], chdir: project_dir)
+      assert_equal 0, list_status.exitstatus
+      assert_equal "", list_err
+      assert_includes list_out, "lib/poster.rb:1 [statement_removal] log.push(id) -> "
+      assert_includes list_out, "Total: 2 mutations (ignored: 0)"
+
+      text_out, _text_err, text_status = run_cli_raw(
+        ["--test-command", "#{RbConfig.ruby} -Ilib checks/return_only.rb", "lib/poster.rb"],
+        chdir: project_dir
+      )
+      assert_equal 1, text_status.exitstatus
+      assert_includes text_out, "SURVIVED [statement_removal] lib/poster.rb:1"
+      assert_includes text_out, "  -def post(log,id); log.push(id); :ok; end"
+      assert_includes text_out, "  +def post(log,id); ; :ok; end"
+      assert_includes text_out, "Summary: total=2 killed=1 survived=1 timeout=0 ignored=0 score=50.00%"
+
+      # enabled_mutators: [statement_removal] is allowed without duplicating; disabled_mutators ignores it
+      enabled_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: [expected_body, expected_stmt],
+        test_command: "#{RbConfig.ruby} -Ilib checks/side_effect.rb",
+        config_yaml: "enabled_mutators:\n  - statement_removal\n"
+      )
+      assert_equal 0, enabled_report.cli_exit_status
+      assert_equal 0, enabled_report.run_json.dig("summary", "ignored")
+
+      disabled_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: [expected_body],
+        test_command: "#{RbConfig.ruby} -Ilib checks/return_only.rb",
+        config_yaml: "disabled_mutators:\n  - statement_removal\n"
+      )
+      assert_equal "killed", disabled_report.status_for(expected_body)
+      assert_equal 0, disabled_report.cli_exit_status
+      assert_equal 1, disabled_report.run_json.dig("summary", "ignored")
+
+      ignore_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: [expected_body],
+        test_command: "#{RbConfig.ruby} -Ilib checks/return_only.rb",
+        config_yaml: "ignore:\n  - method: \"#post\"\n    mutators:\n      - statement_removal\n"
+      )
+      assert_equal "killed", ignore_report.status_for(expected_body)
+      assert_equal 0, ignore_report.cli_exit_status
+      assert_equal 1, ignore_report.run_json.dig("summary", "ignored")
+    end
+  end
+
+  def test_statement_removal_forms_and_side_effects_match_manual_execution
+    original_source = <<~RUBY
+      class SideEffects
+        attr_accessor :label, :counter, :flag
+
+        def initialize
+          @label = nil
+          @counter = 0
+          @flag = true
+        end
+
+        def run(log, store, items, active)
+          log.push(
+            :started
+          )
+          log << :shoveled
+          self.label = :assigned
+          self.counter += 1
+          store[:key] = :stored
+          store[:hits] += 1
+          if active
+            log.push(:branched)
+          end
+          items.each do |item|
+            log.push(item)
+            item
+          end
+          :ok
+        ensure
+          log.push(:ensured)
+        end
+      end
+    RUBY
+
+    return_only_check = <<~RUBY
+      require "side_effects"
+
+      svc = SideEffects.new
+      log = []
+      store = {hits: 0}
+      abort("return") unless svc.run(log, store, [:i1], true) == :ok
+    RUBY
+
+    full_check = <<~RUBY
+      require "side_effects"
+
+      svc = SideEffects.new
+      log = []
+      store = {hits: 0}
+      abort("return") unless svc.run(log, store, [:i1], true) == :ok
+      abort("label") unless svc.label == :assigned
+      abort("counter") unless svc.counter == 1
+      abort("store key") unless store[:key] == :stored
+      abort("store hits") unless store[:hits] == 1
+      abort("log") unless log == [:started, :shoveled, :branched, :i1, :ensured]
+    RUBY
+
+    with_inline_project(
+      "lib/side_effects.rb" => original_source,
+      "checks/return_only.rb" => return_only_check,
+      "checks/full.rb" => full_check
+    ) do |project_dir|
+      mut = lambda do |from, label|
+        expected_mutation(
+          file_path: "lib/side_effects.rb",
+          mutator: "statement_removal",
+          expected_source: original_source.sub(from, ""),
+          label: label
+        )
+      end
+
+      expected = [
+        mut.call("log.push(\n      :started\n    )", "multiline call"),
+        mut.call("log << :shoveled", "shovel <<"),
+        mut.call("self.label = :assigned", "attribute write"),
+        mut.call("self.counter += 1", "attribute compound write"),
+        mut.call("store[:key] = :stored", "index write"),
+        mut.call("store[:hits] += 1", "index compound write"),
+        mut.call("log.push(:branched)", "branch tail call"),
+        mut.call("items.each do |item|\n      log.push(item)\n      item\n    end", "block call"),
+        mut.call("log.push(item)", "inside block call"),
+        mut.call("log.push(:ensured)", "ensure tail call")
+      ]
+
+      config_yaml = <<~YAML
+        disabled_mutators:
+          - attr_accessor
+          - boolean
+          - conditional
+          - method_body
+          - numeric_literal
+      YAML
+
+      survived_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: expected,
+        test_command: "#{RbConfig.ruby} -Ilib checks/return_only.rb",
+        config_yaml: config_yaml
+      )
+      expected.each { |m| assert_equal "survived", survived_report.status_for(m) }
+      assert_equal 1, survived_report.cli_exit_status
+
+      killed_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: expected,
+        test_command: "#{RbConfig.ruby} -Ilib checks/full.rb",
+        config_yaml: config_yaml
+      )
+      expected.each { |m| assert_equal "killed", killed_report.status_for(m) }
+      assert_equal 0, killed_report.cli_exit_status
     end
   end
 

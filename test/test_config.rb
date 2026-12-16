@@ -567,7 +567,7 @@ class TestConfig < Minitest::Test
   end
 
   def test_loads_disabled_mutators_and_ignore_rules_and_matches_and_conditions
-    expected_default_mutators = %w[boolean conditional logical comparison arithmetic method_body method_call safe_navigation numeric_literal string_literal superclass_removal mixin_removal declaration_removal attr_accessor]
+    expected_default_mutators = %w[boolean conditional logical comparison arithmetic method_body method_call safe_navigation numeric_literal string_literal superclass_removal mixin_removal declaration_removal attr_accessor statement_removal]
     expected_optional_mutators = %w[alias_swap cardinality_swap]
     expected_known_mutators = expected_default_mutators + expected_optional_mutators
     assert_equal expected_default_mutators, Rbymtnts::Mutators::DEFAULT_NAMES
@@ -724,10 +724,45 @@ class TestConfig < Minitest::Test
         test_command: ruby -e true
         enabled_mutators:
           - boolean
+          - statement_removal
       YAML
       redundant_enable = Rbymtnts::Config.load(root: dir)
-      assert_equal %w[boolean], redundant_enable.enabled_mutators
+      assert_equal %w[boolean statement_removal], redundant_enable.enabled_mutators
       assert_equal Rbymtnts::Mutators::DEFAULT_NAMES, redundant_enable.generator_mutators
+      assert_includes redundant_enable.generator_mutators, "statement_removal"
+      refute redundant_enable.ignored?(build_mutation(file_path: "lib/a.rb", mutator: "statement_removal", method_scope: "Poster#post"))
+
+      # Disabling and ignoring statement_removal works cleanly
+      File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+        test_command: ruby -e true
+        disabled_mutators:
+          - statement_removal
+      YAML
+      disabled_stmt = Rbymtnts::Config.load(root: dir)
+      assert disabled_stmt.ignored?(build_mutation(file_path: "lib/a.rb", mutator: "statement_removal", method_scope: "Poster#post"))
+
+      File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+        test_command: ruby -e true
+        ignore:
+          - path: lib/poster.rb
+            method: Poster#post
+            mutators:
+              - statement_removal
+      YAML
+      ignored_stmt = Rbymtnts::Config.load(root: dir)
+      assert ignored_stmt.ignored?(build_mutation(file_path: "lib/poster.rb", mutator: "statement_removal", method_scope: "Poster#post"))
+      refute ignored_stmt.ignored?(build_mutation(file_path: "lib/poster.rb", mutator: "method_body", method_scope: "Poster#post"))
+      refute ignored_stmt.ignored?(build_mutation(file_path: "lib/poster.rb", mutator: "statement_removal", method_scope: "Poster#other"))
+
+      File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+        test_command: ruby -e true
+        enabled_mutators:
+          - statement_removal
+        disabled_mutators:
+          - statement_removal
+      YAML
+      overlap_stmt_err = assert_raises(Rbymtnts::ConfigError) { Rbymtnts::Config.load(root: dir) }
+      assert_match(/cannot be in both enabled_mutators and disabled_mutators: statement_removal/, overlap_stmt_err.message)
 
       # Disabling already-optional mutators is allowed and does not select them for generation
       File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)

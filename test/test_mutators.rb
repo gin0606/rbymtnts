@@ -426,7 +426,7 @@ class TestMutators < Minitest::Test
 
   def test_default_mutators_include_all_default_categories
     assert_equal(
-      %w[boolean conditional logical comparison arithmetic method_body method_call safe_navigation numeric_literal string_literal superclass_removal mixin_removal declaration_removal attr_accessor],
+      %w[boolean conditional logical comparison arithmetic method_body method_call safe_navigation numeric_literal string_literal superclass_removal mixin_removal declaration_removal attr_accessor statement_removal],
       Rbymtnts::Generator.default_mutators.map(&:name)
     )
     refute_includes Rbymtnts::Generator.default_mutators.map(&:name), "alias_swap"
@@ -2222,6 +2222,785 @@ class TestMutators < Minitest::Test
       assert_equal Encoding::UTF_8, m.original.encoding
       assert_predicate m.original, :valid_encoding?
     end
+  end
+
+  def test_statement_removal_targets_standalone_calls_multiline_branches_blocks_writes_and_shovel
+    source = <<~RUBY
+      class Recorder
+        def post(log, id); log.push(id); :ok; end
+
+        def full(log, obj, arr, items, flag, kind, key)
+          notify # keep comment
+          log.push(
+            id_a,
+            id_b
+          ) # multiline comment
+          obj&.ping
+          self.status = :active
+          obj.attr = :val
+          obj&.other = :safe_val
+          obj.count += 1
+          obj.tag ||= :default
+          obj.flag &&= false
+          arr[0] = :first
+          arr[key] += 1
+          arr[key] ||= :init
+          arr[key] &&= :updated
+          log << :appended
+          a.b.c
+          callable.(1)
+
+          if flag
+            log.push(:in_if_a)
+            log.push(:in_if_b)
+          elsif other?
+            log.push(:in_elsif)
+          else
+            log.push(:in_else)
+          end
+
+          unless flag
+            log.push(:in_unless)
+          else
+            log.push(:in_unless_else)
+          end
+
+          case kind
+          when :a
+            log.push(:in_when)
+          else
+            log.push(:in_case_else)
+          end
+
+          case kind
+          in Symbol
+            log.push(:in_pattern)
+          else
+            log.push(:in_pattern_else)
+          end
+
+          items.each do |item|
+            log.push(item)
+            transform(item)
+          end
+
+          items.each { |item| log.push(item); transform(item) }
+          items.each(&:touch)
+
+          (log.push(:paren_a); log.push(:paren_b))
+          flag && (log.push(:and_a); log.push(:and_b))
+          flag || (log.push(:or_a); log.push(:or_b))
+          (log.push(:rescue_mod_a)) rescue (log.push(:rescue_mod_b))
+          flag ? (log.push(:tern_a); :ta) : (log.push(:tern_b); :tb)
+
+          x = (log.push(:in_assign_paren); :assigned)
+          "\#{log.push(:in_interp); x}"
+
+          begin
+            log.push(:in_begin)
+          rescue ArgumentError
+            log.push(:in_rescue_first)
+          rescue StandardError
+            log.push(:in_rescue_second)
+          else
+            log.push(:in_begin_else)
+          ensure
+            log.push(:in_begin_ensure)
+          end
+
+          :done
+        end
+
+        def endless_paren(log) = (log.push(:endless); :ok)
+        def with_default(log, val = (log.push(:default_arg); 1))
+          val
+        end
+      end
+    RUBY
+
+    generator = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::StatementRemoval.new])
+    mutations = generator.generate("lib/recorder.rb", source)
+
+    assert mutations.all? { |m| m.mutator == "statement_removal" }
+    assert mutations.all? { |m| m.replacement == "" }
+
+    expected_originals = [
+      "log.push(id)",
+      "notify",
+      "log.push(\n      id_a,\n      id_b\n    )",
+      "obj&.ping",
+      "self.status = :active",
+      "obj.attr = :val",
+      "obj&.other = :safe_val",
+      "obj.count += 1",
+      "obj.tag ||= :default",
+      "obj.flag &&= false",
+      "arr[0] = :first",
+      "arr[key] += 1",
+      "arr[key] ||= :init",
+      "arr[key] &&= :updated",
+      "log << :appended",
+      "a.b.c",
+      "callable.(1)",
+      "log.push(:in_if_a)",
+      "log.push(:in_if_b)",
+      "log.push(:in_elsif)",
+      "log.push(:in_else)",
+      "log.push(:in_unless)",
+      "log.push(:in_unless_else)",
+      "log.push(:in_when)",
+      "log.push(:in_case_else)",
+      "log.push(:in_pattern)",
+      "log.push(:in_pattern_else)",
+      "items.each do |item|\n      log.push(item)\n      transform(item)\n    end",
+      "log.push(item)",
+      "items.each { |item| log.push(item); transform(item) }",
+      "log.push(item)",
+      "items.each(&:touch)",
+      "log.push(:paren_a)",
+      "log.push(:paren_b)",
+      "log.push(:and_a)",
+      "log.push(:and_b)",
+      "log.push(:or_a)",
+      "log.push(:or_b)",
+      "log.push(:rescue_mod_a)",
+      "log.push(:rescue_mod_b)",
+      "log.push(:tern_a)",
+      "log.push(:tern_b)",
+      "log.push(:in_assign_paren)",
+      "log.push(:in_interp)",
+      "log.push(:in_begin)",
+      "log.push(:in_rescue_first)",
+      "log.push(:in_rescue_second)",
+      "log.push(:in_begin_else)",
+      "log.push(:in_begin_ensure)",
+      "log.push(:endless)",
+      "log.push(:default_arg)"
+    ]
+    assert_equal expected_originals, mutations.map(&:original)
+
+    post_mut = mutations.first
+    assert_equal "Recorder#post", post_mut.method_scope
+    assert_equal source.sub("def post(log, id); log.push(id); :ok; end", "def post(log, id); ; :ok; end"),
+      post_mut.apply(source)
+
+    notify_mut = mutations[1]
+    assert_equal source.sub("    notify # keep comment", "     # keep comment"), notify_mut.apply(source)
+
+    multiline_mut = mutations[2]
+    assert_equal 6, multiline_mut.start_line
+    assert_equal 9, multiline_mut.end_line
+    assert_equal source.sub("    log.push(\n      id_a,\n      id_b\n    ) # multiline comment", "     # multiline comment"),
+      multiline_mut.apply(source)
+
+    mutations.each do |m|
+      mutated = m.apply(source)
+      assert Prism.parse(mutated, version: "current").success?, "Expected valid Ruby for #{m.original.inspect}:\n#{mutated}"
+    end
+  end
+
+  def test_statement_removal_tracks_tail_value_discard_in_ensure_else_and_loops
+    source = <<~RUBY
+      class TailContexts
+        def with_ensure(res, log)
+          work(res)
+        ensure
+          if res.open?
+            res.close
+          end
+          log.push(:ensured)
+        end
+
+        def with_rescue_else(log)
+          log.push(:try_body)
+        rescue ArgumentError
+          log.push(:rescue_first_step)
+          log.push(:rescue_first_tail)
+        rescue StandardError
+          log.push(:rescue_second_step)
+          log.push(:rescue_second_tail)
+        else
+          log.push(:else_step)
+          log.push(:else_tail)
+        end
+
+        def with_while(q, log)
+          while q.any?
+            log.push(q.pop)
+          end
+        end
+
+        def with_until(q, log)
+          until q.empty?
+            log.push(q.pop)
+          end
+        end
+
+        def with_begin_while(q, log)
+          begin
+            log.push(q.pop)
+          end while (log.push(:cond_step); q.any?)
+        end
+
+        def with_for(items, log)
+          for item in items
+            log.push(item)
+          end
+        end
+
+        def with_end_hook(log)
+          END { log.push(:at_exit) }
+        end
+
+        def block_with_rescue_ensure(items, log)
+          items.each do |item|
+            work(item)
+          rescue StandardError => e
+            log.push(e)
+            recover(item)
+          ensure
+            cleanup(item)
+          end
+        end
+      end
+    RUBY
+
+    generator = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::StatementRemoval.new])
+    mutations = generator.generate("lib/tails.rb", source)
+
+    expected_originals = [
+      "res.close",
+      "log.push(:ensured)",
+      "log.push(:try_body)",
+      "log.push(:rescue_first_step)",
+      "log.push(:rescue_second_step)",
+      "log.push(:else_step)",
+      "log.push(q.pop)",
+      "log.push(q.pop)",
+      "log.push(q.pop)",
+      "log.push(:cond_step)",
+      "log.push(item)",
+      "log.push(:at_exit)",
+      "log.push(e)",
+      "cleanup(item)"
+    ]
+    assert_equal expected_originals, mutations.map(&:original)
+
+    mutations.each do |m|
+      mutated = m.apply(source)
+      assert Prism.parse(mutated, version: "current").success?, "Expected valid Ruby for #{m.original.inspect}:\n#{mutated}"
+    end
+  end
+
+  def test_statement_removal_excludes_return_candidates_subexpressions_assignments_control_and_outside_def
+    source = <<~RUBY
+      top_level_call
+      top_level_other
+
+      class Excluded
+        include SomeMixin
+        class_body_call
+
+        def empty_method
+        end
+
+        def single_call(log)
+          log.push(1)
+        end
+
+        def endless_call(log) = log.push(1)
+
+        def return_candidate_writes(obj, arr, log)
+          obj.attr = 1
+        end
+
+        def return_candidate_compound(obj)
+          obj.count += 1
+        end
+
+        def return_candidate_index(arr)
+          arr[0] = 1
+        end
+
+        def return_candidate_index_compound(arr)
+          arr[0] ||= 1
+        end
+
+        def return_candidate_shovel(log)
+          log << 1
+        end
+
+        def return_candidate_branches(flag, kind, log)
+          if flag
+            log.push(:if_tail)
+          elsif check(kind)
+            log.push(:elsif_tail)
+          else
+            log.push(:else_tail)
+          end
+        end
+
+        def return_candidate_unless(flag, log)
+          unless flag
+            log.push(:unless_tail)
+          else
+            log.push(:unless_else_tail)
+          end
+        end
+
+        def return_candidate_case(kind, log)
+          case fetch(kind)
+          when match_a
+            log.push(:when_tail)
+          else
+            log.push(:case_else_tail)
+          end
+        end
+
+        def return_candidate_case_match(val, log)
+          case val
+          in Integer => n if valid?(n)
+            log.push(n)
+          else
+            log.push(:in_else_tail)
+          end
+        end
+
+        def return_candidate_begin(log)
+          work
+        rescue error_class => err
+          log.push(err)
+        end
+
+        def return_candidate_parens_and_logic(flag, log)
+          flag && (log.push(:rhs_tail))
+        end
+
+        def return_candidate_rescue_modifier(log)
+          (log.push(:a)) rescue (log.push(:b))
+        end
+
+        def block_and_lambda_tails(items, log)
+          fn = ->(x) { log.push(x) }
+          items.map { |x| log.push(x) }
+        end
+
+        def assignments_and_keywords(obj, items, flag, log)
+          local = compute(1)
+          local += compute(2)
+          local ||= compute(3)
+          local &&= compute(4)
+          @ivar = compute(5)
+          @ivar += compute(6)
+          @ivar ||= compute(7)
+          @ivar &&= compute(8)
+          @@cvar = compute(9)
+          $gvar = compute(10)
+          a, b = pair_a, pair_b
+          obj.x, obj.y = 1, 2
+          local
+          return log.push(:ret) if flag
+          log.push(:mod_if) if check_mod(flag)
+          log.push(:mod_unless) unless check_mod(flag)
+          log.push(:mod_while) while check_mod(flag)
+          log.push(:mod_until) until check_mod(flag)
+          log.push(:mod_rescue) rescue fallback_call
+          flag ? log.push(:tern_t) : log.push(:tern_f)
+          flag && log.push(:and_rhs)
+          flag || log.push(:or_rhs)
+          super(log)
+          super
+          yield(log)
+          items.each do |x|
+            next log.push(x) if x.nil?
+            break log.push(x) if x == :stop
+            x
+          end
+          class << obj
+            sclass_body_call
+          end
+          return :done
+        end
+
+        def conditions_and_arguments(log, x)
+          if cond_call(arg_call(x))
+            :a
+          end
+          while loop_cond(x)
+            :b
+          end
+          for i in coll_call(x)
+            :c
+          end
+          "\#{format_val(x)}"
+          return recv_call.mid_call(inner_arg)
+        end
+      end
+    RUBY
+
+    generator = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::StatementRemoval.new])
+    mutations = generator.generate("lib/excluded.rb", source)
+
+    # Only `items.each do ... end` inside `assignments_and_keywords` is a standalone non-last call in a def!
+    assert_equal 1, mutations.size
+    assert_equal "Excluded#assignments_and_keywords", mutations.first.method_scope
+    assert mutations.first.original.start_with?("items.each do |x|")
+  end
+
+  def test_statement_removal_handles_nested_defs_in_own_context_without_duplication
+    source = <<~RUBY
+      class Container
+        def outer(log, flag)
+          log.push(:outer_before)
+          def inner(other, flag = (other.push(:inner_default); true))
+            if flag
+              other.push(:inner_branch)
+            end
+            other.push(:inner_step)
+            other.push(:inner_tail)
+          end
+          def ((log.push(:receiver_step); fetch_recv)).singleton_inner(other)
+            other.push(:singleton_step)
+            :singleton_ok
+          end
+          class << self
+            class_level_call
+            if flag
+              class_branch_call
+            end
+            def nested_method(other)
+              other.push(:nested_class_step)
+              :nested_ok
+            end
+          end
+          :outer_ok
+        end
+      end
+    RUBY
+
+    generator = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::StatementRemoval.new])
+    mutations = generator.generate("lib/nested.rb", source)
+
+    assert_equal(
+      [
+        ["Container#outer", "log.push(:outer_before)"],
+        ["Container#outer", "log.push(:receiver_step)"],
+        ["Container#inner", "other.push(:inner_default)"],
+        ["Container#inner", "other.push(:inner_branch)"],
+        ["Container#inner", "other.push(:inner_step)"],
+        [nil, "other.push(:singleton_step)"],
+        [nil, "other.push(:nested_class_step)"]
+      ],
+      mutations.map { |m| [m.method_scope, m.original] }
+    )
+
+    # Confirm direct StatementRemoval#mutate on outer_def emits only outer's own mutations (no double generation)
+    outer_def = Prism.parse(source, version: "current").value.statements.body.first.body.body.first
+    direct_outer = Rbymtnts::Mutators::StatementRemoval.new.mutate(outer_def).map { |loc, _| loc.slice }
+    assert_equal ["log.push(:outer_before)", "log.push(:receiver_step)"], direct_outer
+
+    refute mutations.any? { |m| m.original.include?("inner_tail") }
+    refute mutations.any? { |m| m.original.include?("class_level_call") }
+    refute mutations.any? { |m| m.original.include?("class_branch_call") }
+    refute mutations.any? { |m| m.original.include?("fetch_recv") }
+  end
+
+  def test_statement_removal_heredoc_boundaries_preserve_valid_syntax
+    source = <<~RUBY
+      class HeredocCases
+        def run(log, items)
+          log.push(<<~TXT)
+            hello
+          TXT
+          <<~STRIPPED.strip
+            receiver heredoc
+          STRIPPED
+      log.push(:unindented_after_heredoc)
+          log.push(<<~`CMD`)
+            echo hi
+          CMD
+          items.each(<<~ARG) { |x| :done }
+            arg body
+          ARG
+          items.each do |x|
+            log.push(<<~INNER)
+              inside block
+            INNER
+            :done
+          end
+          a(<<~SIB); items.each do |x|
+            sibling body
+          SIB
+            :done
+          end
+          b(<<~SIB)
+            second body with same delimiter
+          SIB
+          a(<<~SAME); side_call(1)
+            same line heredoc
+          SAME
+          msg = <<~INTERP
+            \#{log.push(:in_heredoc_interp); "text"}
+          INTERP
+          log.push(:after_heredocs)
+          msg
+        end
+      end
+    RUBY
+
+    generator = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::StatementRemoval.new])
+    mutations = generator.generate("lib/heredoc_cases.rb", source)
+
+    assert_equal(
+      [
+        "log.push(:unindented_after_heredoc)",
+        "items.each do |x|\n      log.push(<<~INNER)\n        inside block\n      INNER\n      :done\n    end",
+        "side_call(1)",
+        "log.push(:in_heredoc_interp)",
+        "log.push(:after_heredocs)"
+      ],
+      mutations.map(&:original)
+    )
+
+    mutations.each do |m|
+      mutated = m.apply(source)
+      assert Prism.parse(mutated, version: "current").success?, "Expected valid Ruby:\n#{mutated}"
+    end
+
+    # Outer heredoc opened on the same line before `def` must not be crossed by a multiline removal,
+    # while a single-line removal on that same line remains safe.
+    outer_heredoc_source = <<~RUBY
+      x = <<~EOF; def multi(log); log.push(
+        hello
+      EOF
+        1
+      ); :ok; end
+      y = <<~EOF
+        world
+      EOF
+      z = <<~ONE; def single(log); log.push(1); :ok; end
+        body
+      ONE
+        def indented_same_line(log); log.push(
+          2
+        ); :ok; end
+    RUBY
+    outer_mutations = generator.generate("lib/outer_heredoc.rb", outer_heredoc_source)
+    assert_equal ["log.push(1)", "log.push(\n    2\n  )"], outer_mutations.map(&:original)
+    assert_equal outer_heredoc_source.sub("def single(log); log.push(1); :ok; end", "def single(log); ; :ok; end"),
+      outer_mutations.first.apply(outer_heredoc_source)
+  end
+
+  def test_statement_removal_visits_nested_expressions_in_control_positions_and_skips_modifier_loops_directly
+    source = <<~RUBY
+      class ControlPositions
+        def run(log, items, obj, flag, val)
+          x = if flag
+            compute_a
+          else
+            compute_b
+          end
+          consume((log.push(:arg_step); compute_arg))
+          return (log.push(:ret_step); compute_ret) if flag
+          class << (log.push(:sclass_expr); fetch_obj)
+          end
+          if (log.push(:if_pred); check_if?)
+            :a
+          end
+          unless (log.push(:unless_pred); check_unless?)
+            :b
+          end
+          case (log.push(:case_pred); fetch_val)
+          when (log.push(:when_cond); expected_val)
+            :c
+          end
+          case val
+          in Integer => n if (log.push(:in_guard); check_guard?(n))
+            :d
+          end
+          while (log.push(:while_pred); check_while?)
+            log.push(:while_body)
+          end
+          for obj[(log.push(:for_idx); 0)] in (log.push(:for_coll); fetch_items)
+            :e
+          end
+          (log.push(:and_left); check_lhs?) && :f
+          items.each { |p = (log.push(:block_param); default_val)| p }
+          begin
+            :g
+          rescue (log.push(:rescue_ex); fetch_error_class) => obj[(log.push(:rescue_ref); 0)]
+            :h
+          end
+          x
+        end
+      end
+    RUBY
+
+    generator = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::StatementRemoval.new])
+    mutations = generator.generate("lib/control_positions.rb", source)
+
+    assert_equal(
+      [
+        "consume((log.push(:arg_step); compute_arg))",
+        "log.push(:arg_step)",
+        "log.push(:ret_step)",
+        "log.push(:sclass_expr)",
+        "log.push(:if_pred)",
+        "log.push(:unless_pred)",
+        "log.push(:case_pred)",
+        "log.push(:when_cond)",
+        "log.push(:in_guard)",
+        "log.push(:while_pred)",
+        "log.push(:while_body)",
+        "log.push(:for_idx)",
+        "log.push(:for_coll)",
+        "log.push(:and_left)",
+        "items.each { |p = (log.push(:block_param); default_val)| p }",
+        "log.push(:block_param)",
+        "log.push(:rescue_ex)",
+        "log.push(:rescue_ref)"
+      ],
+      mutations.map(&:original)
+    )
+
+    # Direct mutator invocation must not emit removals for modifier loops/conditionals
+    mod_def = Prism.parse("def f(x); a while x; b until x; c if x; d unless x; :ok; end", version: "current").value.statements.body.first
+    assert_equal [], Rbymtnts::Mutators::StatementRemoval.new.mutate(mod_def)
+  end
+
+  def test_statement_removal_excludes_defined_local_bindings_and_implicit_block_params
+    source = <<~RUBY
+      class ScopeSafety
+        def local_bindings(rows, log, str)
+          rows.each_with_object(acc = {}) { |r, h| h[r] = 1 }
+          log.push(x = 1)
+          log.push(x += 1)
+          log.push(x ||= 2)
+          log.push(x &&= 3)
+          log.push(/(?<hit>\\w+)/ =~ str)
+          log.push((a, b = 1, 2))
+          log.push(def (h = Object.new).call; end)
+          log.push(class << (o = Object.new); self; end)
+          register(-> { tmp = 1; tmp })
+          register(-> { log.push(it); :done })
+          rows.each do |r|
+            block_local = r * 2
+            log.push(block_local)
+            block_local
+          end
+          [acc, x, hit, a, b, h, o]
+        end
+
+        def implicit_params(pairs, items, log)
+          pairs.each do
+            log.push(:numbered_safe)
+            log.push(_2)
+            _1.touch
+            log.push(class << _2; end)
+            items.each { log.push(it); :inner_done }
+            use(_1)
+          end
+          define_method(:hook) do
+            log.push(:it_safe)
+            log.push(it)
+            it.touch
+            log.push(def (it).m; end)
+            :done
+          end
+          fn_explicit = ->(x) { log.push(x); :lambda_done }
+          fn_numbered = -> { log.push(:lambda_num_safe); log.push(_2); _1.touch; :done }
+          fn_it = -> { log.push(:lambda_it_safe); log.push(it); it.touch; :done }
+          [fn_explicit, fn_numbered, fn_it]
+        end
+
+        def defined_operands(log)
+          defined?((log.push(:never_eval); :a))
+          defined?(log.push(:never_eval_single))
+          :ok
+        end
+      end
+    RUBY
+
+    generator = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::StatementRemoval.new])
+    mutations = generator.generate("lib/scope_safety.rb", source)
+
+    assert_equal(
+      [
+        "register(-> { tmp = 1; tmp })",
+        "register(-> { log.push(it); :done })",
+        "rows.each do |r|\n      block_local = r * 2\n      log.push(block_local)\n      block_local\n    end",
+        "log.push(block_local)",
+        "pairs.each do\n      log.push(:numbered_safe)\n      log.push(_2)\n      _1.touch\n      log.push(class << _2; end)\n      items.each { log.push(it); :inner_done }\n      use(_1)\n    end",
+        "log.push(:numbered_safe)",
+        "items.each { log.push(it); :inner_done }",
+        "define_method(:hook) do\n      log.push(:it_safe)\n      log.push(it)\n      it.touch\n      log.push(def (it).m; end)\n      :done\n    end",
+        "log.push(:it_safe)",
+        "log.push(x)",
+        "log.push(:lambda_num_safe)",
+        "log.push(:lambda_it_safe)"
+      ],
+      mutations.map(&:original)
+    )
+  end
+
+  def test_statement_removal_preserves_crlf_multibyte_non_utf8_and_deduplication
+    crlf_source = "class C\r\n  def run(log)\r\n    log.push(:a) # 日本語\r\n    :ok\r\n  end\r\nend\r\n"
+    generator = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::StatementRemoval.new])
+    crlf_mutations = generator.generate("lib/crlf.rb", crlf_source)
+    assert_equal 1, crlf_mutations.size
+    assert_equal crlf_source.sub("log.push(:a)", "").b, crlf_mutations.first.apply(crlf_source)
+
+    euc_source = <<~RUBY.encode("EUC-JP")
+      # encoding: euc-jp
+      class Record記録
+        def 実行(履歴)
+          履歴.push(:開始) # コメント保持
+          :完了
+        end
+      end
+    RUBY
+    euc_mutations = generator.generate("lib/euc_stmt.rb", euc_source)
+    assert_equal 1, euc_mutations.size
+    euc_mutated = euc_mutations.first.apply(euc_source.b)
+    assert_equal euc_source.sub("履歴.push(:開始)".encode("EUC-JP"), "".encode("EUC-JP")).b, euc_mutated
+    assert Prism.parse(euc_mutated, version: "current").success?
+    assert_equal Encoding::UTF_8, euc_mutations.first.original.encoding
+    assert_predicate euc_mutations.first.original, :valid_encoding?
+
+    sjis_source = <<~RUBY.encode("Shift_JIS")
+      # encoding: shift_jis
+      class Record記録
+        def 実行(履歴)
+          履歴 << "項目"
+          :完了
+        end
+      end
+    RUBY
+    sjis_mutations = generator.generate("lib/sjis_stmt.rb", sjis_source)
+    assert_equal 1, sjis_mutations.size
+    sjis_mutated = sjis_mutations.first.apply(sjis_source.b)
+    assert_equal sjis_source.sub('履歴 << "項目"'.encode("Shift_JIS"), "".encode("Shift_JIS")).b, sjis_mutated
+    assert Prism.parse(sjis_mutated, version: "current").success?
+    assert_equal Encoding::UTF_8, sjis_mutations.first.original.encoding
+    assert_predicate sjis_mutations.first.original, :valid_encoding?
+
+    # Generator deduplication (identical mutated bytes) + ignored vs active distinction
+    post_source = "def post(log, id); log.push(id); :ok; end\n"
+    dup_gen = Rbymtnts::Generator.new(
+      mutators: [Rbymtnts::Mutators::StatementRemoval.new, Rbymtnts::Mutators::StatementRemoval.new]
+    )
+    dedup_active, dedup_ignored = dup_gen.generate_filtered("lib/post.rb", post_source) { false }
+    assert_equal ["statement_removal"], dedup_active.map(&:mutator)
+    assert_equal 0, dedup_ignored
+
+    dedup_only_ignored_active, dedup_only_ignored = dup_gen.generate_filtered("lib/post.rb", post_source) { true }
+    assert_equal [], dedup_only_ignored_active
+    assert_equal 1, dedup_only_ignored
+
+    default_gen = Rbymtnts::Generator.new
+    active, ignored = default_gen.generate_filtered("lib/post.rb", post_source) { |m| m.mutator == "method_body" }
+    assert_equal ["statement_removal"], active.map(&:mutator)
+    assert_equal 1, ignored
   end
 
   private

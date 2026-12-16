@@ -250,6 +250,54 @@ module Rbymtnts
       def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
     end
 
+    class StatementRemoval
+      NAME: String
+      NUMBERED_PARAM_NAME: Regexp
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+
+      private
+
+      def push_expr: (
+        Array[[Prism::Node, bool, bool, Symbol?]] stack,
+        Prism::Node? node,
+        ?bool value_used,
+        implicit_params: Symbol?
+      ) -> void
+      def push_body: (
+        Array[[Prism::Node, bool, bool, Symbol?]] stack,
+        Prism::Node? node,
+        value_used: bool,
+        implicit_params: Symbol?,
+        ?allow_removal: bool
+      ) -> void
+      def push_statements: (
+        Array[[Prism::Node, bool, bool, Symbol?]] stack,
+        Prism::StatementsNode statements_node,
+        value_used: bool,
+        allow_direct_removal: bool,
+        implicit_params: Symbol?
+      ) -> void
+      def push_loop: (
+        Array[[Prism::Node, bool, bool, Symbol?]] stack,
+        (Prism::WhileNode | Prism::UntilNode) node,
+        implicit_params: Symbol?
+      ) -> void
+      def push_begin: (
+        Array[[Prism::Node, bool, bool, Symbol?]] stack,
+        Prism::BeginNode node,
+        value_used: bool,
+        implicit_params: Symbol?
+      ) -> void
+      def implicit_param_kind: (Prism::Node? parameters) -> Symbol?
+      def removable_statement?: (Prism::Node node) -> bool
+      def binds_scope_or_implicit_param?: (Prism::Node root, Symbol? implicit_params) -> bool
+      def outer_heredoc_line: (Prism::DefNode def_node) -> Integer?
+      def collect_heredocs: (Prism::Node root) -> Array[[Integer, Integer?, Integer?]]
+      def heredoc_safe?: (Prism::Location location, Array[[Integer, Integer?, Integer?]] heredocs, Integer? outer_line) -> bool
+    end
+
     class AliasSwap
       include CallNameSwap
 

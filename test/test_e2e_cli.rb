@@ -53,7 +53,7 @@ class TestE2ECLI < Minitest::Test
         class Looper
           def self.run(flag, delay)
             if flag
-              sleep delay
+              _ = sleep(delay)
               :waited
             else
               :skipped
@@ -111,7 +111,7 @@ class TestE2ECLI < Minitest::Test
         class Tri
           def self.run(flag, delay)
             if flag
-              sleep delay
+              _ = sleep(delay)
               :waited
             else
               :skipped
@@ -1045,7 +1045,7 @@ class TestE2ECLI < Minitest::Test
         class Mix
           def self.branch(flag, delay)
             if flag
-              sleep delay
+              _ = sleep(delay)
               :waited
             else
               :skipped
@@ -1848,6 +1848,101 @@ class TestE2ECLI < Minitest::Test
       assert_equal 2, err_status.exitstatus
       assert_equal "", err_out
       assert_match(/cannot be in both enabled_mutators and disabled_mutators: cardinality_swap/, err_err)
+    end
+  end
+
+  def test_statement_removal_diff_mode_inline_directives_and_unselected_optional_mutators
+    with_clean_git_env do
+      Dir.mktmpdir do |dir|
+        init_git_repo(dir)
+
+        write_file(dir, "lib/poster.rb", <<~RUBY)
+          class Poster
+            def self.post(log, items, id)
+              log.push(:initial)
+              :ok
+            end
+          end
+        RUBY
+        write_file(dir, "test/poster_test.rb", <<~RUBY)
+          require "minitest/autorun"
+          require "poster"
+
+          class PosterTest < Minitest::Test
+            def test_post
+              log = []
+              assert_equal :ok, Poster.post(log, [1, 2], 7)
+              assert_includes log, :initial
+              assert_includes log, 7
+            end
+          end
+        RUBY
+        write_file(dir, ".rbymtnts.yml", <<~YAML)
+          test_command: "#{RbConfig.ruby} -Ilib:test test/poster_test.rb"
+          disabled_mutators:
+            - method_body
+        YAML
+        run_git!(dir, "add", ".")
+        run_git!(dir, "commit", "-m", "initial")
+
+        # Add a committed branch change including an unselected optional mutator target (alias_swap)
+        run_git!(dir, "checkout", "-b", "feature")
+        write_file(dir, "lib/poster.rb", <<~RUBY)
+          class Poster
+            def self.post(log, items, id)
+              log.push(:initial)
+              log.push(id)
+              log.push(:ignored_inline) # rbymtnts:disable statement_removal -- intentional audit
+              items.find(&:even?) # rbymtnts:disable statement_removal -- alias_swap target in diff must stay unselected
+              :ok
+            end
+          end
+        RUBY
+        run_git!(dir, "add", "lib/poster.rb")
+        run_git!(dir, "commit", "-m", "add id push")
+
+        # --base main extracts only the added statement_removal lines (and counts inline-ignored separately; no alias_swap)
+        base_list_out, base_list_err, base_list_status = run_cli(["--base", "main", "--list", "--format", "json"], chdir: dir)
+        assert_equal 0, base_list_status.exitstatus, "stderr: #{base_list_err}"
+        assert_equal "", base_list_err
+        base_list = JSON.parse(base_list_out)
+        assert_equal 1, base_list["total"]
+        # Ignored: method_body (spans changed lines) + 2 inline-disabled statement_removal = 3; alias_swap is NOT counted
+        assert_equal 3, base_list["ignored"]
+        assert_equal ["statement_removal"], base_list["mutations"].map { |m| m["mutator"] }
+        assert_equal ["log.push(id)"], base_list["mutations"].map { |m| m["original"] }
+
+        # Uncommitted change on a new line is extracted by --uncommitted without touching committed lines
+        write_file(dir, "lib/poster.rb", <<~RUBY)
+          class Poster
+            def self.post(log, items, id)
+              log.push(:initial)
+              log.push(id)
+              log.push(:ignored_inline) # rbymtnts:disable statement_removal -- intentional audit
+              log << :uncommitted_note
+              items.find(&:even?) # rbymtnts:disable statement_removal -- alias_swap target in diff must stay unselected
+              :ok
+            end
+          end
+        RUBY
+
+        unc_list_out, unc_list_err, unc_list_status = run_cli(["--uncommitted", "--list"], chdir: dir)
+        assert_equal 0, unc_list_status.exitstatus, "stderr: #{unc_list_err}"
+        assert_equal "", unc_list_err
+        assert_includes unc_list_out, "lib/poster.rb:6 [statement_removal] log << :uncommitted_note -> "
+        refute_includes unc_list_out, "log.push(:initial)"
+        refute_includes unc_list_out, "log.push(id)"
+        refute_includes unc_list_out, "alias_swap"
+        assert_includes unc_list_out, "Total: 1 mutations (ignored: 1)"
+
+        # Running --base main with uncommitted untested `log << :uncommitted_note` kills `log.push(id)` and lets `log << :uncommitted_note` survive
+        run_out, run_err, run_status = run_cli(["--base", "main", "--format", "json"], chdir: dir)
+        assert_equal 1, run_status.exitstatus, "stderr: #{run_err}\nstdout: #{run_out}"
+        parsed = JSON.parse(run_out)
+        by_original = parsed["mutations"].each_with_object({}) { |m, map| map[m["original"]] = m["status"] }
+        assert_equal({"log.push(id)" => "killed", "log << :uncommitted_note" => "survived"}, by_original)
+        assert_equal 3, parsed.dig("summary", "ignored")
+      end
     end
   end
 

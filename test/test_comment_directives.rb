@@ -213,6 +213,37 @@ class TestCommentDirectives < Minitest::Test
     assert_equal 7, ignored_count
   end
 
+  def test_directives_ignore_statement_removal_inline_next_line_block_and_multiline
+    source = <<~RUBY
+      class Poster
+        def post(log, id)
+          log.push(:inline_ignored) # rbymtnts:disable statement_removal -- audit only
+          # rbymtnts:disable-next-line statement_removal
+          log.push(:next_line_ignored)
+          log.push(:kept_a)
+          # rbymtnts:disable statement_removal
+          log.push(
+            :block_multiline
+          )
+          log << :block_shovel
+          # rbymtnts:enable statement_removal
+          log.push(
+            :kept_multiline
+          )
+          :ok
+        end
+      end
+    RUBY
+
+    directives = Rbymtnts::CommentDirectives.parse(source, file_path: "lib/poster.rb")
+    generator = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::StatementRemoval.new])
+    active, ignored_count = generator.generate_filtered("lib/poster.rb", source) { |m| directives.ignored?(m) }
+
+    assert_equal ["statement_removal", "statement_removal"], active.map(&:mutator)
+    assert_equal ["log.push(:kept_a)", "log.push(\n      :kept_multiline\n    )"], active.map(&:original)
+    assert_equal 4, ignored_count
+  end
+
   def test_multibyte_inline_vs_standalone_distinction_bom_crlf_and_non_utf8
     source = <<~RUBY
       "あいうえお" # rbymtnts:disable

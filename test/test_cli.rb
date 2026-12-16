@@ -150,7 +150,7 @@ class TestCLI < Minitest::Test
         class Looper
           def self.run(flag, delay)
             if flag
-              sleep delay
+              _ = sleep(delay)
               :waited
             else
               :skipped
@@ -254,7 +254,7 @@ class TestCLI < Minitest::Test
       write_file(dir, "lib/tri.rb", <<~RUBY)
         def tri(flag, delay)
           if flag
-            sleep delay
+            _ = sleep(delay)
             :waited
           else
             :skipped
