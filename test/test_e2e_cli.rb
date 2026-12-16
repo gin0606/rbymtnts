@@ -2845,6 +2845,160 @@ class TestE2ECLI < Minitest::Test
     end
   end
 
+  def test_rails_scope_removal_config_directives_diff_mode_and_output_formats
+    with_clean_git_env do
+      Dir.mktmpdir do |dir|
+        init_git_repo(dir)
+
+        post_source = <<~RUBY
+          class Post < ApplicationRecord
+            scope :published, -> { where(published: true) }
+            scope :titled, ->(title) { where(title:) }
+          end
+        RUBY
+        ordered_source = <<~RUBY
+          module Ordered
+            extend ActiveSupport::Concern
+
+            included do
+              default_scope { order(:position) }
+            end
+          end
+        RUBY
+        write_file(dir, "app/models/post.rb", post_source)
+        write_file(dir, "app/models/concerns/ordered.rb", ordered_source)
+        # Not loaded by the test: its scope is only listed or ignored
+        write_file(dir, "app/models/legacy/archive.rb", "class Archive < ApplicationRecord\n  scope :old, -> { all }\nend\n")
+        # Same-name DSL outside a model: never mutated by rails_scope_removal
+        write_file(dir, "lib/finder.rb", "class Finder\n  scope :plain, -> { all }\n  default_scope { all }\nend\n")
+        write_file(dir, "support/app_hooks.rb", "class Post\n  include Ordered\n  attr_accessor :title, :published, :position\nend\n")
+        write_file(dir, "support/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\nend\n")
+        write_file(dir, "support/active_record/base.rb", File.read(ACTIVE_RECORD_STUB_PATH))
+        write_file(dir, "support/active_support/concern.rb", File.read(CONCERN_STUB_PATH))
+        write_file(dir, "test/app_test.rb", <<~RUBY)
+          require "minitest/autorun"
+          require "active_support/concern"
+          require "active_record/base"
+          require "application_record"
+          require "post"
+          require "concerns/ordered"
+          require "app_hooks"
+
+          class AppTest < Minitest::Test
+            def test_published_in_position_order
+              [["b", true, 2], ["a", true, 1], ["c", false, 0]].each do |title, published, position|
+                assert Post.new(title:, published:, position:).save
+              end
+              assert_equal %w[a b], Post.published.map(&:title)
+            end
+          end
+        RUBY
+        test_cmd = "#{RbConfig.ruby} -Iapp/models:support:test test/app_test.rb"
+        write_file(dir, ".rbymtnts.yml", "test_command: \"#{test_cmd}\"\n")
+        run_git!(dir, "add", ".")
+        run_git!(dir, "commit", "-m", "initial")
+
+        # 1. Default config: scopes in models and default scopes in concern included blocks are generated
+        def_out, def_err, def_status = run_cli(["--list"], chdir: dir)
+        assert_equal 0, def_status.exitstatus, "stderr: #{def_err}"
+        [
+          "app/models/post.rb:2 [rails_scope_removal] scope :published, -> { where(published: true) } -> ",
+          "app/models/post.rb:3 [rails_scope_removal] scope :titled, ->(title) { where(title:) } -> ",
+          "app/models/concerns/ordered.rb:5 [rails_scope_removal] default_scope { order(:position) } -> ",
+          "app/models/legacy/archive.rb:2 [rails_scope_removal] scope :old, -> { all } -> "
+        ].each { |line| assert_includes def_out, line }
+        refute_includes def_out, "lib/finder.rb"
+        # Generated: the 4 above + superclass_removal(2) + extend ActiveSupport::Concern(1) + boolean `true`(1)
+        assert_includes def_out, "Total: 8 mutations (ignored: 0)"
+
+        # 2. disabled_mutators drops it and counts its candidates as ignored
+        write_file(dir, ".rbymtnts.yml", <<~YAML)
+          test_command: "#{test_cmd}"
+          disabled_mutators:
+            - rails_scope_removal
+        YAML
+        dis_out, dis_err, dis_status = run_cli(["--list"], chdir: dir)
+        assert_equal 0, dis_status.exitstatus, "stderr: #{dis_err}"
+        refute_includes dis_out, "[rails_scope_removal]"
+        assert_includes dis_out, "Total: 4 mutations (ignored: 4)"
+
+        # 3. enabled_mutators and a path ignore rule: text and JSON list
+        write_file(dir, ".rbymtnts.yml", <<~YAML)
+          test_command: "#{test_cmd}"
+          enabled_mutators:
+            - rails_scope_removal
+          ignore:
+            - path: app/models/legacy
+              mutators:
+                - rails_scope_removal
+                - superclass_removal
+        YAML
+        list_out, list_err, list_status = run_cli(["--list"], chdir: dir)
+        assert_equal 0, list_status.exitstatus, "stderr: #{list_err}"
+        assert_equal "", list_err
+        refute_includes list_out, "app/models/legacy"
+        assert_includes list_out, "Total: 6 mutations (ignored: 2)"
+
+        json_out, json_err, json_status = run_cli(["--list", "--format", "json"], chdir: dir)
+        assert_equal 0, json_status.exitstatus, "stderr: #{json_err}"
+        list_json = JSON.parse(json_out)
+        assert_equal(
+          [
+            ["app/models/concerns/ordered.rb", 5, nil, ["    "]],
+            ["app/models/post.rb", 2, nil, ["  "]],
+            ["app/models/post.rb", 3, nil, ["  "]]
+          ],
+          list_json["mutations"].select { |m| m["mutator"] == "rails_scope_removal" }
+            .map { |m| [m["file_path"], m["start_line"], m["method_scope"], m["after_lines"]] }
+        )
+        assert_equal 6, list_json["mutations"].size
+        assert_equal 2, list_json["ignored"]
+
+        # 4. Run (text): only the unused scope survives
+        run_out, run_err, run_status = run_cli([], chdir: dir)
+        assert_equal 1, run_status.exitstatus, "stderr: #{run_err}\nstdout: #{run_out}"
+        assert_progress_only_stderr(run_err, expected_total: 6, workers: 1)
+        assert_includes run_out, "SURVIVED [rails_scope_removal] app/models/post.rb:3"
+        assert_includes run_out, "Summary: total=6 killed=5 survived=1 timeout=0 ignored=2 score=83.33%"
+
+        # 5. Branch change with an inline directive, and an uncommitted change in the concern
+        run_git!(dir, "checkout", "-b", "feature")
+        branch_source = post_source.sub("  scope :titled, ->(title) { where(title:) }\n", <<~RUBY.gsub(/^/, "  "))
+          scope :titled, ->(title) { where(title:) }
+          scope :draft, -> { where(published: nil) } # rbymtnts:disable rails_scope_removal -- checked by model specs
+          scope :labeled, -> { all } do
+            def labels = map(&:title)
+          end
+        RUBY
+        write_file(dir, "app/models/post.rb", branch_source)
+        run_git!(dir, "add", "app/models/post.rb")
+        run_git!(dir, "commit", "-m", "add branch lines")
+
+        write_file(dir, "app/models/concerns/ordered.rb", ordered_source.sub("    default_scope { order(:position) }\n", "    default_scope { order(:position) }\n    scope :positioned, ->(position) { where(position:) }\n"))
+
+        # --uncommitted --list extracts only the new included line 6
+        unc_out, unc_err, unc_status = run_cli(["--uncommitted", "--list"], chdir: dir)
+        assert_equal 0, unc_status.exitstatus, "stderr: #{unc_err}"
+        assert_includes unc_out, "app/models/concerns/ordered.rb:6 [rails_scope_removal] scope :positioned, ->(position) { where(position:) } -> "
+        assert_includes unc_out, "Total: 1 mutations (ignored: 0)"
+
+        # --base main --format json runs the branch and uncommitted lines; the inline-disabled scope is ignored
+        base_out, base_err, base_status = run_cli(["--base", "main", "--format", "json"], chdir: dir)
+        assert_equal 1, base_status.exitstatus, "stderr: #{base_err}\nstdout: #{base_out}"
+        parsed = JSON.parse(base_out)
+        assert_equal(
+          [
+            ["app/models/concerns/ordered.rb", 6, "scope :positioned, ->(position) { where(position:) }", "survived"],
+            ["app/models/post.rb", 5, "scope :labeled, -> { all } do", "survived"]
+          ],
+          parsed["mutations"].select { |m| m["mutator"] == "rails_scope_removal" }
+            .map { |m| [m["file_path"], m["start_line"], m["original"].lines.first.chomp, m["status"]] }
+        )
+        assert_equal 1, parsed.dig("summary", "ignored")
+      end
+    end
+  end
+
   private
 
   def run_cli(args, chdir:, env: {})

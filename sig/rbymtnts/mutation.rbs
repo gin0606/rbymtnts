@@ -414,6 +414,21 @@ module Rbymtnts
       def callback_call?: (Prism::CallNode call, Array[Symbol] names) -> bool
     end
 
+    class RailsScopeRemoval
+      include RailsDeclarationRemoval
+
+      NAME: String
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+
+      private
+
+      def scope_call?: (Prism::CallNode call) -> bool
+      def default_scope_body?: (Prism::CallNode call, Array[Prism::Node] arguments) -> bool
+      def plain_arguments?: (Array[Prism::Node] arguments) -> bool
+    end
+
     class VisibilityRemoval
       include ClassDeclaration
 

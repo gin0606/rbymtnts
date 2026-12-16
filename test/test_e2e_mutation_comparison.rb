@@ -2125,6 +2125,112 @@ class TestE2EMutationComparison < Minitest::Test
     end
   end
 
+  def test_rails_scope_removal_matches_manual_execution
+    post_source = <<~RUBY
+      class Post < ApplicationRecord
+        include Visible
+        attr_accessor :title, :published, :position, :visible
+
+        default_scope { order(:position) }
+        scope :published, -> { where(published: true) }
+        scope :titled, ->(title) { where(title:) }
+        scope :labeled, -> { all } do
+          def labels = map(&:title).join(",")
+        end
+      end
+    RUBY
+    visible_source = <<~RUBY
+      module Visible
+        extend ActiveSupport::Concern
+
+        included do
+          default_scope { where(visible: true) }
+          scope :at, ->(position) { where(position:) }
+        end
+      end
+    RUBY
+
+    requires = <<~RUBY
+      require "active_support/concern"
+      require "active_record/base"
+      require "application_record"
+      require "concerns/visible"
+      require "post"
+      [["b", true, 2, true], ["a", true, 1, true], ["c", false, 3, true], ["hidden", true, 0, false]].each do |title, published, position, visible|
+        abort("save failed") unless Post.new(title:, published:, position:, visible:).save
+      end
+    RUBY
+
+    # Checks each named scope's response and the rows the default scopes leave
+    detecting_check = requires + <<~RUBY
+      abort("all: \#{Post.all.map(&:title)}") unless Post.all.map(&:title) == %w[a b c]
+      abort("published: \#{Post.published.map(&:title)}") unless Post.published.map(&:title) == %w[a b]
+      abort("titled") unless Post.titled("c").map(&:title) == %w[c]
+      abort("labeled") unless Post.labeled.labels == "a,b,c"
+      abort("at") unless Post.at(2).map(&:title) == %w[b]
+    RUBY
+
+    # Checks only that records are saved, so no removed scope is noticed
+    return_value_check = requires + <<~RUBY
+      abort("unscoped") unless Post.unscoped.count == 4
+    RUBY
+
+    with_inline_project(
+      "app/models/post.rb" => post_source,
+      "app/models/concerns/visible.rb" => visible_source,
+      "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\nend\n",
+      "support/active_record/base.rb" => File.read(File.expand_path("fixtures/active_record/base.rb", __dir__)),
+      "support/active_support/concern.rb" => File.read(File.expand_path("fixtures/active_support/concern.rb", __dir__)),
+      "checks/detecting.rb" => detecting_check,
+      "checks/return_value.rb" => return_value_check
+    ) do |project_dir|
+      mut = lambda do |file_path, source, from, label|
+        assert_equal 1, source.scan(from).size, "Ambiguous fragment for #{label}"
+        expected_mutation(
+          file_path: file_path,
+          mutator: "rails_scope_removal",
+          expected_source: source.sub(from) { from[/\A */] + "\n" },
+          label: label
+        )
+      end
+      post = ->(from, label) { mut.call("app/models/post.rb", post_source, from, label) }
+      visible = ->(from, label) { mut.call("app/models/concerns/visible.rb", visible_source, from, label) }
+
+      expected = [
+        post.call("  default_scope { order(:position) }\n", "default_scope removed"),
+        post.call("  scope :published, -> { where(published: true) }\n", "scope removed"),
+        post.call("  scope :titled, ->(title) { where(title:) }\n", "scope with an argument removed"),
+        post.call("  scope :labeled, -> { all } do\n    def labels = map(&:title).join(\",\")\n  end\n", "scope with an extension block removed"),
+        visible.call("    default_scope { where(visible: true) }\n", "concern included default_scope removed"),
+        visible.call("    scope :at, ->(position) { where(position:) }\n", "concern included scope removed")
+      ]
+      # Only rails_scope_removal is active, so the comparison covers exactly its mutations
+      config_yaml = "disabled_mutators:\n" + (Rbymtnts::Mutators::DEFAULT_NAMES - ["rails_scope_removal"]).map { |name| "  - #{name}\n" }.join
+      ruby = "#{RbConfig.ruby} -Iapp/models:support"
+      target_paths = ["app/models/post.rb", "app/models/concerns/visible.rb"]
+
+      detecting_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: expected,
+        test_command: "#{ruby} checks/detecting.rb",
+        target_paths: target_paths,
+        config_yaml: config_yaml
+      )
+      expected.each { |m| assert_equal "killed", detecting_report.status_for(m), "Unexpected status for #{m.label}" }
+      assert_equal 0, detecting_report.cli_exit_status
+
+      return_value_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: expected,
+        test_command: "#{ruby} checks/return_value.rb",
+        target_paths: target_paths,
+        config_yaml: config_yaml
+      )
+      expected.each { |m| assert_equal "survived", return_value_report.status_for(m), "Unexpected status for #{m.label}" }
+      assert_equal 1, return_value_report.cli_exit_status
+    end
+  end
+
   private
 
   def fixture_project(name)

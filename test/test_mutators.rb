@@ -426,7 +426,7 @@ class TestMutators < Minitest::Test
 
   def test_default_mutators_include_all_default_categories
     assert_equal(
-      %w[boolean conditional logical comparison arithmetic method_body method_call safe_navigation numeric_literal numeric_boundary string_literal superclass_removal mixin_removal declaration_removal attr_accessor statement_removal rails_validation_removal rails_callback_removal],
+      %w[boolean conditional logical comparison arithmetic method_body method_call safe_navigation numeric_literal numeric_boundary string_literal superclass_removal mixin_removal declaration_removal attr_accessor statement_removal rails_validation_removal rails_callback_removal rails_scope_removal],
       Rbymtnts::Generator.default_mutators.map(&:name)
     )
     refute_includes Rbymtnts::Generator.default_mutators.map(&:name), "alias_swap"
@@ -5182,6 +5182,313 @@ class TestMutators < Minitest::Test
       euc_mutations.map { |m| m.apply(euc_source.b) }
     )
     assert_equal ["    after_save :記録 # 保存後"], euc_mutations.fetch(0).before_lines
+  end
+
+  def test_rails_scope_removal_removes_each_scope_and_default_scope_declaration_whole
+    source = <<~RUBY
+      class User < ApplicationRecord
+        scope :active, -> { where(active: true) }
+        scope :named, ->(name) { where(name: name) }
+        scope(:recent, -> { order(created_at: :desc) })
+        scope :published, lambda { where.not(published_at: nil) }
+        scope :visible, proc { where(hidden: false) }
+        scope "by_role", ->(role) { where(role:) }
+        scope :finder, PublishedQuery.new
+        scope :with_extension, -> { all } do
+          def labels = map(&:name)
+        end
+        scope :with_block_argument, -> { all }, &EXTENSION
+        scope :multi_line,
+          -> { where(a: 1).order(:b) } # kept
+        scope :pair_one, -> { all }; scope :pair_two, -> { none } # pair
+        default_scope { where(deleted_at: nil) }
+        default_scope -> { order(:position) }
+        default_scope(all_queries: true) { where(tenant_id: 1) }
+        default_scope -> { where(kind: "a") }, all_queries: true
+        default_scope do
+          where(<<~SQL)
+            archived = 0
+          SQL
+        end
+        default_scope(&DEFAULT_FILTER)
+        default_scope PublishedQuery.new
+        default_scope(IGNORED_BODY) { where(active: true) }
+      rescue NameError
+        scope :in_rescue, -> { all }
+      end
+
+      class LegacyRecord < ::ActiveRecord::Base
+        scope :legacy, -> { all }
+        default_scope { where(legacy: true) }
+      end
+
+      module Visible
+        extend ActiveSupport::Concern
+
+        included do
+          scope :visible_in_concern, -> { where(visible: true) }
+          default_scope { order(:id) }
+        end
+      end
+
+      module Braced
+        extend ::ActiveSupport::Concern
+        included { scope :braced, -> { all } }
+      end
+    RUBY
+
+    mutations = Rbymtnts::Generator.for_mutators(%w[rails_scope_removal]).generate("app/models/user.rb", source)
+
+    expected = [
+      [2, "scope :active, -> { where(active: true) }"],
+      [3, "scope :named, ->(name) { where(name: name) }"],
+      [4, "scope(:recent, -> { order(created_at: :desc) })"],
+      [5, "scope :published, lambda { where.not(published_at: nil) }"],
+      [6, "scope :visible, proc { where(hidden: false) }"],
+      [7, "scope \"by_role\", ->(role) { where(role:) }"],
+      [8, "scope :finder, PublishedQuery.new"],
+      [9, "scope :with_extension, -> { all } do\n    def labels = map(&:name)\n  end"],
+      [12, "scope :with_block_argument, -> { all }, &EXTENSION"],
+      [13, "scope :multi_line,\n    -> { where(a: 1).order(:b) }"],
+      [15, "scope :pair_one, -> { all }"],
+      [15, "scope :pair_two, -> { none }"],
+      [16, "default_scope { where(deleted_at: nil) }"],
+      [17, "default_scope -> { order(:position) }"],
+      [18, "default_scope(all_queries: true) { where(tenant_id: 1) }"],
+      [19, "default_scope -> { where(kind: \"a\") }, all_queries: true"],
+      [20, "default_scope do\n    where(<<~SQL)\n      archived = 0\n    SQL\n  end"],
+      [25, "default_scope(&DEFAULT_FILTER)"],
+      [26, "default_scope PublishedQuery.new"],
+      # The block replaces the argument
+      [27, "default_scope(IGNORED_BODY) { where(active: true) }"],
+      [29, "scope :in_rescue, -> { all }"],
+      [33, "scope :legacy, -> { all }"],
+      [34, "default_scope { where(legacy: true) }"],
+      [41, "scope :visible_in_concern, -> { where(visible: true) }"],
+      [42, "default_scope { order(:id) }"],
+      [48, "scope :braced, -> { all }"]
+    ]
+    assert_equal expected, mutations.map { |m| [m.start_line, m.original] }
+    # Each declaration is removed whole, once, so its body, extension block and options are never removed on their own.
+    expected.each do |line, original|
+      mutation = mutations.find { |m| m.start_line == line && m.original == original }
+      assert_equal "rails_scope_removal", mutation.mutator
+      assert_equal "", mutation.replacement
+      assert_nil mutation.method_scope
+      assert_equal source.sub(original) { "" }, mutation.apply(source)
+      assert Prism.parse(mutation.apply(source), version: "current").success?
+    end
+    pair = mutations.select { |m| m.start_line == 15 }.map { |m| m.after_lines }
+    assert_equal [["  ; scope :pair_two, -> { none } # pair"], ["  scope :pair_one, -> { all };  # pair"]], pair
+    assert_equal ["   # kept"], mutations.find { |m| m.start_line == 13 }.after_lines
+  end
+
+  def test_rails_scope_removal_skips_class_methods_query_calls_other_shapes_nested_dsl_and_non_rails_classes
+    source = <<~RUBY
+      class User < ApplicationRecord
+        scope :control, -> { all }
+        def self.active = where(active: true)
+        def self.default_scope = where(deleted_at: nil)
+        class << self
+          def recent = order(:id)
+          scope :in_singleton, -> { all }
+        end
+        where(active: true)
+        order(:id)
+        named_scope :rails_2_api, conditions: { active: true }
+        scopes :plural
+        unscoped
+        scope
+        scope :missing_body
+        scope :block_only do
+          where(a: 1)
+        end
+        scope :extra, -> { all }, :third
+        scope :keyword_option, if: :flag?
+        scope :with_keywords, -> { all }, if: :flag?
+        scope :hash_body, { active: true }
+        scope({ name: :a }, -> { all })
+        scope(*SCOPE_ARGS)
+        scope :splat_body, *BODIES
+        default_scope
+        default_scope all_queries: true
+        default_scope({ active: true })
+        default_scope(*FILTERS)
+        default_scope -> { all }, -> { none }
+        default_scope(:extra, :arguments) { all }
+        default_scope def active_only = where(active: true)
+        default_scope (def all_rows = all)
+        self.scope :with_receiver, -> { all }
+        User.default_scope { all }
+        scope :modified, -> { all } if Rails.env.production?
+        scope :rescued, -> { all } rescue nil
+        x = scope :assigned, -> { all }
+        with_options if: :flag? do
+          scope :in_with_options, -> { all }
+        end
+        def setup
+          scope :in_def, -> { all }
+          default_scope { all }
+        end
+        class Nested
+          scope :in_nested_class, -> { all }
+        end
+        module Helpers
+          default_scope { all }
+        end
+      end
+
+      class Query
+        def self.scope(*) = nil
+        scope :plain_ruby, -> { all }
+        default_scope { all }
+      end
+
+      class SearchForm
+        include ActiveModel::Model
+        scope :active_model, -> { all }
+      end
+
+      class Admin < User
+        scope :indirect, -> { all }
+      end
+
+      class Widget < BaseRecord
+        default_scope { all }
+      end
+
+      class PostsController < ApplicationController
+        scope :in_controller, -> { all }
+      end
+
+      Rails.application.routes.draw do
+        scope :admin, -> { true } do
+          resources :posts
+        end
+      end
+
+      module Visible
+        extend ActiveSupport::Concern
+        scope :module_body, -> { all }
+
+        class_methods do
+          scope :in_class_methods, -> { all }
+        end
+
+        included(base) do
+          scope :included_with_argument, -> { all }
+        end
+
+        included do
+          scope :concern_control, -> { all }
+          with_options if: :flag? do
+            default_scope { all }
+          end
+        end
+
+        module Inner
+          included do
+            scope :leaked_to_inner_module, -> { all }
+          end
+        end
+      end
+
+      module PlainIncluded
+        included do
+          scope :not_a_concern, -> { all }
+        end
+      end
+
+      scope :top_level, -> { all }
+      default_scope { all }
+    RUBY
+
+    mutations = Rbymtnts::Generator.for_mutators(%w[rails_scope_removal]).generate("app/models/user.rb", source)
+
+    # Only the control declarations written directly in the model body and the concern's included block remain.
+    assert_equal(
+      [[2, "scope :control, -> { all }"], [96, "scope :concern_control, -> { all }"]],
+      mutations.map { |m| [m.start_line, m.original] }
+    )
+  end
+
+  def test_rails_scope_removal_skips_class_body_locals_and_method_definitions_and_heredoc_overlaps
+    source = <<~RUBY
+      class User < ApplicationRecord
+        scope :local_body, (ordered = -> { order(:id) })
+        scope :reuses_local, ordered
+        scope :lambda_local, -> { limit = 3; limit(limit) }
+        scope :defined_in_arguments, def self.finder = all
+        scope :defined_before_body, (def helper = 1; -> { all })
+        scope :defines_in_extension, -> { all } do
+          def in_extension = nil
+        end
+        bar(<<~X); scope :single_line, -> { all }
+          other body
+        X
+        foo(<<~X); default_scope do
+          heredoc body
+        X
+          all
+        end
+        scope :interpolated, -> { where(<<~SQL) }
+          a = 1
+        SQL
+      end
+    RUBY
+
+    mutations = Rbymtnts::Generator.for_mutators(%w[rails_scope_removal]).generate("app/models/user.rb", source)
+
+    assert_equal(
+      [
+        [3, "scope :reuses_local, ordered"],
+        # Locals that stay inside a lambda, and methods defined on the scope's extension module
+        [4, "scope :lambda_local, -> { limit = 3; limit(limit) }"],
+        [7, "scope :defines_in_extension, -> { all } do\n    def in_extension = nil\n  end"],
+        [10, "scope :single_line, -> { all }"]
+      ],
+      mutations.map { |m| [m.start_line, m.original] }
+    )
+    mutations.each { |m| assert Prism.parse(m.apply(source), version: "current").success?, "Expected valid Ruby:\n#{m.apply(source)}" }
+  end
+
+  def test_rails_scope_removal_preserves_bom_crlf_and_non_utf8_encodings
+    crlf_lines = [
+      "\xEF\xBB\xBFclass Post投稿 < ApplicationRecord", "  scope :公開, -> { where(状態: \"公開\") } # 一覧", "  default_scope do",
+      "    order(:作成日) # 新しい順", "  end", "end"
+    ]
+    crlf_source = crlf_lines.map { |line| "#{line}\r\n" }.join.b
+    crlf_mutations = Rbymtnts::Generator.for_mutators(%w[rails_scope_removal]).generate("app/models/crlf.rb", crlf_source)
+    assert_equal(
+      [
+        replace_once(crlf_source, "scope :公開, -> { where(状態: \"公開\") } #".b, " #".b),
+        replace_once(crlf_source, "default_scope do\r\n    order(:作成日) # 新しい順\r\n  end".b, "".b)
+      ],
+      crlf_mutations.map { |m| m.apply(crlf_source) }
+    )
+    assert_equal ["  scope :公開, -> { where(状態: \"公開\") } # 一覧"], crlf_mutations.fetch(0).before_lines
+    assert_equal ["   # 一覧"], crlf_mutations.fetch(0).after_lines
+
+    euc_source = <<~RUBY.encode("EUC-JP")
+      # encoding: euc-jp
+      module Visibility公開範囲
+        extend ActiveSupport::Concern
+        included do
+          scope :公開, -> { where(状態: "公開") } # 一覧
+          default_scope { order(:番号) }
+        end
+      end
+    RUBY
+    euc_mutations = []
+    assert_silent { euc_mutations = Rbymtnts::Generator.for_mutators(%w[rails_scope_removal]).generate("app/models/euc.rb", euc_source) }
+    assert_equal(
+      [
+        replace_once(euc_source.b, "scope :公開, -> { where(状態: \"公開\") } #".encode("EUC-JP").b, " #".b),
+        replace_once(euc_source.b, "    default_scope { order(:番号) }\n".encode("EUC-JP").b, "    \n".b)
+      ],
+      euc_mutations.map { |m| m.apply(euc_source.b) }
+    )
+    assert_equal ["    scope :公開, -> { where(状態: \"公開\") } # 一覧"], euc_mutations.fetch(0).before_lines
   end
 
   private

@@ -1,10 +1,27 @@
 # frozen_string_literal: true
 
-# Minimal stand-in for the validation and callback declarations of ActiveRecord::Base, so that
-# end-to-end tests can load models without depending on Rails. Only the options the tests use are
-# supported, and `save` runs the callbacks of a create followed by its commit.
+# Minimal stand-in for the validation, callback and scope declarations of ActiveRecord::Base, so
+# that end-to-end tests can load models without depending on Rails. Only the options the tests use
+# are supported, `save` runs the callbacks of a create followed by its commit, and saved records
+# are kept in memory for the scopes to query.
 module ActiveRecord
   class StrictValidationFailed < StandardError; end
+
+  class Relation
+    include Enumerable
+
+    def initialize(records)
+      @records = records
+    end
+
+    def all = self
+
+    def where(**conditions) = Relation.new(@records.select { |record| conditions.all? { |name, value| record.public_send(name) == value } })
+
+    def order(name) = Relation.new(@records.sort_by { |record| record.public_send(name) })
+
+    def each(&) = @records.each(&)
+  end
 
   class Errors
     def initialize
@@ -46,6 +63,29 @@ module ActiveRecord
         inherited + own_validations
       end
 
+      def records = (@records ||= [])
+
+      def unscoped = Relation.new(records)
+
+      def all = default_scopes.inject(unscoped) { |relation, scope| relation.instance_exec(&scope) }
+
+      def default_scopes
+        inherited = (superclass < Base) ? superclass.default_scopes : []
+        inherited + own_default_scopes
+      end
+
+      def default_scope(scope = nil, all_queries: nil, &block)
+        own_default_scopes << (block || scope)
+      end
+
+      def scope(name, body, &block)
+        extension = Module.new(&block) if block
+        define_singleton_method(name) do |*args|
+          relation = all.instance_exec(*args, &body)
+          extension ? relation.extend(extension) : relation
+        end
+      end
+
       def validates(*attributes, presence: false)
         validates_presence_of(*attributes) if presence
       end
@@ -79,6 +119,8 @@ module ActiveRecord
 
       def own_callbacks = (@own_callbacks ||= [])
 
+      def own_default_scopes = (@own_default_scopes ||= [])
+
       def blank?(value) = value.nil? || value.to_s.strip.empty?
     end
 
@@ -100,7 +142,10 @@ module ActiveRecord
     def save
       return false unless valid?
 
-      run_callbacks(:save) { @persisted = true }
+      run_callbacks(:save) do
+        self.class.records << self unless persisted?
+        @persisted = true
+      end
       run_callbacks(:create_commit) {}
       true
     end
