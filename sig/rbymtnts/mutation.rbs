@@ -367,8 +367,22 @@ module Rbymtnts
       def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
     end
 
-    class RailsValidationRemoval
+    module RailsDeclarationRemoval
       include ClassDeclaration
+
+      private
+
+      def mutate_rails_declarations: (Array[Prism::Node] statements) { (Prism::CallNode call) -> bool } -> Array[[Prism::Location, String]]
+      def non_option_arguments?: (Prism::CallNode call) -> bool
+      def sole_def_argument: (Prism::CallNode call) -> Prism::Node?
+      def modifier_removal: (Prism::CallNode call, Prism::Node argument) -> [Prism::Location, String]
+      def defines_method_or_local?: (Prism::CallNode call) -> bool
+      def heredoc_body_outside?: (Prism::CallNode call) -> bool
+      def after_heredoc_opener?: (Prism::CallNode call) -> bool
+    end
+
+    class RailsValidationRemoval
+      include RailsDeclarationRemoval
 
       NAME: String
       TARGET_NAMES: Array[Symbol]
@@ -379,11 +393,6 @@ module Rbymtnts
       private
 
       def validation_call?: (Prism::CallNode call) -> bool
-      def sole_def_argument: (Prism::CallNode call) -> Prism::Node?
-      def modifier_removal: (Prism::CallNode call, Prism::Node argument) -> [Prism::Location, String]
-      def defines_method_or_local?: (Prism::CallNode call) -> bool
-      def heredoc_body_outside?: (Prism::CallNode call) -> bool
-      def after_heredoc_opener?: (Prism::CallNode call) -> bool
     end
 
     class VisibilityRemoval
