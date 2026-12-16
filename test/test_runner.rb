@@ -629,6 +629,7 @@ class TestRunner < Minitest::Test
           - conditional
           - method_body
           - numeric_literal
+          - numeric_boundary
       YAML
       config = Rbymtnts::Config.load(root: dir)
       list_result = Rbymtnts::Runner.new(config: config, root: dir).list
@@ -636,8 +637,8 @@ class TestRunner < Minitest::Test
       assert_equal "boolean", list_result.mutations.first.mutator
       assert_equal "true", list_result.mutations.first.original
       assert_equal "false", list_result.mutations.first.replacement
-      # method_body and numeric_literal are ignored (2); conditional `true -> false` is still tested via boolean so not counted as ignored
-      assert_equal 2, list_result.ignored_count
+      # method_body (1) + shared `1 -> 0` (1) + numeric_boundary `1 -> 2` (1) = 3; conditional `true -> false` is still tested via boolean so not counted as ignored
+      assert_equal 3, list_result.ignored_count
 
       # Disabling BOTH conditional and boolean counts the shared `true -> false` mutant ONCE
       File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
@@ -647,18 +648,19 @@ class TestRunner < Minitest::Test
           - boolean
           - method_body
           - numeric_literal
+          - numeric_boundary
       YAML
       both_config = Rbymtnts::Config.load(root: dir)
       both_list = Rbymtnts::Runner.new(config: both_config, root: dir).list
       assert_equal 0, both_list.mutations.size
-      assert_equal 3, both_list.ignored_count
+      assert_equal 4, both_list.ignored_count
     end
   end
 
   def test_aggregates_mutations_and_ignored_counts_across_multiple_files_independently
     Dir.mktmpdir do |dir|
       FileUtils.mkdir_p(File.join(dir, "lib"))
-      # File A has an unclosed block disable for boolean; active: 1 arithmetic + 1 numeric_literal, ignored: 1 boolean + 1 method_body
+      # File A has an unclosed block disable for boolean; active: 1 arithmetic + 1 numeric_literal + 1 numeric_boundary, ignored: 1 boolean + 1 method_body
       File.write(File.join(dir, "lib/alpha.rb"), <<~RUBY)
         def alpha(x)
           # rbymtnts:disable boolean
@@ -666,7 +668,7 @@ class TestRunner < Minitest::Test
           x + 1
         end
       RUBY
-      # File B must NOT inherit File A's unclosed block disable; active: 1 boolean + 1 numeric_literal, ignored: 1 method_body + 1 arithmetic
+      # File B must NOT inherit File A's unclosed block disable; active: 1 boolean + 1 numeric_literal + 1 numeric_boundary, ignored: 1 method_body + 1 arithmetic
       File.write(File.join(dir, "lib/beta.rb"), <<~RUBY)
         def beta(x)
           flag = true
@@ -688,9 +690,11 @@ class TestRunner < Minitest::Test
       stub = StubCommandRunner.new([
         cmd_result(exit_status: 0, duration: 0.1), # baseline
         cmd_result(exit_status: 1, duration: 0.1), # alpha arithmetic -> killed
-        cmd_result(exit_status: 1, duration: 0.1), # alpha numeric_literal -> killed
+        cmd_result(exit_status: 1, duration: 0.1), # alpha numeric_literal (1 -> 0) -> killed
+        cmd_result(exit_status: 1, duration: 0.1), # alpha numeric_boundary (1 -> 2) -> killed
         cmd_result(exit_status: 1, duration: 0.1), # beta boolean -> killed
-        cmd_result(exit_status: 1, duration: 0.1)  # beta numeric_literal -> killed
+        cmd_result(exit_status: 1, duration: 0.1), # beta numeric_literal (1 -> 0) -> killed
+        cmd_result(exit_status: 1, duration: 0.1)  # beta numeric_boundary (1 -> 2) -> killed
       ])
       runner = Rbymtnts::Runner.new(config: config, root: dir, command_runner: stub)
 
@@ -699,17 +703,19 @@ class TestRunner < Minitest::Test
         [
           ["lib/alpha.rb", "arithmetic"],
           ["lib/alpha.rb", "numeric_literal"],
+          ["lib/alpha.rb", "numeric_boundary"],
           ["lib/beta.rb", "boolean"],
-          ["lib/beta.rb", "numeric_literal"]
+          ["lib/beta.rb", "numeric_literal"],
+          ["lib/beta.rb", "numeric_boundary"]
         ],
         list_result.mutations.map { |m| [m.file_path, m.mutator] }
       )
       assert_equal 4, list_result.ignored_count
 
       run_result = runner.run
-      assert_equal 5, stub.calls.size
-      assert_equal 4, run_result.summary.total
-      assert_equal 4, run_result.summary.killed
+      assert_equal 7, stub.calls.size
+      assert_equal 6, run_result.summary.total
+      assert_equal 6, run_result.summary.killed
       assert_equal 4, run_result.summary.ignored
     end
   end
@@ -776,7 +782,7 @@ class TestRunner < Minitest::Test
         #   - method_body (lines 3..6) overlaps 5..6 -> active
         #   - line 3 (ignored_unchanged) does NOT overlap either hunk -> skipped (NOT in ignored_count)
         #   - line 4 (a + 1) does NOT overlap either hunk -> skipped
-        #   - line 5 (b + 20) overlaps 5..6 -> active arithmetic + numeric_literal
+        #   - line 5 (b + 20) overlaps 5..6 -> active arithmetic + numeric_literal + numeric_boundary (19, 21)
         #   - line 6 (x + y # rbymtnts:disable arithmetic) overlaps 5..6 -> counted in ignored_count (1)
         #   - line 10 (false) overlaps 10..10 -> active method_body + boolean
         # lib/excluded.rb -> excluded by config exclude
@@ -788,6 +794,8 @@ class TestRunner < Minitest::Test
             ["lib/sample.rb", 3, 6, "method_body"],
             ["lib/sample.rb", 5, 5, "arithmetic"],
             ["lib/sample.rb", 5, 5, "numeric_literal"],
+            ["lib/sample.rb", 5, 5, "numeric_boundary"],
+            ["lib/sample.rb", 5, 5, "numeric_boundary"],
             ["lib/sample.rb", 10, 10, "method_body"],
             ["lib/sample.rb", 10, 10, "boolean"],
             ["lib/untracked.rb", 2, 2, "method_body"],

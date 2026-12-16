@@ -12,6 +12,7 @@ module Rbymtnts
       MethodCall::NAME => MethodCall,
       SafeNavigation::NAME => SafeNavigation,
       NumericLiteral::NAME => NumericLiteral,
+      NumericBoundary::NAME => NumericBoundary,
       StringLiteral::NAME => StringLiteral,
       SuperclassRemoval::NAME => SuperclassRemoval,
       MixinRemoval::NAME => MixinRemoval,

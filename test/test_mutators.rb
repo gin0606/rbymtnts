@@ -426,7 +426,7 @@ class TestMutators < Minitest::Test
 
   def test_default_mutators_include_all_default_categories
     assert_equal(
-      %w[boolean conditional logical comparison arithmetic method_body method_call safe_navigation numeric_literal string_literal superclass_removal mixin_removal declaration_removal attr_accessor statement_removal],
+      %w[boolean conditional logical comparison arithmetic method_body method_call safe_navigation numeric_literal numeric_boundary string_literal superclass_removal mixin_removal declaration_removal attr_accessor statement_removal],
       Rbymtnts::Generator.default_mutators.map(&:name)
     )
     refute_includes Rbymtnts::Generator.default_mutators.map(&:name), "alias_swap"
@@ -1219,15 +1219,16 @@ class TestMutators < Minitest::Test
     generator = Rbymtnts::Generator.new
 
     mutations = generator.generate("lib/dup.rb", "if true\n  1\nend\n")
-    assert_equal 2, mutations.size
-    assert_equal %w[conditional numeric_literal], mutations.map(&:mutator)
-    assert_equal %w[false 0], mutations.map(&:replacement)
+    assert_equal 3, mutations.size
+    assert_equal %w[conditional numeric_literal numeric_boundary], mutations.map(&:mutator)
+    assert_equal %w[false 0 2], mutations.map(&:replacement)
 
     paren_mutations = generator.generate("lib/dup_paren.rb", "if(true)\n  1\nend\n")
-    assert_equal 2, paren_mutations.size
-    assert_equal %w[conditional numeric_literal], paren_mutations.map(&:mutator)
-    assert_equal "if(false)\n  1\nend\n", paren_mutations.first.apply("if(true)\n  1\nend\n")
-    assert_equal "if(true)\n  0\nend\n", paren_mutations.last.apply("if(true)\n  1\nend\n")
+    assert_equal 3, paren_mutations.size
+    assert_equal %w[conditional numeric_literal numeric_boundary], paren_mutations.map(&:mutator)
+    assert_equal "if(false)\n  1\nend\n", paren_mutations[0].apply("if(true)\n  1\nend\n")
+    assert_equal "if(true)\n  0\nend\n", paren_mutations[1].apply("if(true)\n  1\nend\n")
+    assert_equal "if(true)\n  2\nend\n", paren_mutations[2].apply("if(true)\n  1\nend\n")
   end
 
   def test_handles_deeply_nested_expressions_without_stack_overflow
@@ -3001,6 +3002,447 @@ class TestMutators < Minitest::Test
     active, ignored = default_gen.generate_filtered("lib/post.rb", post_source) { |m| m.mutator == "method_body" }
     assert_equal ["statement_removal"], active.map(&:mutator)
     assert_equal 1, ignored
+  end
+
+  def test_numeric_boundary_mutator_covers_all_integer_forms_and_positions
+    source = <<~RUBY
+      class Boundaries
+        ZERO = 0 # keep comment
+        ZERO_UNDERSCORE = 0_0
+        ZERO_HEX = 0x0
+        ZERO_BIN = 0b0
+        ZERO_OCT = 0o0
+        ZERO_DEC = 0d0
+        ZERO_LEGACY = 00
+        NEG_ZERO = -0
+        POS_ZERO = +0
+        MAX_RETRIES = 3
+        NEG_OFFSET = -5
+        POS_SIGNED = +7
+        HEX_LIMIT = 0x10
+        NEG_HEX = -0x10
+        BIN_MASK = 0b101
+        NEG_BIN = -0b101
+        OCT_MODE = 0o755
+        DEC_COUNT = 0d12
+        LEGACY_OCT = 010
+        UNDERSCORE_NUM = 1_000
+        BIG_NUM = 100_000_000_000_000_000_000
+
+        validates :age, min: 0, max: 18
+
+        def evaluate(arr, x, limit = 0, offset: -1)
+          foo(0)
+          bar -1
+          r1 = 0..10
+          r2 = -5...-1
+          r3 = ..0
+          r4 = 0..
+          s1 = arr[0]
+          s2 = arr[-1]
+          s3 = arr[1, 2]
+          c1 = x < 10
+          c2 = x >= -1
+          h = {0 => 1, k: 0}
+          interp = "\#{0}"
+          case x
+          when 0
+            :zero
+          else
+            [r1, r2, r3, r4, s1, s2, s3, c1, c2, h, interp]
+          end
+        end
+
+        def endless_zero = 0
+      end
+    RUBY
+
+    generator = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::NumericBoundary.new])
+    mutations = generator.generate("lib/boundaries.rb", source)
+
+    assert mutations.all? { |m| m.mutator == "numeric_boundary" }
+    assert_equal 90, mutations.size
+
+    applied = mutations.map { |m| m.apply(source) }
+    expected_pairs = [
+      ["ZERO = 0 # keep comment", "ZERO = -1 # keep comment"],
+      ["ZERO = 0 # keep comment", "ZERO = 1 # keep comment"],
+      ["ZERO_UNDERSCORE = 0_0", "ZERO_UNDERSCORE = -1"],
+      ["ZERO_UNDERSCORE = 0_0", "ZERO_UNDERSCORE = 1"],
+      ["ZERO_HEX = 0x0", "ZERO_HEX = -1"],
+      ["ZERO_HEX = 0x0", "ZERO_HEX = 1"],
+      ["ZERO_BIN = 0b0", "ZERO_BIN = -1"],
+      ["ZERO_BIN = 0b0", "ZERO_BIN = 1"],
+      ["ZERO_OCT = 0o0", "ZERO_OCT = -1"],
+      ["ZERO_OCT = 0o0", "ZERO_OCT = 1"],
+      ["ZERO_DEC = 0d0", "ZERO_DEC = -1"],
+      ["ZERO_DEC = 0d0", "ZERO_DEC = 1"],
+      ["ZERO_LEGACY = 00", "ZERO_LEGACY = -1"],
+      ["ZERO_LEGACY = 00", "ZERO_LEGACY = 1"],
+      ["NEG_ZERO = -0", "NEG_ZERO = -1"],
+      ["NEG_ZERO = -0", "NEG_ZERO = 1"],
+      ["POS_ZERO = +0", "POS_ZERO = -1"],
+      ["POS_ZERO = +0", "POS_ZERO = 1"],
+      ["MAX_RETRIES = 3", "MAX_RETRIES = 2"],
+      ["MAX_RETRIES = 3", "MAX_RETRIES = 4"],
+      ["NEG_OFFSET = -5", "NEG_OFFSET = -6"],
+      ["NEG_OFFSET = -5", "NEG_OFFSET = -4"],
+      ["POS_SIGNED = +7", "POS_SIGNED = 6"],
+      ["POS_SIGNED = +7", "POS_SIGNED = 8"],
+      ["HEX_LIMIT = 0x10", "HEX_LIMIT = 15"],
+      ["HEX_LIMIT = 0x10", "HEX_LIMIT = 17"],
+      ["NEG_HEX = -0x10", "NEG_HEX = -17"],
+      ["NEG_HEX = -0x10", "NEG_HEX = -15"],
+      ["BIN_MASK = 0b101", "BIN_MASK = 4"],
+      ["BIN_MASK = 0b101", "BIN_MASK = 6"],
+      ["NEG_BIN = -0b101", "NEG_BIN = -6"],
+      ["NEG_BIN = -0b101", "NEG_BIN = -4"],
+      ["OCT_MODE = 0o755", "OCT_MODE = 492"],
+      ["OCT_MODE = 0o755", "OCT_MODE = 494"],
+      ["DEC_COUNT = 0d12", "DEC_COUNT = 11"],
+      ["DEC_COUNT = 0d12", "DEC_COUNT = 13"],
+      ["LEGACY_OCT = 010", "LEGACY_OCT = 7"],
+      ["LEGACY_OCT = 010", "LEGACY_OCT = 9"],
+      ["UNDERSCORE_NUM = 1_000", "UNDERSCORE_NUM = 999"],
+      ["UNDERSCORE_NUM = 1_000", "UNDERSCORE_NUM = 1001"],
+      ["BIG_NUM = 100_000_000_000_000_000_000", "BIG_NUM = 99999999999999999999"],
+      ["BIG_NUM = 100_000_000_000_000_000_000", "BIG_NUM = 100000000000000000001"],
+      ["min: 0, max: 18", "min: -1, max: 18"],
+      ["min: 0, max: 18", "min: 1, max: 18"],
+      ["min: 0, max: 18", "min: 0, max: 17"],
+      ["min: 0, max: 18", "min: 0, max: 19"],
+      ["limit = 0, offset: -1", "limit = -1, offset: -1"],
+      ["limit = 0, offset: -1", "limit = 1, offset: -1"],
+      ["limit = 0, offset: -1", "limit = 0, offset: -2"],
+      ["limit = 0, offset: -1", "limit = 0, offset: 0"],
+      ["foo(0)", "foo(-1)"],
+      ["foo(0)", "foo(1)"],
+      ["bar -1", "bar -2"],
+      ["bar -1", "bar 0"],
+      ["r1 = 0..10", "r1 = -1..10"],
+      ["r1 = 0..10", "r1 = 1..10"],
+      ["r1 = 0..10", "r1 = 0..9"],
+      ["r1 = 0..10", "r1 = 0..11"],
+      ["r2 = -5...-1", "r2 = -6...-1"],
+      ["r2 = -5...-1", "r2 = -4...-1"],
+      ["r2 = -5...-1", "r2 = -5...-2"],
+      ["r2 = -5...-1", "r2 = -5...0"],
+      ["r3 = ..0", "r3 = ..-1"],
+      ["r3 = ..0", "r3 = ..1"],
+      ["r4 = 0..", "r4 = -1.."],
+      ["r4 = 0..", "r4 = 1.."],
+      ["s1 = arr[0]", "s1 = arr[-1]"],
+      ["s1 = arr[0]", "s1 = arr[1]"],
+      ["s2 = arr[-1]", "s2 = arr[-2]"],
+      ["s2 = arr[-1]", "s2 = arr[0]"],
+      ["s3 = arr[1, 2]", "s3 = arr[0, 2]"],
+      ["s3 = arr[1, 2]", "s3 = arr[2, 2]"],
+      ["s3 = arr[1, 2]", "s3 = arr[1, 1]"],
+      ["s3 = arr[1, 2]", "s3 = arr[1, 3]"],
+      ["c1 = x < 10", "c1 = x < 9"],
+      ["c1 = x < 10", "c1 = x < 11"],
+      ["c2 = x >= -1", "c2 = x >= -2"],
+      ["c2 = x >= -1", "c2 = x >= 0"],
+      ["h = {0 => 1, k: 0}", "h = {-1 => 1, k: 0}"],
+      ["h = {0 => 1, k: 0}", "h = {1 => 1, k: 0}"],
+      ["h = {0 => 1, k: 0}", "h = {0 => 0, k: 0}"],
+      ["h = {0 => 1, k: 0}", "h = {0 => 2, k: 0}"],
+      ["h = {0 => 1, k: 0}", "h = {0 => 1, k: -1}"],
+      ["h = {0 => 1, k: 0}", "h = {0 => 1, k: 1}"],
+      ["interp = \"\#{0}\"", "interp = \"\#{-1}\""],
+      ["interp = \"\#{0}\"", "interp = \"\#{1}\""],
+      ["when 0", "when -1"],
+      ["when 0", "when 1"],
+      ["def endless_zero = 0", "def endless_zero = -1"],
+      ["def endless_zero = 0", "def endless_zero = 1"]
+    ]
+    expected_pairs.each do |from, to|
+      assert_includes applied, source.sub(from, to), "Expected mutation #{from.inspect} -> #{to.inspect}"
+    end
+    applied.each do |code|
+      assert Prism.parse(code, version: "current").success?, "Expected valid Ruby:\n#{code}"
+    end
+  end
+
+  def test_numeric_boundary_mutator_preserves_unary_signs_operators_and_precedence
+    generator = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::NumericBoundary.new])
+
+    # Power operator `**` binds tighter than unary `-`, so negative base replacements must be parenthesized
+    power_cases = [
+      ["0**2", 0, ["(-1)**2", "1**2"]],
+      ["0 ** 2", 0, ["(-1) ** 2", "1 ** 2"]],
+      ["0 \\\n** 2", 0, ["(-1) \\\n** 2", "1 \\\n** 2"]],
+      ["0 \\\r\n** 2", 0, ["(-1) \\\r\n** 2", "1 \\\r\n** 2"]],
+      ["0 * 2", 0, ["-1 * 2", "1 * 2"]],
+      ["-0**2", 1, ["-(-1)**2", "-1**2"]],
+      ["+0**2", 0, ["(-1)**2", "1**2"]],
+      ["-1**2", 1, ["-0**2", "-2**2"]],
+      ["(-1)**2", 1, ["(-2)**2", "(0)**2"]],
+      ["2**0", 3, ["2**-1", "2**1"]],
+      ["2**0**2", 3, ["2**(-1)**2", "2**1**2"]]
+    ]
+    power_cases.each do |expr, target_offset, expected_exprs|
+      muts = generator.generate("lib/pow.rb", expr)
+      target_muts = muts.select { |m| m.start_offset == target_offset }
+      assert_equal expected_exprs, target_muts.map { |m| m.apply(expr) }, "For #{expr.inspect}"
+      expected_exprs.each do |mut_expr|
+        assert Prism.parse(mut_expr, version: "current").success?, "Expected valid Ruby: #{mut_expr.inspect}"
+      end
+    end
+
+    # Verify AST binding directly: `(-1)**2` is `CallNode(:**)` with `ParenthesesNode(-1)` receiver, NOT `-@` outside `**`
+    pow_ast = Prism.parse("(-1)**2", version: "current").value.statements.body.first
+    assert_instance_of Prism::CallNode, pow_ast
+    assert_equal :**, pow_ast.name
+    assert_instance_of Prism::ParenthesesNode, pow_ast.receiver
+    assert_equal(-1, unwrap_parens(pow_ast.receiver).value)
+
+    # Adjacent unary sign + postfix operators must not merge sign into literal and flip precedence
+    unary_postfix_cases = [
+      ["-+1.abs", ["-(0).abs", "-(2).abs"]],
+      ["-+1\n.abs", ["-(0)\n.abs", "-(2)\n.abs"]],
+      ["-+1\n  .abs", ["-(0)\n  .abs", "-(2)\n  .abs"]],
+      ["-+1 #\n.abs", ["-(0) #\n.abs", "-(2) #\n.abs"]],
+      ["-+1 # a\n.abs", ["-(0) # a\n.abs", "-(2) # a\n.abs"]],
+      ["-+1 # comment\n  &.abs", ["-(0) # comment\n  &.abs", "-(2) # comment\n  &.abs"]],
+      ["-+1\r\n  .abs", ["-(0)\r\n  .abs", "-(2)\r\n  .abs"]],
+      ["-+2[0]", ["-(1)[0]", "-(3)[0]"]],
+      ["-+1 [0]", ["-(0) [0]", "-(2) [0]"]],
+      ["-+1::abs", ["-(0)::abs", "-(2)::abs"]],
+      ["--0.to_s", ["--1.to_s", "-(1).to_s"]]
+    ]
+    unary_postfix_cases.each do |expr, expected_exprs|
+      muts = generator.generate("lib/unary_postfix.rb", expr)
+      first_muts = muts.first(2)
+      assert_equal expected_exprs, first_muts.map { |m| m.apply(expr) }, "For #{expr.inspect}"
+      expected_exprs.each do |mut_expr|
+        assert Prism.parse(mut_expr, version: "current").success?, "Expected valid Ruby: #{mut_expr.inspect}"
+      end
+    end
+
+    # Verify AST binding directly: `-(2).abs` keeps unary `-@` outside `.abs`
+    unary_ast = Prism.parse("-(2).abs", version: "current").value.statements.body.first
+    assert_instance_of Prism::CallNode, unary_ast
+    assert_equal :-@, unary_ast.name
+    assert_instance_of Prism::CallNode, unary_ast.receiver
+    assert_equal :abs, unary_ast.receiver.name
+    assert_equal 2, unwrap_parens(unary_ast.receiver.receiver).value
+
+    # Non-postfix operators after adjacent double signs must NOT wrap needlessly
+    non_postfix_sign_cases = [
+      ["-+1..5", ["-0..5", "-2..5"]],
+      ["-+1...5", ["-0...5", "-2...5"]],
+      ["-+1 & 2", ["-0 & 2", "-2 & 2"]],
+      ["-+1 && 2", ["-0 && 2", "-2 && 2"]],
+      ["cond ? -+1 : 2", ["cond ? -0 : 2", "cond ? -2 : 2"]],
+      ["+1.abs # -", ["0.abs # -", "2.abs # -"]],
+      ["x = +1.abs", ["x = 0.abs", "x = 2.abs"]],
+      ["x-1.abs", ["x-0.abs", "x-2.abs"]],
+      ["--1", ["--2", "-0"]],
+      ["-+1", ["-0", "-2"]],
+      ["x--1", ["x--2", "x-0"]],
+      ["x-+1", ["x-0", "x-2"]],
+      ["x-0", ["x--1", "x-1"]],
+      ["x+0", ["x+-1", "x+1"]],
+      ["x<<0", ["x<<-1", "x<<1"]],
+      ["- 4", ["- 3", "- 5"]],
+      ["- 0", ["- -1", "- 1"]],
+      ["-(6)", ["-(5)", "-(7)"]],
+      ["-1.abs", ["-2.abs", "0.abs"]],
+      ["0.abs", ["-1.abs", "1.abs"]],
+      ["0&.abs", ["-1&.abs", "1&.abs"]],
+      ["1?-2:-3", ["0?-2:-3", "2?-2:-3"]]
+    ]
+    non_postfix_sign_cases.each do |expr, expected_exprs|
+      muts = generator.generate("lib/non_postfix.rb", expr)
+      assert_equal expected_exprs, muts.first(2).map { |m| m.apply(expr) }, "For #{expr.inspect}"
+      expected_exprs.each do |mut_expr|
+        assert Prism.parse(mut_expr, version: "current").success?, "Expected valid Ruby: #{mut_expr.inspect}"
+      end
+    end
+
+    # Keyword-adjacent signed literals keep valid keyword separation (and parenthesize negative base of **)
+    kw_cases = [
+      ["def f; return-1; end", ["def f; return -2; end", "def f; return 0; end"]],
+      ["def f; return+1; end", ["def f; return 0; end", "def f; return 2; end"]],
+      ["def f; return-0; end", ["def f; return -1; end", "def f; return 1; end"]],
+      ["def f; return+0**2; end", ["def f; return (-1)**2; end", "def f; return 1**2; end"]],
+      ["if-1; end", ["if -2; end", "if 0; end"]],
+      ["unless+2; end", ["unless 1; end", "unless 3; end"]],
+      ["a and-3", ["a and -4", "a and -2"]],
+      ["b or-4", ["b or -5", "b or -3"]]
+    ]
+    kw_cases.each do |expr, expected_exprs|
+      muts = generator.generate("lib/kw_boundary.rb", expr)
+      assert_equal expected_exprs, muts.first(2).map { |m| m.apply(expr) }, "For #{expr.inspect}"
+      expected_exprs.each do |mut_expr|
+        assert Prism.parse(mut_expr, version: "current").success?, "Expected valid Ruby: #{mut_expr.inspect}"
+      end
+    end
+
+    # Beginning and end of file (with and without trailing newline or trailing comment)
+    [
+      ["0", ["-1", "1"]],
+      ["-42", ["-43", "-41"]],
+      ["-42\n", ["-43\n", "-41\n"]],
+      ["-+1 # eof comment", ["-0 # eof comment", "-2 # eof comment"]],
+      ["-+1", ["-0", "-2"]]
+    ].each do |eof_src, expected_outputs|
+      eof_muts = generator.generate("lib/eof.rb", eof_src)
+      assert_equal expected_outputs, eof_muts.map { |m| m.apply(eof_src) }, "For #{eof_src.inspect}"
+    end
+  end
+
+  def test_numeric_boundary_mutator_excludes_floats_rationals_imaginaries_and_non_integers
+    source = <<~RUBY
+      class NonIntegers
+        ZERO_FLOAT = 0.0
+        ZERO_FLOAT_LONG = 0.00
+        POS_FLOAT = 1.5
+        NEG_FLOAT = -1.5
+        SIGNED_FLOAT = +2.5
+        ZERO_EXP = 0e0
+        EXP_FLOAT = 1e2
+        SCI_FLOAT = 1.5e-2
+        NEG_ZERO_FLOAT = -0.0
+        POS_ZERO_FLOAT = +0.0
+        RAT_ZERO = 0r
+        RAT_INT = 1r
+        RAT_NEG = -1r
+        RAT_FLOAT = 1.5r
+        IMAG_ZERO = 0i
+        IMAG_INT = 1i
+        IMAG_NEG = -1i
+        IMAG_FLOAT = 1.5i
+        IMAG_RAT = 1ri
+        IMAG_NEG_RAT = -1ri
+        LINE_NUM = __LINE__
+        STR_NUM = "123"
+        SINGLE_STR = '0'
+        CHAR_LIT = ?0
+        SYM_NUM = :"456"
+        REGEX_NUM = /789/
+      end
+    RUBY
+
+    generator = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::NumericBoundary.new])
+    assert_equal [], generator.generate("lib/non_integers.rb", source)
+
+    # Direct mutate on non-IntegerNode returns []
+    ["1.5", "1r", "1i", "__LINE__", '"1"'].each do |snippet|
+      node = Prism.parse(snippet, version: "current").value.statements.body.first
+      assert_equal [], Rbymtnts::Mutators::NumericBoundary.new.mutate(node), "Expected [] for #{snippet}"
+    end
+  end
+
+  def test_numeric_boundary_deduplicates_with_numeric_literal_and_coexists_with_comparison
+    source = <<~RUBY
+      def check(x)
+        return-1 if x < 10
+        x == 0 ? 1 : 5
+      end
+    RUBY
+
+    # Both numeric_literal and numeric_boundary enabled: `return-1 -> return 0` and `1 -> 0` are deduplicated
+    both_gen = Rbymtnts::Generator.new(
+      mutators: [
+        Rbymtnts::Mutators::Comparison.new,
+        Rbymtnts::Mutators::NumericLiteral.new,
+        Rbymtnts::Mutators::NumericBoundary.new
+      ]
+    )
+    both_muts = both_gen.generate("lib/check.rb", source)
+    summary = both_muts.map { |m| [m.mutator, m.original, m.replacement] }
+
+    # Comparison is not speculated away by numeric_boundary (and vice versa)
+    assert_includes summary, ["comparison", "<", "<="]
+    assert_includes summary, ["comparison", "<", ">"]
+    assert_includes summary, ["comparison", "==", "!="]
+    assert_includes summary, ["numeric_literal", "10", "0"]
+    assert_includes summary, ["numeric_boundary", "10", "9"]
+    assert_includes summary, ["numeric_boundary", "10", "11"]
+
+    # Shared zero replacements (`-1 -> 0` and `1 -> 0`) emitted once (from numeric_literal); other boundary values remain
+    assert_includes summary, ["numeric_literal", "-1", " 0"]
+    assert_includes summary, ["numeric_boundary", "-1", " -2"]
+    refute_includes summary, ["numeric_boundary", "-1", " 0"]
+    assert_includes summary, ["numeric_literal", "1", "0"]
+    assert_includes summary, ["numeric_boundary", "1", "2"]
+    refute_includes summary, ["numeric_boundary", "1", "0"]
+
+    # Zero itself is handled only by numeric_boundary
+    assert_includes summary, ["numeric_boundary", "0", "-1"]
+    assert_includes summary, ["numeric_boundary", "0", "1"]
+
+    # Non-boundary integer 5 has 0 (numeric_literal) and 4, 6 (numeric_boundary)
+    assert_includes summary, ["numeric_literal", "5", "0"]
+    assert_includes summary, ["numeric_boundary", "5", "4"]
+    assert_includes summary, ["numeric_boundary", "5", "6"]
+
+    # Disabling numeric_literal leaves numeric_boundary generating BOTH `0` and `-2`/`2`
+    no_lit_active, no_lit_ignored = both_gen.generate_filtered("lib/check.rb", source) { |m| m.mutator == "numeric_literal" }
+    no_lit_summary = no_lit_active.map { |m| [m.mutator, m.original, m.replacement] }
+    assert_includes no_lit_summary, ["numeric_boundary", "-1", " -2"]
+    assert_includes no_lit_summary, ["numeric_boundary", "-1", " 0"]
+    assert_includes no_lit_summary, ["numeric_boundary", "1", "0"]
+    assert_includes no_lit_summary, ["numeric_boundary", "1", "2"]
+    # Ignored: `10 -> 0` and `5 -> 0` (2); `-1 -> 0` and `1 -> 0` are active via numeric_boundary so not ignored
+    assert_equal 2, no_lit_ignored
+
+    # Disabling numeric_boundary leaves numeric_literal and comparison intact
+    no_bnd_active, no_bnd_ignored = both_gen.generate_filtered("lib/check.rb", source) { |m| m.mutator == "numeric_boundary" }
+    no_bnd_summary = no_bnd_active.map { |m| [m.mutator, m.original, m.replacement] }
+    assert_includes no_bnd_summary, ["comparison", "<", "<="]
+    assert_includes no_bnd_summary, ["numeric_literal", "-1", " 0"]
+    assert_includes no_bnd_summary, ["numeric_literal", "10", "0"]
+    assert_includes no_bnd_summary, ["numeric_literal", "1", "0"]
+    assert_includes no_bnd_summary, ["numeric_literal", "5", "0"]
+    refute no_bnd_summary.any? { |mut, _, _| mut == "numeric_boundary" }
+    # Ignored: `-2`, `9`, `11`, `-1`(from 0), `1`(from 0), `2`, `4`, `6` = 8 (`-1 -> 0` and `1 -> 0` are active via numeric_literal)
+    assert_equal 8, no_bnd_ignored
+
+    # Disabling comparison leaves numeric_boundary intact on `x < 10` and `x == 0`
+    no_cmp_active, no_cmp_ignored = both_gen.generate_filtered("lib/check.rb", source) { |m| m.mutator == "comparison" }
+    no_cmp_summary = no_cmp_active.map { |m| [m.mutator, m.original, m.replacement] }
+    assert_includes no_cmp_summary, ["numeric_boundary", "10", "9"]
+    assert_includes no_cmp_summary, ["numeric_boundary", "10", "11"]
+    assert_includes no_cmp_summary, ["numeric_boundary", "0", "-1"]
+    assert_includes no_cmp_summary, ["numeric_boundary", "0", "1"]
+    assert_equal 3, no_cmp_ignored
+  end
+
+  def test_numeric_boundary_preserves_bom_crlf_comments_and_non_utf8_encodings
+    generator = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::NumericBoundary.new])
+
+    bom_crlf = "\xEF\xBB\xBF# 日本語コメント\r\nLIMIT = 0 # 末尾コメント\r\n"
+    bom_muts = generator.generate("lib/bom_crlf.rb", bom_crlf)
+    assert_equal %w[-1 1], bom_muts.map(&:replacement)
+    assert_equal "\xEF\xBB\xBF# 日本語コメント\r\nLIMIT = -1 # 末尾コメント\r\n".b, bom_muts[0].apply(bom_crlf.b)
+    assert_equal "\xEF\xBB\xBF# 日本語コメント\r\nLIMIT = 1 # 末尾コメント\r\n".b, bom_muts[1].apply(bom_crlf.b)
+
+    euc_source = "# encoding: euc-jp\nclass Price料金\n  単価 = 100 # 税抜き\nend\n".encode("EUC-JP")
+    euc_muts = generator.generate("lib/euc_boundary.rb", euc_source)
+    assert_equal %w[99 101], euc_muts.map(&:replacement)
+    euc_muts.each_with_index do |m, idx|
+      expected_val = (idx == 0) ? "99" : "101"
+      mutated = m.apply(euc_source.b)
+      assert_equal euc_source.sub("100".encode("EUC-JP"), expected_val.encode("EUC-JP")).b, mutated
+      assert Prism.parse(mutated, version: "current").success?
+      assert_equal Encoding::UTF_8, m.original.encoding
+      assert_predicate m.original, :valid_encoding?
+    end
+
+    sjis_source = "# encoding: shift_jis\nclass Price料金\n  下限 = -1 # 最小値\nend\n".encode("Shift_JIS")
+    sjis_muts = generator.generate("lib/sjis_boundary.rb", sjis_source)
+    assert_equal %w[-2 0], sjis_muts.map(&:replacement)
+    sjis_muts.each_with_index do |m, idx|
+      expected_val = (idx == 0) ? "-2" : "0"
+      mutated = m.apply(sjis_source.b)
+      assert_equal sjis_source.sub("-1".encode("Shift_JIS"), expected_val.encode("Shift_JIS")).b, mutated
+      assert Prism.parse(mutated, version: "current").success?
+      assert_equal Encoding::UTF_8, m.original.encoding
+      assert_predicate m.original, :valid_encoding?
+    end
   end
 
   private

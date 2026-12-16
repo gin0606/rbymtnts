@@ -203,6 +203,27 @@ module Rbymtnts
       def needs_leading_space?: (Prism::Location location) -> bool
     end
 
+    class NumericBoundary
+      NAME: String
+      PRECEDING_WORD_BYTE: Regexp
+      SIGN_BYTE: Regexp
+      HORIZONTAL_SPACE_BYTE: Regexp
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+
+      private
+
+      def format_replacement: (Integer target, leading_space: bool, wrap_negative: bool, wrap_non_negative: bool) -> String
+      def needs_leading_space?: (Prism::Location location) -> bool
+      def followed_by_power?: (Prism::Location location) -> bool
+      def adjacent_unary_postfix?: (Prism::Location location) -> bool
+      def followed_by_postfix?: (Prism::Location location) -> bool
+      def skip_inline_whitespace: (Prism::Location location, Integer offset) -> Integer
+      def skip_whitespace_and_comments: (Prism::Location location, Integer offset) -> Integer
+      def byte_at: (Prism::Location location, Integer offset) -> String
+    end
+
     class StringLiteral
       NAME: String
 

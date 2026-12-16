@@ -567,7 +567,7 @@ class TestConfig < Minitest::Test
   end
 
   def test_loads_disabled_mutators_and_ignore_rules_and_matches_and_conditions
-    expected_default_mutators = %w[boolean conditional logical comparison arithmetic method_body method_call safe_navigation numeric_literal string_literal superclass_removal mixin_removal declaration_removal attr_accessor statement_removal]
+    expected_default_mutators = %w[boolean conditional logical comparison arithmetic method_body method_call safe_navigation numeric_literal numeric_boundary string_literal superclass_removal mixin_removal declaration_removal attr_accessor statement_removal]
     expected_optional_mutators = %w[alias_swap cardinality_swap]
     expected_known_mutators = expected_default_mutators + expected_optional_mutators
     assert_equal expected_default_mutators, Rbymtnts::Mutators::DEFAULT_NAMES
@@ -1000,6 +1000,50 @@ class TestConfig < Minitest::Test
         Rbymtnts::Config.load(root: dir, list: true, uncommitted: "true")
       end
       assert_match(/uncommitted must be a boolean/, err_uncommitted.message)
+    end
+  end
+
+  def test_numeric_boundary_config_enable_disable_ignore_and_conflict
+    Dir.mktmpdir do |dir|
+      default_config = Rbymtnts::Config.load(root: dir, list: true)
+      assert_includes default_config.generator_mutators, "numeric_boundary"
+      refute_includes default_config.generator_mutators, "alias_swap"
+
+      File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+        test_command: ruby -e true
+        enabled_mutators:
+          - numeric_boundary
+        ignore:
+          - path: lib/limits.rb
+            method: Limits#check
+            mutators:
+              - numeric_boundary
+      YAML
+      enabled_config = Rbymtnts::Config.load(root: dir)
+      assert_includes enabled_config.generator_mutators, "numeric_boundary"
+      assert enabled_config.ignored?(build_mutation(file_path: "lib/limits.rb", mutator: "numeric_boundary", method_scope: "Limits#check"))
+      refute enabled_config.ignored?(build_mutation(file_path: "lib/limits.rb", mutator: "numeric_literal", method_scope: "Limits#check"))
+      refute enabled_config.ignored?(build_mutation(file_path: "lib/limits.rb", mutator: "numeric_boundary", method_scope: "Limits#other"))
+
+      File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+        test_command: ruby -e true
+        disabled_mutators:
+          - numeric_boundary
+      YAML
+      disabled_config = Rbymtnts::Config.load(root: dir)
+      assert_includes disabled_config.disabled_mutators, "numeric_boundary"
+      assert disabled_config.ignored?(build_mutation(file_path: "lib/any.rb", mutator: "numeric_boundary", method_scope: nil))
+      refute disabled_config.ignored?(build_mutation(file_path: "lib/any.rb", mutator: "numeric_literal", method_scope: nil))
+
+      File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+        test_command: ruby -e true
+        enabled_mutators:
+          - numeric_boundary
+        disabled_mutators:
+          - numeric_boundary
+      YAML
+      err = assert_raises(Rbymtnts::ConfigError) { Rbymtnts::Config.load(root: dir) }
+      assert_match(/cannot be in both enabled_mutators and disabled_mutators: numeric_boundary/, err.message)
     end
   end
 

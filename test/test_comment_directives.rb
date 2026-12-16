@@ -244,6 +244,52 @@ class TestCommentDirectives < Minitest::Test
     assert_equal 4, ignored_count
   end
 
+  def test_directives_ignore_numeric_boundary_inline_next_line_block_and_literal_dedup
+    source = <<~RUBY
+      class Thresholds
+        INLINE_IGNORED = 10 # rbymtnts:disable numeric_boundary -- boundary intentionally relaxed
+        # rbymtnts:disable-next-line numeric_boundary
+        NEXT_LINE_IGNORED = 0
+        KEPT_ZERO = 0
+        # rbymtnts:disable numeric_boundary
+        BLOCK_A = -5
+        BLOCK_B = 0x10
+        # rbymtnts:enable numeric_boundary
+        ONLY_LITERAL_DISABLED = 1 # rbymtnts:disable numeric_literal
+        ONLY_BOUNDARY_DISABLED = 1 # rbymtnts:disable numeric_boundary
+        BOTH_DISABLED = 1 # rbymtnts:disable numeric_literal, numeric_boundary
+      end
+    RUBY
+
+    directives = Rbymtnts::CommentDirectives.parse(source, file_path: "lib/thresholds.rb")
+    boundary_only = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::NumericBoundary.new])
+    active_b, ignored_b = boundary_only.generate_filtered("lib/thresholds.rb", source) { |m| directives.ignored?(m) }
+
+    assert_equal [["0", "-1"], ["0", "1"], ["1", "0"], ["1", "2"]],
+      active_b.map { |m| [m.original, m.replacement] }
+    assert_equal 12, ignored_b
+
+    combined = Rbymtnts::Generator.new(
+      mutators: [Rbymtnts::Mutators::NumericLiteral.new, Rbymtnts::Mutators::NumericBoundary.new]
+    )
+    active_c, ignored_c = combined.generate_filtered("lib/thresholds.rb", source) { |m| directives.ignored?(m) }
+
+    by_line = active_c.group_by(&:start_line).transform_values { |ms| ms.map { |m| [m.mutator, m.replacement] } }
+    assert_equal [["numeric_literal", "0"]], by_line[2]
+    assert_nil by_line[4]
+    assert_equal [["numeric_boundary", "-1"], ["numeric_boundary", "1"]], by_line[5]
+    assert_equal [["numeric_literal", "0"]], by_line[7]
+    assert_equal [["numeric_literal", "0"]], by_line[8]
+    # Disabling only numeric_literal on `1` keeps numeric_boundary's `0` and `2` active
+    assert_equal [["numeric_boundary", "0"], ["numeric_boundary", "2"]], by_line[10]
+    # Disabling only numeric_boundary on `1` keeps numeric_literal's `0` active
+    assert_equal [["numeric_literal", "0"]], by_line[11]
+    # Disabling both hides both `0` and `2`
+    assert_nil by_line[12]
+    # Ignored: line 2 (2), line 4 (2), line 7 (2), line 8 (2), line 10 (0: shared 0 active), line 11 (1: `2`), line 12 (2: shared `0` + `2`) = 11
+    assert_equal 11, ignored_c
+  end
+
   def test_multibyte_inline_vs_standalone_distinction_bom_crlf_and_non_utf8
     source = <<~RUBY
       "あいうえお" # rbymtnts:disable

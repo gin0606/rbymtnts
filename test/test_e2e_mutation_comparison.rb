@@ -791,18 +791,18 @@ class TestE2EMutationComparison < Minitest::Test
         project_dir: project_dir,
         expected_mutations: method_call_muts,
         test_command: test_cmd,
-        config_yaml: "disabled_mutators:\n  - method_body\n  - numeric_literal\n"
+        config_yaml: "disabled_mutators:\n  - method_body\n  - numeric_literal\n  - numeric_boundary\n"
       )
       method_call_muts.each { |m| assert_equal "killed", default_report.status_for(m) }
       assert_equal 0, default_report.cli_exit_status
-      assert_equal 15, default_report.run_json.dig("summary", "ignored")
+      assert_equal 17, default_report.run_json.dig("summary", "ignored")
 
       # 2. enabled_mutators: [alias_swap]
       alias_report = compare_cli_with_manual(
         project_dir: project_dir,
         expected_mutations: method_call_muts + alias_eq_muts + alias_div_muts,
         test_command: test_cmd,
-        config_yaml: "enabled_mutators:\n  - alias_swap\ndisabled_mutators:\n  - method_body\n  - numeric_literal\n"
+        config_yaml: "enabled_mutators:\n  - alias_swap\ndisabled_mutators:\n  - method_body\n  - numeric_literal\n  - numeric_boundary\n"
       )
       method_call_muts.each { |m| assert_equal "killed", alias_report.status_for(m) }
       alias_eq_muts.each { |m| assert_equal "survived", alias_report.status_for(m) }
@@ -814,7 +814,7 @@ class TestE2EMutationComparison < Minitest::Test
         project_dir: project_dir,
         expected_mutations: method_call_muts + card_eq_muts + card_div_muts,
         test_command: test_cmd,
-        config_yaml: "enabled_mutators:\n  - cardinality_swap\ndisabled_mutators:\n  - method_body\n  - numeric_literal\n"
+        config_yaml: "enabled_mutators:\n  - cardinality_swap\ndisabled_mutators:\n  - method_body\n  - numeric_literal\n  - numeric_boundary\n"
       )
       method_call_muts.each { |m| assert_equal "killed", card_report.status_for(m) }
       card_eq_muts.each { |m| assert_equal "survived", card_report.status_for(m) }
@@ -826,7 +826,7 @@ class TestE2EMutationComparison < Minitest::Test
         project_dir: project_dir,
         expected_mutations: method_call_muts + alias_eq_muts + alias_div_muts + card_eq_muts + card_div_muts,
         test_command: test_cmd,
-        config_yaml: "enabled_mutators:\n  - alias_swap\n  - cardinality_swap\ndisabled_mutators:\n  - method_body\n  - numeric_literal\n"
+        config_yaml: "enabled_mutators:\n  - alias_swap\n  - cardinality_swap\ndisabled_mutators:\n  - method_body\n  - numeric_literal\n  - numeric_boundary\n"
       )
       method_call_muts.each { |m| assert_equal "killed", both_report.status_for(m) }
       alias_eq_muts.each { |m| assert_equal "survived", both_report.status_for(m) }
@@ -950,6 +950,7 @@ class TestE2EMutationComparison < Minitest::Test
         disabled_mutators:
           - method_body
           - arithmetic
+          - numeric_boundary
       YAML
 
       killed_report = compare_cli_with_manual(
@@ -1415,6 +1416,7 @@ class TestE2EMutationComparison < Minitest::Test
           - conditional
           - method_body
           - numeric_literal
+          - numeric_boundary
       YAML
 
       survived_report = compare_cli_with_manual(
@@ -1434,6 +1436,185 @@ class TestE2EMutationComparison < Minitest::Test
       )
       expected.each { |m| assert_equal "killed", killed_report.status_for(m) }
       assert_equal 0, killed_report.cli_exit_status
+    end
+  end
+
+  def test_numeric_boundary_forms_dedup_and_disable_pairs_match_manual_execution
+    original_source = <<~RUBY
+      class Window
+        START = 0
+        STEP = 1
+        MASK = 0x10
+        FLOAT_PAD = 1.5
+
+        def self.slice_head(arr, limit = -1)
+          arr[0..2] + [arr[limit]]
+        end
+
+        def self.power_zero
+          0**2
+        end
+
+        def self.in_range?(x)
+          x < 10
+        end
+      end
+    RUBY
+
+    # Strict check kills every non-equivalent boundary, literal, and comparison mutation (leaving only equivalent 0**1 and 0**3 surviving)
+    detecting_check = <<~RUBY
+      require "window"
+
+      abort("START") unless Window::START == 0
+      abort("STEP") unless Window::STEP == 1
+      abort("MASK") unless Window::MASK == 16
+      abort("FLOAT_PAD") unless Window::FLOAT_PAD == 1.5
+      abort("slice_head") unless Window.slice_head([:a, :b, :c, :d]) == [:a, :b, :c, :d]
+      abort("power_zero") unless Window.power_zero == 0
+      abort("in_range 9") unless Window.in_range?(9) == true
+      abort("in_range 10") unless Window.in_range?(10) == false
+    RUBY
+
+    # Weak check tests far from boundaries: in_range?(5) and in_range?(20) let 10 -> 9 / 11 and < -> <= survive,
+    # and power_zero >= 0 lets 0**2 -> (-1)**2 and 1**2 survive (proving (-1)**2 == 1, NOT -1**2 == -1!)
+    weak_check = <<~RUBY
+      require "window"
+
+      abort("START") unless Window::START == 0
+      abort("STEP") unless Window::STEP == 1
+      abort("MASK") unless Window::MASK == 16
+      abort("FLOAT_PAD") unless Window::FLOAT_PAD == 1.5
+      abort("slice_head") unless Window.slice_head([:a, :b, :c, :d]) == [:a, :b, :c, :d]
+      abort("power_zero non-negative") unless Window.power_zero >= 0
+      abort("in_range 5") unless Window.in_range?(5) == true
+      abort("in_range 20") unless Window.in_range?(20) == false
+    RUBY
+
+    with_inline_project(
+      "lib/window.rb" => original_source,
+      "checks/detecting.rb" => detecting_check,
+      "checks/weak.rb" => weak_check
+    ) do |project_dir|
+      mut = lambda do |mutator, from, to, label|
+        expected_mutation(
+          file_path: "lib/window.rb",
+          mutator: mutator,
+          expected_source: original_source.sub(from, to),
+          label: label
+        )
+      end
+
+      # 1. Both numeric_literal and numeric_boundary active (plus comparison on `x < 10`)
+      lit_step_zero = mut.call("numeric_literal", "STEP = 1", "STEP = 0", "STEP numeric_literal 1 -> 0")
+      lit_mask_zero = mut.call("numeric_literal", "MASK = 0x10", "MASK = 0", "MASK numeric_literal 0x10 -> 0")
+      lit_float_zero = mut.call("numeric_literal", "FLOAT_PAD = 1.5", "FLOAT_PAD = 0", "FLOAT_PAD numeric_literal 1.5 -> 0")
+      lit_limit_zero = mut.call("numeric_literal", "limit = -1", "limit = 0", "limit numeric_literal -1 -> 0")
+      lit_range_end_zero = mut.call("numeric_literal", "arr[0..2]", "arr[0..0]", "range end numeric_literal 2 -> 0")
+      lit_pow_exp_zero = mut.call("numeric_literal", "0**2", "0**0", "power exp numeric_literal 2 -> 0")
+      lit_cmp_zero = mut.call("numeric_literal", "x < 10", "x < 0", "cmp numeric_literal 10 -> 0")
+
+      bnd_start_neg = mut.call("numeric_boundary", "START = 0", "START = -1", "START 0 -> -1")
+      bnd_start_pos = mut.call("numeric_boundary", "START = 0", "START = 1", "START 0 -> 1")
+      bnd_step_zero = mut.call("numeric_boundary", "STEP = 1", "STEP = 0", "STEP numeric_boundary 1 -> 0")
+      bnd_step_two = mut.call("numeric_boundary", "STEP = 1", "STEP = 2", "STEP 1 -> 2")
+      bnd_mask_15 = mut.call("numeric_boundary", "MASK = 0x10", "MASK = 15", "MASK 0x10 -> 15")
+      bnd_mask_17 = mut.call("numeric_boundary", "MASK = 0x10", "MASK = 17", "MASK 0x10 -> 17")
+      bnd_limit_neg2 = mut.call("numeric_boundary", "limit = -1", "limit = -2", "limit -1 -> -2")
+      bnd_limit_zero = mut.call("numeric_boundary", "limit = -1", "limit = 0", "limit numeric_boundary -1 -> 0")
+      bnd_rstart_neg = mut.call("numeric_boundary", "arr[0..2]", "arr[-1..2]", "range start 0 -> -1")
+      bnd_rstart_pos = mut.call("numeric_boundary", "arr[0..2]", "arr[1..2]", "range start 0 -> 1")
+      bnd_rend_1 = mut.call("numeric_boundary", "arr[0..2]", "arr[0..1]", "range end 2 -> 1")
+      bnd_rend_3 = mut.call("numeric_boundary", "arr[0..2]", "arr[0..3]", "range end 2 -> 3")
+      bnd_pow_base_neg = mut.call("numeric_boundary", "0**2", "(-1)**2", "power base 0 -> (-1)")
+      bnd_pow_base_pos = mut.call("numeric_boundary", "0**2", "1**2", "power base 0 -> 1")
+      bnd_pow_exp_1 = mut.call("numeric_boundary", "0**2", "0**1", "power exp 2 -> 1")
+      bnd_pow_exp_3 = mut.call("numeric_boundary", "0**2", "0**3", "power exp 2 -> 3")
+      bnd_cmp_9 = mut.call("numeric_boundary", "x < 10", "x < 9", "cmp 10 -> 9")
+      bnd_cmp_11 = mut.call("numeric_boundary", "x < 10", "x < 11", "cmp 10 -> 11")
+
+      cmp_lte = mut.call("comparison", "x < 10", "x <= 10", "cmp < -> <=")
+      cmp_gt = mut.call("comparison", "x < 10", "x > 10", "cmp < -> >")
+
+      base_disabled = "disabled_mutators:\n  - method_body\n  - arithmetic\n"
+      both_expected = [
+        bnd_start_neg, bnd_start_pos,
+        lit_step_zero, bnd_step_two,
+        lit_mask_zero, bnd_mask_15, bnd_mask_17,
+        lit_float_zero,
+        lit_limit_zero, bnd_limit_neg2,
+        bnd_rstart_neg, bnd_rstart_pos,
+        lit_range_end_zero, bnd_rend_1, bnd_rend_3,
+        bnd_pow_base_neg, bnd_pow_base_pos,
+        lit_pow_exp_zero, bnd_pow_exp_1, bnd_pow_exp_3,
+        cmp_lte, cmp_gt,
+        lit_cmp_zero, bnd_cmp_9, bnd_cmp_11
+      ]
+
+      killed_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: both_expected,
+        test_command: "#{RbConfig.ruby} -Ilib checks/detecting.rb",
+        config_yaml: base_disabled
+      )
+      both_expected.each do |m|
+        expected_status = (m == bnd_pow_exp_1 || m == bnd_pow_exp_3) ? "survived" : "killed"
+        assert_equal expected_status, killed_report.status_for(m), "Unexpected status for #{m.label}"
+      end
+      assert_equal 1, killed_report.cli_exit_status
+
+      weak_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: both_expected,
+        test_command: "#{RbConfig.ruby} -Ilib checks/weak.rb",
+        config_yaml: base_disabled
+      )
+      # Notice (-1)**2 == 1 >= 0 SURVIVES weak_check (if unparenthesized -1**2 == -1 it would have failed!)
+      assert_equal "survived", weak_report.status_for(bnd_pow_base_neg)
+      assert_equal "survived", weak_report.status_for(bnd_pow_base_pos)
+      assert_equal "survived", weak_report.status_for(bnd_cmp_9)
+      assert_equal "survived", weak_report.status_for(bnd_cmp_11)
+      assert_equal "survived", weak_report.status_for(cmp_lte)
+      assert_equal "killed", weak_report.status_for(cmp_gt)
+      assert_equal "killed", weak_report.status_for(bnd_start_neg)
+      assert_equal "killed", weak_report.status_for(bnd_step_two)
+      assert_equal 1, weak_report.cli_exit_status
+
+      # 2. Disabling numeric_literal leaves numeric_boundary emitting `1 -> 0` and `-1 -> 0`
+      no_lit_expected = [
+        bnd_start_neg, bnd_start_pos,
+        bnd_step_zero, bnd_step_two,
+        bnd_mask_15, bnd_mask_17,
+        bnd_limit_neg2, bnd_limit_zero,
+        bnd_rstart_neg, bnd_rstart_pos,
+        bnd_rend_1, bnd_rend_3,
+        bnd_pow_base_neg, bnd_pow_base_pos,
+        bnd_pow_exp_1, bnd_pow_exp_3,
+        bnd_cmp_9, bnd_cmp_11
+      ]
+      no_lit_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: no_lit_expected,
+        test_command: "#{RbConfig.ruby} -Ilib checks/detecting.rb",
+        config_yaml: "#{base_disabled}  - comparison\n  - numeric_literal\n"
+      )
+      assert_equal "killed", no_lit_report.status_for(bnd_step_zero)
+      assert_equal "killed", no_lit_report.status_for(bnd_limit_zero)
+      assert_equal "killed", no_lit_report.status_for(bnd_pow_base_neg)
+
+      # 3. Disabling numeric_boundary leaves numeric_literal and comparison intact
+      no_bnd_expected = [
+        lit_step_zero, lit_mask_zero, lit_float_zero,
+        lit_limit_zero, lit_range_end_zero, lit_pow_exp_zero,
+        cmp_lte, cmp_gt, lit_cmp_zero
+      ]
+      no_bnd_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: no_bnd_expected,
+        test_command: "#{RbConfig.ruby} -Ilib checks/detecting.rb",
+        config_yaml: "#{base_disabled}  - numeric_boundary\n"
+      )
+      no_bnd_expected.each { |m| assert_equal "killed", no_bnd_report.status_for(m) }
+      assert_equal 0, no_bnd_report.cli_exit_status
     end
   end
 

@@ -621,15 +621,15 @@ class TestE2ECLI < Minitest::Test
       refute_includes list_out, "lib/calc.rb:21"
       refute_includes list_out, "[method_body]"
       # Active in Calc.tested: conditional(2) + boolean(2) = 4
-      # Ignored: method_body(5) + boolean(3: line 7 config, line 11 inline, line 16 next-line) + arithmetic(1: line 21 block) + numeric_literal(1: line 21 block) = 10
-      assert_includes list_out, "Total: 4 mutations (ignored: 10)"
+      # Ignored: method_body(5) + boolean(3: line 7 config, line 11 inline, line 16 next-line) + arithmetic(1: line 21 block) + numeric_literal(1: line 21 block) + numeric_boundary(1: line 21 block `1 -> 2`; `1 -> 0` deduped) = 11
+      assert_includes list_out, "Total: 4 mutations (ignored: 11)"
       refute File.exist?(counter_file), "--list must not run tests"
 
-      # Run mutation test: only 4 active mutants run (1 baseline + 4 mutants = 5 invocations), all killed, ignored=10, exit 0
+      # Run mutation test: only 4 active mutants run (1 baseline + 4 mutants = 5 invocations), all killed, ignored=11, exit 0
       out, err, status = run_cli([], chdir: dir)
       assert_equal 0, status.exitstatus, "stderr: #{err}\nstdout: #{out}"
       assert_progress_only_stderr(err, expected_total: 4, workers: 1)
-      assert_includes out, "Summary: total=4 killed=4 survived=0 timeout=0 ignored=10 score=100.00%"
+      assert_includes out, "Summary: total=4 killed=4 survived=0 timeout=0 ignored=11 score=100.00%"
       assert_equal 5, File.readlines(counter_file).size
     end
   end
@@ -845,15 +845,17 @@ class TestE2ECLI < Minitest::Test
         assert_includes list_out, "lib/calc.rb:3-5 [method_body]"
         assert_includes list_out, "lib/calc.rb:4 [arithmetic] + -> -"
         assert_includes list_out, "lib/calc.rb:4 [numeric_literal] 10 -> 0"
+        assert_includes list_out, "lib/calc.rb:4 [numeric_boundary] 10 -> 9"
+        assert_includes list_out, "lib/calc.rb:4 [numeric_boundary] 10 -> 11"
         refute_includes list_out, "lib/calc.rb:3 ["
         refute_includes list_out, "lib/calc.rb:5 ["
         refute_includes list_out, "lib/generated.rb"
-        assert_includes list_out, "Total: 3 mutations (ignored: 0)"
+        assert_includes list_out, "Total: 5 mutations (ignored: 0)"
 
         out, err, status = run_cli(["--uncommitted"], chdir: dir)
         assert_equal 0, status.exitstatus, "stderr: #{err}\nstdout: #{out}"
-        assert_progress_only_stderr(err, expected_total: 3, workers: 1)
-        assert_includes out, "Summary: total=3 killed=3 survived=0 timeout=0 ignored=0 score=100.00%"
+        assert_progress_only_stderr(err, expected_total: 5, workers: 1)
+        assert_includes out, "Summary: total=5 killed=5 survived=0 timeout=0 ignored=0 score=100.00%"
       end
     end
   end
@@ -1458,9 +1460,9 @@ class TestE2ECLI < Minitest::Test
         assert_equal 0, list_status.exitstatus, "stderr: #{list_err}"
         assert_equal "", list_err
         list_json = JSON.parse(list_out)
-        assert_equal 10, list_json["total"]
+        assert_equal 16, list_json["total"]
         assert_equal 4, list_json["ignored"]
-        assert_equal 10, list_json["mutations"].size
+        assert_equal 16, list_json["mutations"].size
         assert_equal %w[Combined.committed_work Combined.uncommitted_work UntrackedFeature.active?],
           list_json["mutations"].map { |m| m["method_scope"] }.uniq.sort
 
@@ -1475,15 +1477,15 @@ class TestE2ECLI < Minitest::Test
 
         assert_equal 0, status.exitstatus, "stderr: #{stderr}\nstdout: #{stdout}"
         assert_equal before, after, "Original working tree must remain untouched"
-        assert_progress_only_stderr(stderr, expected_total: 10, workers: 2)
+        assert_progress_only_stderr(stderr, expected_total: 16, workers: 2)
 
         parsed = JSON.parse(stdout)
         assert_equal(
-          {"total" => 10, "killed" => 10, "survived" => 0, "timeout" => 0, "ignored" => 4, "score" => 100.0},
+          {"total" => 16, "killed" => 16, "survived" => 0, "timeout" => 0, "ignored" => 4, "score" => 100.0},
           parsed["summary"]
         )
-        assert_equal 10, parsed["mutations"].size
-        assert_equal Array.new(10, "killed"), parsed["mutations"].map { |m| m["status"] }
+        assert_equal 16, parsed["mutations"].size
+        assert_equal Array.new(16, "killed"), parsed["mutations"].map { |m| m["status"] }
         assert_equal %w[Combined.committed_work Combined.uncommitted_work UntrackedFeature.active?],
           parsed["mutations"].map { |m| m["method_scope"] }.uniq.sort
 
@@ -1494,7 +1496,7 @@ class TestE2ECLI < Minitest::Test
         assert_equal 2, baseline_recs.size
         assert_equal [["1", ""], ["2", "2"]], baseline_recs.map { |r| [r[1], r[2]] }
 
-        assert_equal 10, mutant_recs.size, "Only the 10 active diff mutations should execute"
+        assert_equal 16, mutant_recs.size, "Only the 16 active diff mutations should execute"
         w1_recs = mutant_recs.select { |r| r[1] == "1" }
         w2_recs = mutant_recs.select { |r| r[1] == "2" }
         refute_empty w1_recs
@@ -1765,6 +1767,7 @@ class TestE2ECLI < Minitest::Test
         disabled_mutators:
           - method_body
           - comparison
+          - numeric_boundary
           - string_literal
       YAML
       def_list_out, def_list_err, def_list_status = run_cli(["--list"], chdir: dir)
@@ -1773,11 +1776,11 @@ class TestE2ECLI < Minitest::Test
       assert_includes def_list_out, "lib/collection_helper.rb:15 [method_call] select -> reject"
       refute_includes def_list_out, "[alias_swap]"
       refute_includes def_list_out, "[cardinality_swap]"
-      assert_includes def_list_out, "Total: 2 mutations (ignored: 8)"
+      assert_includes def_list_out, "Total: 2 mutations (ignored: 10)"
 
       def_run_out, def_run_err, def_run_status = run_cli([], chdir: dir)
       assert_equal 0, def_run_status.exitstatus, "stderr: #{def_run_err}\nstdout: #{def_run_out}"
-      assert_includes def_run_out, "Summary: total=2 killed=2 survived=0 timeout=0 ignored=8 score=100.00%"
+      assert_includes def_run_out, "Summary: total=2 killed=2 survived=0 timeout=0 ignored=10 score=100.00%"
 
       # 2. enabled_mutators: [alias_swap] emits alias_swap (map -> collect, select -> filter), not cardinality_swap
       write_file(dir, ".rbymtnts.yml", <<~YAML)
@@ -1787,6 +1790,7 @@ class TestE2ECLI < Minitest::Test
         disabled_mutators:
           - method_body
           - comparison
+          - numeric_boundary
           - string_literal
       YAML
       alias_list_out, alias_list_err, alias_list_status = run_cli(["--list"], chdir: dir)
@@ -1796,7 +1800,7 @@ class TestE2ECLI < Minitest::Test
       assert_includes alias_list_out, "lib/collection_helper.rb:15 [method_call] select -> reject"
       assert_includes alias_list_out, "lib/collection_helper.rb:15 [alias_swap] select -> filter"
       refute_includes alias_list_out, "[cardinality_swap]"
-      assert_includes alias_list_out, "Total: 4 mutations (ignored: 8)"
+      assert_includes alias_list_out, "Total: 4 mutations (ignored: 10)"
 
       # 3. enabled_mutators: [cardinality_swap] emits count -> size and count -> length, not alias_swap
       write_file(dir, ".rbymtnts.yml", <<~YAML)
@@ -1806,6 +1810,7 @@ class TestE2ECLI < Minitest::Test
         disabled_mutators:
           - method_body
           - comparison
+          - numeric_boundary
           - string_literal
       YAML
       card_list_out, card_list_err, card_list_status = run_cli(["--list"], chdir: dir)
@@ -1813,11 +1818,11 @@ class TestE2ECLI < Minitest::Test
       assert_includes card_list_out, "lib/collection_helper.rb:19 [cardinality_swap] count -> size"
       assert_includes card_list_out, "lib/collection_helper.rb:19 [cardinality_swap] count -> length"
       refute_includes card_list_out, "[alias_swap]"
-      assert_includes card_list_out, "Total: 4 mutations (ignored: 8)"
+      assert_includes card_list_out, "Total: 4 mutations (ignored: 10)"
 
       card_run_out, card_run_err, card_run_status = run_cli([], chdir: dir)
       assert_equal 0, card_run_status.exitstatus, "stderr: #{card_run_err}\nstdout: #{card_run_out}"
-      assert_includes card_run_out, "Summary: total=4 killed=4 survived=0 timeout=0 ignored=8 score=100.00%"
+      assert_includes card_run_out, "Summary: total=4 killed=4 survived=0 timeout=0 ignored=10 score=100.00%"
 
       # 4. enabled_mutators: [alias_swap, cardinality_swap] enables both; overlap config fails with exit 2
       write_file(dir, ".rbymtnts.yml", <<~YAML)
@@ -1828,6 +1833,7 @@ class TestE2ECLI < Minitest::Test
         disabled_mutators:
           - method_body
           - comparison
+          - numeric_boundary
           - string_literal
       YAML
       both_list_out, both_list_err, both_list_status = run_cli(["--list"], chdir: dir)
@@ -1835,7 +1841,7 @@ class TestE2ECLI < Minitest::Test
       assert_includes both_list_out, "[method_call]"
       assert_includes both_list_out, "[alias_swap]"
       assert_includes both_list_out, "[cardinality_swap]"
-      assert_includes both_list_out, "Total: 6 mutations (ignored: 8)"
+      assert_includes both_list_out, "Total: 6 mutations (ignored: 10)"
 
       write_file(dir, ".rbymtnts.yml", <<~YAML)
         test_command: "#{test_cmd}"
@@ -1942,6 +1948,195 @@ class TestE2ECLI < Minitest::Test
         by_original = parsed["mutations"].each_with_object({}) { |m, map| map[m["original"]] = m["status"] }
         assert_equal({"log.push(id)" => "killed", "log << :uncommitted_note" => "survived"}, by_original)
         assert_equal 3, parsed.dig("summary", "ignored")
+      end
+    end
+  end
+
+  def test_numeric_boundary_config_directives_diff_mode_and_unselected_optional_mutators
+    with_clean_git_env do
+      Dir.mktmpdir do |dir|
+        init_git_repo(dir)
+
+        write_file(dir, "lib/quota.rb", <<~RUBY)
+          class Quota
+            BASE_LIMIT = 1
+
+            def self.ignored_method(arr)
+              arr[0]
+            end
+
+            def self.eligible?(n, items)
+              n < 10
+            end
+          end
+        RUBY
+        write_file(dir, "test/quota_test.rb", <<~RUBY)
+          require "minitest/autorun"
+          require "quota"
+
+          class QuotaTest < Minitest::Test
+            def test_quota
+              assert_equal 1, Quota::BASE_LIMIT
+              assert_equal true, Quota.eligible?(9, [1, 2])
+              assert_equal false, Quota.eligible?(10, [1, 2])
+              assert_equal :a, Quota.ignored_method([:a, :b])
+            end
+          end
+        RUBY
+        test_cmd = "#{RbConfig.ruby} -Ilib:test test/quota_test.rb"
+        write_file(dir, ".rbymtnts.yml", <<~YAML)
+          test_command: "#{test_cmd}"
+          disabled_mutators:
+            - method_body
+            - comparison
+          ignore:
+            - path: lib/quota.rb
+              method: Quota.ignored_method
+              mutators:
+                - numeric_boundary
+        YAML
+        run_git!(dir, "add", ".")
+        run_git!(dir, "commit", "-m", "initial")
+
+        # 1. Default config (numeric_boundary active, numeric_literal active):
+        #    BASE_LIMIT = 1 -> numeric_literal(0) + numeric_boundary(2) (shared 0 deduped)
+        #    eligible? n < 10 -> numeric_literal(0) + numeric_boundary(9, 11)
+        #    ignored_method arr[0] -> 2 ignored via ignore rule
+        list_out, list_err, list_status = run_cli(["--list"], chdir: dir)
+        assert_equal 0, list_status.exitstatus, "stderr: #{list_err}"
+        assert_equal "", list_err
+        assert_includes list_out, "lib/quota.rb:2 [numeric_literal] 1 -> 0"
+        assert_includes list_out, "lib/quota.rb:2 [numeric_boundary] 1 -> 2"
+        assert_includes list_out, "lib/quota.rb:9 [numeric_literal] 10 -> 0"
+        assert_includes list_out, "lib/quota.rb:9 [numeric_boundary] 10 -> 9"
+        assert_includes list_out, "lib/quota.rb:9 [numeric_boundary] 10 -> 11"
+        refute_includes list_out, "lib/quota.rb:5"
+        assert_includes list_out, "Total: 5 mutations (ignored: 6)"
+
+        # 2. Explicit enabled_mutators: [numeric_boundary] + disabled_mutators: [numeric_literal]
+        #    BASE_LIMIT = 1 now produces BOTH 0 and 2 from numeric_boundary
+        write_file(dir, ".rbymtnts.yml", <<~YAML)
+          test_command: "#{test_cmd}"
+          enabled_mutators:
+            - numeric_boundary
+          disabled_mutators:
+            - method_body
+            - comparison
+            - numeric_literal
+          ignore:
+            - path: lib/quota.rb
+              method: Quota.ignored_method
+              mutators:
+                - numeric_boundary
+        YAML
+        no_lit_out, no_lit_err, no_lit_status = run_cli(["--list", "--format", "json"], chdir: dir)
+        assert_equal 0, no_lit_status.exitstatus, "stderr: #{no_lit_err}"
+        no_lit_json = JSON.parse(no_lit_out)
+        assert_equal(
+          [
+            ["numeric_boundary", "1", "0"],
+            ["numeric_boundary", "1", "2"],
+            ["numeric_boundary", "10", "9"],
+            ["numeric_boundary", "10", "11"]
+          ],
+          no_lit_json["mutations"].map { |m| [m["mutator"], m["original"], m["replacement"]] }
+        )
+        # Ignored: method_body(2) + comparison(2) + numeric_boundary on line 5 (2) + numeric_literal on line 9 `10 -> 0` (1) = 7
+        # (`1 -> 0` is active via numeric_boundary, so not counted as ignored)
+        assert_equal 7, no_lit_json["ignored"]
+
+        # 3. disabled_mutators: [numeric_boundary] leaves numeric_literal active
+        write_file(dir, ".rbymtnts.yml", <<~YAML)
+          test_command: "#{test_cmd}"
+          disabled_mutators:
+            - method_body
+            - comparison
+            - numeric_boundary
+        YAML
+        no_bnd_out, no_bnd_err, no_bnd_status = run_cli(["--list", "--format", "json"], chdir: dir)
+        assert_equal 0, no_bnd_status.exitstatus, "stderr: #{no_bnd_err}"
+        no_bnd_json = JSON.parse(no_bnd_out)
+        assert_equal(
+          [["numeric_literal", "1", "0"], ["numeric_literal", "10", "0"]],
+          no_bnd_json["mutations"].map { |m| [m["mutator"], m["original"], m["replacement"]] }
+        )
+        assert_equal 9, no_bnd_json["ignored"]
+
+        # 4. Branch change + uncommitted change: verify --base, --uncommitted, inline directive, text/JSON run, and unselected optional mutator exclusion
+        write_file(dir, ".rbymtnts.yml", <<~YAML)
+          test_command: "#{test_cmd}"
+          disabled_mutators:
+            - method_body
+            - comparison
+            - numeric_literal
+          ignore:
+            - path: lib/quota.rb
+              method: Quota.ignored_method
+              mutators:
+                - numeric_boundary
+        YAML
+        run_git!(dir, "checkout", "-b", "feature")
+        write_file(dir, "lib/quota.rb", <<~RUBY)
+          class Quota
+            BASE_LIMIT = 1
+
+            def self.ignored_method(arr)
+              arr[0]
+            end
+
+            def self.eligible?(n, items)
+              items.find(&:even?) # rbymtnts:disable statement_removal -- alias_swap target must remain unselected
+              _ignored = 5 # rbymtnts:disable numeric_boundary -- intentional
+              n < 10
+            end
+          end
+        RUBY
+        run_git!(dir, "add", ".rbymtnts.yml", "lib/quota.rb")
+        run_git!(dir, "commit", "-m", "add branch lines")
+
+        # Uncommitted line with untested boundary `0`
+        write_file(dir, "lib/quota.rb", <<~RUBY)
+          class Quota
+            BASE_LIMIT = 1
+
+            def self.ignored_method(arr)
+              arr[0]
+            end
+
+            def self.eligible?(n, items)
+              items.find(&:even?) # rbymtnts:disable statement_removal -- alias_swap target must remain unselected
+              _ignored = 5 # rbymtnts:disable numeric_boundary -- intentional
+              _untested = 0
+              n < 10
+            end
+          end
+        RUBY
+
+        # --uncommitted --list extracts only line 11 (`0 -> -1`, `0 -> 1`) and excludes unselected alias_swap
+        unc_out, unc_err, unc_status = run_cli(["--uncommitted", "--list"], chdir: dir)
+        assert_equal 0, unc_status.exitstatus, "stderr: #{unc_err}"
+        assert_includes unc_out, "lib/quota.rb:11 [numeric_boundary] 0 -> -1"
+        assert_includes unc_out, "lib/quota.rb:11 [numeric_boundary] 0 -> 1"
+        refute_includes unc_out, "alias_swap"
+        refute_includes unc_out, "BASE_LIMIT"
+        assert_includes unc_out, "Total: 2 mutations (ignored: 1)"
+
+        # --base main --format json runs line 11 (`0 -> -1`, `0 -> 1` survive) and ignores inline line 10 + method_body + statement_removal + numeric_literal; alias_swap is NOT counted
+        run_json_out, run_json_err, run_json_status = run_cli(["--base", "main", "--format", "json"], chdir: dir)
+        assert_equal 1, run_json_status.exitstatus, "stderr: #{run_json_err}\nstdout: #{run_json_out}"
+        parsed = JSON.parse(run_json_out)
+        assert_equal(
+          [["numeric_boundary", "0", "-1", "survived"], ["numeric_boundary", "0", "1", "survived"]],
+          parsed["mutations"].map { |m| [m["mutator"], m["original"], m["replacement"], m["status"]] }
+        )
+        # Ignored: method_body(1) + statement_removal(1) + numeric_literal(1: line 10 `5->0`) + numeric_boundary(2: line 10 `5->4`,`5->6`) = 5; alias_swap NOT counted
+        assert_equal 5, parsed.dig("summary", "ignored")
+
+        # Text run output reports SURVIVED [numeric_boundary]
+        run_text_out, run_text_err, run_text_status = run_cli(["--uncommitted"], chdir: dir)
+        assert_equal 1, run_text_status.exitstatus, "stderr: #{run_text_err}\nstdout: #{run_text_out}"
+        assert_includes run_text_out, "SURVIVED [numeric_boundary] lib/quota.rb:11"
+        assert_includes run_text_out, "Summary: total=2 killed=0 survived=2 timeout=0 ignored=1 score=0.00%"
       end
     end
   end
