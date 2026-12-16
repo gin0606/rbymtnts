@@ -1718,6 +1718,110 @@ class TestE2EMutationComparison < Minitest::Test
     end
   end
 
+  def test_concern_block_declarations_match_manual_execution
+    original_source = <<~RUBY
+      module Trackable
+        extend ActiveSupport::Concern
+
+        included do
+          include Labeling
+          attr_accessor :tag
+          alias_method :title, :label
+          private :secret
+        end
+
+        class_methods do
+          include Registry
+          attr_reader :registry
+          private :build
+        end
+      end
+    RUBY
+
+    requires = <<~RUBY
+      require "active_support/concern"
+      require "labeling"
+      require "registry"
+      require "trackable"
+      require "item"
+    RUBY
+
+    # Observes every declaration through the including class
+    detecting_check = requires + <<~RUBY
+      item = Item.new
+      abort("Labeling missing") unless item.is_a?(Labeling)
+      item.tag = :t
+      abort("tag accessor broken") unless item.tag == :t
+      abort("title alias missing") unless item.title == :label
+      abort("secret callable") if item.respond_to?(:secret)
+      abort("registry reader missing") unless Item.respond_to?(:registry)
+      abort("build callable") if Item.respond_to?(:build)
+      abort("build lost") unless Item.send(:build).is_a?(Item)
+    RUBY
+
+    # Only loads the files, so only removals that break later declarations are detected
+    load_only_check = requires + "Item.new\n"
+
+    with_inline_project(
+      "lib/trackable.rb" => original_source,
+      "lib/labeling.rb" => "module Labeling\n  def label; :label; end\n  def secret; :secret; end\nend\n",
+      "lib/registry.rb" => "module Registry\n  def build; new; end\nend\n",
+      "lib/item.rb" => "class Item\n  include Trackable\nend\n",
+      "support/active_support/concern.rb" => File.read(File.expand_path("fixtures/active_support/concern.rb", __dir__)),
+      "checks/detecting.rb" => detecting_check,
+      "checks/load_only.rb" => load_only_check
+    ) do |project_dir|
+      mut = lambda do |mutator, from, to, label|
+        assert_equal 1, original_source.scan(from).size, "Ambiguous fragment for #{label}"
+        expected_mutation(
+          file_path: "lib/trackable.rb",
+          mutator: mutator,
+          expected_source: original_source.sub(from) { to },
+          label: label
+        )
+      end
+
+      load_breaking = [
+        mut.call("mixin_removal", "  extend ActiveSupport::Concern\n", "  \n", "extend ActiveSupport::Concern removed"),
+        mut.call("mixin_removal", "    include Labeling\n", "    \n", "included include removed"),
+        mut.call("mixin_removal", "    include Registry\n", "    \n", "class_methods include removed")
+      ]
+      behavioural = [
+        mut.call("attr_accessor", "    attr_accessor :tag\n", "    \n", "included attr_accessor removed"),
+        mut.call("attr_accessor", "attr_accessor :tag", "attr_reader :tag", "included attr_accessor to reader"),
+        mut.call("attr_accessor", "attr_accessor :tag", "attr_writer :tag", "included attr_accessor to writer"),
+        mut.call("declaration_removal", "    alias_method :title, :label\n", "    \n", "included alias_method removed"),
+        mut.call("visibility_removal", "    private :secret\n", "    \n", "included private removed"),
+        mut.call("attr_accessor", "    attr_reader :registry\n", "    \n", "class_methods attr_reader removed"),
+        mut.call("visibility_removal", "    private :build\n", "    \n", "class_methods private removed")
+      ]
+      expected = load_breaking + behavioural
+      config_yaml = "enabled_mutators:\n  - visibility_removal\n"
+      ruby = "#{RbConfig.ruby} -Ilib:support"
+
+      detecting_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: expected,
+        test_command: "#{ruby} checks/detecting.rb",
+        target_paths: ["lib/trackable.rb"],
+        config_yaml: config_yaml
+      )
+      expected.each { |m| assert_equal "killed", detecting_report.status_for(m), "Unexpected status for #{m.label}" }
+      assert_equal 0, detecting_report.cli_exit_status
+
+      load_only_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: expected,
+        test_command: "#{ruby} checks/load_only.rb",
+        target_paths: ["lib/trackable.rb"],
+        config_yaml: config_yaml
+      )
+      load_breaking.each { |m| assert_equal "killed", load_only_report.status_for(m), "Unexpected status for #{m.label}" }
+      behavioural.each { |m| assert_equal "survived", load_only_report.status_for(m), "Unexpected status for #{m.label}" }
+      assert_equal 1, load_only_report.cli_exit_status
+    end
+  end
+
   private
 
   def fixture_project(name)

@@ -85,14 +85,40 @@ module Rbymtnts
       def heredoc_node?: (Prism::Node node) -> bool
     end
 
+    module BodyStatements
+      private
+
+      def extract_body_statements: (Prism::Node? body) -> Array[Prism::Node]
+      def collect_begin_statements: (Prism::BeginNode begin_node) -> Array[Prism::Node]
+    end
+
+    module RailsContext
+      include BodyStatements
+
+      MODEL_SUPERCLASSES: Array[Array[Symbol]]
+      CONTROLLER_SUPERCLASSES: Array[Array[Symbol]]
+      CONCERN_MODULE: Array[Symbol]
+      CONCERN_BLOCK_NAMES: Array[Symbol]
+
+      private
+
+      def rails_model_class?: (Prism::Node node) -> bool
+      def rails_controller_class?: (Prism::Node node) -> bool
+      def concern_block_calls: (Prism::Node node) -> Array[Prism::CallNode]
+      def block_statements: (Prism::CallNode call) -> Array[Prism::Node]
+      def concern_extend?: (Prism::CallNode call) -> bool
+      def concern_block_call?: (Prism::CallNode call) -> bool
+      def constant_path?: (Prism::Node? node, Array[Symbol] segments) -> bool
+    end
+
     module ClassDeclaration
       include HeredocGuard
+      include RailsContext
 
       private
 
       def class_body_declarations: (Prism::Node node, Array[Symbol] names) -> Array[Prism::CallNode]
-      def extract_body_statements: (Prism::Node? body) -> Array[Prism::Node]
-      def collect_begin_statements: (Prism::BeginNode begin_node) -> Array[Prism::Node]
+      def declaration_statements: (Prism::Node node) -> Array[Prism::Node]
       def declaration_call?: (Prism::CallNode node, Array[Symbol] names) -> bool
       def mutate_declaration_removals: (Prism::Node node, Array[Symbol] names) -> Array[[Prism::Location, String]]
     end

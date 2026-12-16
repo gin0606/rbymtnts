@@ -3937,11 +3937,472 @@ class TestMutators < Minitest::Test
     )
   end
 
+  CONCERN_DECLARATION_MUTATORS = %w[mixin_removal declaration_removal attr_accessor visibility_removal].freeze
+
+  class RailsContextProbe
+    include Rbymtnts::Mutators::RailsContext
+
+    public :rails_model_class?, :rails_controller_class?, :concern_block_calls, :block_statements
+  end
+
+  def test_rails_context_recognizes_models_and_controllers_by_explicit_direct_superclass
+    source = <<~RUBY
+      class User < ApplicationRecord
+        class Preference
+          include Settings
+        end
+      end
+      class Account < ::ApplicationRecord; end
+      class LegacyRecord < ActiveRecord::Base; end
+      class RootRecord < ::ActiveRecord::Base; end
+      module Admin
+        class Item < ApplicationRecord; end
+      end
+      class PostsController < ApplicationController
+        class Form; end
+      end
+      class RootController < ::ApplicationController; end
+      class BaseController < ActionController::Base; end
+      class RootBaseController < ::ActionController::Base; end
+      class ApiController < ActionController::API; end
+      class RootApiController < ::ActionController::API; end
+
+      Model = ActiveRecord::Base
+      class AliasedModel < Model; end
+      AR = ActiveRecord
+      class AliasedNamespace < AR::Base; end
+      class CustomBase < BaseRecord; end
+      class Indirect < User; end
+      class IndirectController < PostsController; end
+      class NamespacedBase < Admin::ApplicationRecord; end
+      class DeeperBase < ActiveRecord::Base::Child; end
+      class PrefixedBase < Lib::ActiveRecord::Base; end
+      class SelfScoped < self::ApplicationRecord; end
+      class Wrapped < (ApplicationRecord); end
+      class Migration < ActiveRecord::Migration[7.1]; end
+      class Metal < ActionController::Metal; end
+      class Reopened; end
+      class << self; end
+      module ApplicationRecord; end
+    RUBY
+
+    probe = RailsContextProbe.new
+    kinds = {}
+    each_namespace_node(Prism.parse(source, version: "current").value) do |node|
+      name = node.is_a?(Prism::SingletonClassNode) ? "<< self" : node.constant_path.slice
+      kinds[name] = [probe.rails_model_class?(node), probe.rails_controller_class?(node)]
+    end
+
+    models = %w[User Account LegacyRecord RootRecord Item]
+    controllers = %w[PostsController RootController BaseController RootBaseController ApiController RootApiController]
+    others = %w[
+      Preference Admin Form AliasedModel AliasedNamespace CustomBase Indirect IndirectController NamespacedBase
+      DeeperBase PrefixedBase SelfScoped Wrapped Migration Metal Reopened ApplicationRecord
+    ] + ["<< self"]
+    expected = models.to_h { |name| [name, [true, false]] }
+      .merge(controllers.to_h { |name| [name, [false, true]] })
+      .merge(others.to_h { |name| [name, [false, false]] })
+    assert_equal expected.sort, kinds.sort
+  end
+
+  def test_rails_context_returns_concern_blocks_in_source_order_with_their_direct_statements
+    source = <<~RUBY
+      module Trackable
+        include BeforeExtend
+        extend ActiveSupport::Concern
+        included do
+          include First
+        rescue NameError
+          include Rescued
+        end
+        class_methods { attr_reader :second }
+        included(Base) do
+          include WithArgument
+        end
+        included do
+        end
+        self.included do
+          include WithReceiver
+        end
+      end
+    RUBY
+
+    probe = RailsContextProbe.new
+    concern = Prism.parse(source, version: "current").value.statements.body.first
+    calls = probe.concern_block_calls(concern)
+    assert_equal [[:included, 4], [:class_methods, 9], [:included, 13]], calls.map { |call| [call.name, call.location.start_line] }
+    assert_equal [["include First", "include Rescued"], ["attr_reader :second"], []],
+      calls.map { |call| probe.block_statements(call).map(&:slice) }
+    other_calls = Prism.parse("included(&block)\nincluded\n", version: "current").value.statements.body
+    assert_equal [[], []], other_calls.map { |call| probe.block_statements(call) }
+    assert_empty probe.concern_block_calls(Prism.parse("class Host\n  extend ActiveSupport::Concern\n  included { include A }\nend\n", version: "current").value.statements.body.first)
+  end
+
+  def test_concern_included_and_class_methods_declarations_are_mutated_like_class_body_declarations
+    source = <<~RUBY
+      module Trackable
+        extend ActiveSupport::Concern
+        include ModuleLevel
+
+        included do
+          include Auditable
+          extend Finders
+          prepend Instrumented
+          delegate :name, to: :owner
+          alias_method :label, :name
+          attr_reader :tag
+          attr_accessor :note
+          private :secret
+          protected
+          def compare_key; end
+        end
+
+        class_methods do
+          extend ClassFinders
+          alias_method :lookup, :find
+          attr_writer :config
+          private_class_method :build
+          public
+        end
+      end
+
+      module Braced
+        extend ::ActiveSupport::Concern
+        included { include BracedMixin }
+        class_methods { attr_reader :braced }
+      end
+
+      module WithParameters
+        extend Helpers, ActiveSupport::Concern
+        included do |base|
+          include ParameterMixin
+        end
+      end
+
+      module Rescuing
+        extend ActiveSupport::Concern
+        included do
+          include BeforeRescue
+        rescue NameError
+          include InRescue
+        else
+          include InElse
+        ensure
+          include InEnsure
+        end
+      end
+    RUBY
+
+    mutations = Rbymtnts::Generator.for_mutators(CONCERN_DECLARATION_MUTATORS).generate("lib/trackable.rb", source)
+
+    assert_equal(
+      [
+        [2, "mixin_removal", "extend ActiveSupport::Concern", ""],
+        [3, "mixin_removal", "include ModuleLevel", ""],
+        [6, "mixin_removal", "include Auditable", ""],
+        [7, "mixin_removal", "extend Finders", ""],
+        [8, "mixin_removal", "prepend Instrumented", ""],
+        [19, "mixin_removal", "extend ClassFinders", ""],
+        [9, "declaration_removal", "delegate :name, to: :owner", ""],
+        [10, "declaration_removal", "alias_method :label, :name", ""],
+        [20, "declaration_removal", "alias_method :lookup, :find", ""],
+        [11, "attr_accessor", "attr_reader :tag", ""],
+        [12, "attr_accessor", "attr_accessor :note", ""],
+        [12, "attr_accessor", "attr_accessor", "attr_reader"],
+        [12, "attr_accessor", "attr_accessor", "attr_writer"],
+        [21, "attr_accessor", "attr_writer :config", ""],
+        [13, "visibility_removal", "private :secret", ""],
+        [14, "visibility_removal", "protected", ""],
+        [22, "visibility_removal", "private_class_method :build", ""],
+        [23, "visibility_removal", "public", ""],
+        [28, "mixin_removal", "extend ::ActiveSupport::Concern", ""],
+        [29, "mixin_removal", "include BracedMixin", ""],
+        [30, "attr_accessor", "attr_reader :braced", ""],
+        [34, "mixin_removal", "extend Helpers, ActiveSupport::Concern", ""],
+        [36, "mixin_removal", "include ParameterMixin", ""],
+        [41, "mixin_removal", "extend ActiveSupport::Concern", ""],
+        [43, "mixin_removal", "include BeforeRescue", ""],
+        [45, "mixin_removal", "include InRescue", ""],
+        [47, "mixin_removal", "include InElse", ""],
+        [49, "mixin_removal", "include InEnsure", ""]
+      ],
+      mutations.map { |m| [m.start_line, m.mutator, m.original, m.replacement] }
+    )
+    assert mutations.all? { |m| m.method_scope.nil? }
+    mutations.each { |m| assert Prism.parse(m.apply(source), version: "current").success?, "Expected valid Ruby:\n#{m.apply(source)}" }
+    assert_includes mutations.map { |m| m.apply(source) }, source.sub("    include Auditable\n", "    \n")
+    assert_includes mutations.map { |m| m.apply(source) }, source.sub("included { include BracedMixin }", "included {  }")
+  end
+
+  def test_concern_blocks_exclude_same_name_blocks_alias_constants_nested_dsl_and_other_classes
+    source = <<~RUBY
+      module IncludedConcern
+        extend
+        include ActiveSupport::Concern
+        prepend ActiveSupport::Concern
+        included do
+          include ViaInclude
+        end
+      end
+
+      module PlainDsl
+        included do
+          include NotConcern
+          private :not_concern
+        end
+        class_methods do
+          attr_reader :not_concern
+        end
+      end
+
+      module LateExtend
+        included do
+          include BeforeExtend
+        end
+        extend ActiveSupport::Concern
+        class_methods do
+          include AfterExtend
+        end
+      end
+
+      module AliasedConcern
+        Concern = ActiveSupport::Concern
+        extend Concern
+        included do
+          include ViaAlias
+        end
+      end
+
+      module PrefixedConcern
+        extend Lib::ActiveSupport::Concern
+        included do
+          include ViaPrefixed
+        end
+      end
+
+      class ConcernClass
+        extend ActiveSupport::Concern
+        included do
+          include InClass
+        end
+      end
+
+      module SingletonExtend
+        class << self
+          extend ActiveSupport::Concern
+        end
+        included do
+          include ViaSingleton
+        end
+      end
+
+      module WrongCalls
+        extend ActiveSupport::Concern
+        included(Base) do
+          include WithArgument
+        end
+        self.included do
+          include WithReceiver
+        end
+        base.class_methods do
+          include WithOtherReceiver
+        end
+        included(&block)
+        prepended do
+          include InPrepended
+        end
+        x = included do
+          include AsValue
+        end
+        included do
+          include Modified
+        end if flag
+
+        included do
+          with_options if: :flag do
+            include InWithOptions
+          end
+          has_many :items do
+            include InAssociation
+          end
+          included do
+            include InNestedIncluded
+          end
+          class_methods do
+            include InNestedClassMethods
+          end
+          def helper
+            include InDef
+          end
+          include Conditional if flag
+          self.include SelfReceiver
+          private attr_reader :dynamic
+        end
+
+        module Inner
+          included do
+            include LeakedToInnerModule
+          end
+        end
+
+        class Helper
+          included do
+            include LeakedToClass
+          end
+        end
+      end
+
+      module Container
+        module InnerConcern
+          extend ActiveSupport::Concern
+          included do
+            include InnerMixin
+          end
+        end
+        included do
+          include LeakedToContainer
+        end
+      end
+    RUBY
+
+    mutations = Rbymtnts::Generator.for_mutators(CONCERN_DECLARATION_MUTATORS).generate("lib/excluded.rb", source)
+
+    # Only module-level mixins (existing class-body targets) and the declarations in blocks
+    # that follow `extend ActiveSupport::Concern` directly in the same module are mutated.
+    assert_equal(
+      [
+        "include ActiveSupport::Concern",
+        "prepend ActiveSupport::Concern",
+        "extend ActiveSupport::Concern",
+        "include AfterExtend",
+        "extend Concern",
+        "extend Lib::ActiveSupport::Concern",
+        "extend ActiveSupport::Concern",
+        "extend ActiveSupport::Concern",
+        "extend ActiveSupport::Concern",
+        "extend ActiveSupport::Concern",
+        "include InnerMixin"
+      ],
+      mutations.map(&:original)
+    )
+    assert_equal [3, 4, 24, 26, 32, 39, 46, 54, 62, 119, 121], mutations.map(&:start_line)
+  end
+
+  def test_concern_block_declarations_produce_the_same_mutations_as_class_body_declarations
+    declarations = <<~RUBY
+      include A; extend B # keep
+      prepend(C)
+      include(
+        M1,
+        M2
+      )
+      delegate :a, :b, to: :c
+      alias_method :x, :y
+      attr_accessor :p, :q
+      attr_reader :r
+      attr_writer :w
+      private :s, :t
+      private :u,
+              :v
+      private(:k, # note
+              :l)
+      private def m; end
+      protected
+      def n; end
+      public
+      private_class_method :o
+      include const_get(<<~MOD)
+        Heredoc
+      MOD
+      attr_accessor const_get(<<~ATTR)
+        heredoc
+      ATTR
+      include Conditional if flag
+      self.include SelfReceiver
+      x = include Assigned
+      include WithBlock do
+      end
+      private attr_reader :dynamic
+      module_function :mf
+    RUBY
+    indented = declarations.gsub(/^(?=.)/, "    ")
+    wrappers = {
+      "class body" => "module Wrapper\n  module Shim; end\n  class Host\n#{indented}  end\nend\n",
+      "included" => "module Wrapper\n  extend ActiveSupport::Concern\n  included do\n#{indented}  end\nend\n",
+      "class_methods" => "module Wrapper\n  extend ActiveSupport::Concern\n  class_methods do\n#{indented}  end\nend\n",
+      "included braces" => "module Wrapper\n  extend ::ActiveSupport::Concern\n  included {\n#{indented}  }\nend\n"
+    }
+    generator = Rbymtnts::Generator.for_mutators(CONCERN_DECLARATION_MUTATORS)
+    summaries = wrappers.transform_values do |source|
+      generator.generate("lib/wrapper.rb", source).reject { |m| m.start_line == 2 }.map do |m|
+        mutated = m.apply(source)
+        assert Prism.parse(mutated, version: "current").success?, "Expected valid Ruby:\n#{mutated}"
+        # Compare the declaration lines only; the wrapper lines differ by design.
+        body = mutated.lines[3...-2].join
+        [m.mutator, m.start_line, m.end_line, m.original, m.replacement, m.before_lines, m.after_lines, m.method_scope, body]
+      end
+    end
+
+    class_body = summaries.fetch("class body")
+    assert_equal 23, class_body.size
+    summaries.each { |wrapper, summary| assert_equal class_body, summary, "Different mutations in #{wrapper}" }
+  end
+
+  def test_concern_block_declarations_preserve_bom_crlf_and_non_utf8_encodings
+    crlf_lines = [
+      "\xEF\xBB\xBFmodule Tracking追跡", "  extend ActiveSupport::Concern", "  included do", "    include 監査; extend 検索 # 注記",
+      "    private :残高,", "            :暗証", "  end", "  class_methods do", "    attr_accessor :設定 # 注記", "  end", "end"
+    ]
+    crlf_source = crlf_lines.map { |line| "#{line}\r\n" }.join.b
+    crlf_mutations = Rbymtnts::Generator.for_mutators(CONCERN_DECLARATION_MUTATORS).generate("lib/crlf.rb", crlf_source)
+    crlf_expected = [
+      ["  extend ActiveSupport::Concern\r\n", "  \r\n"],
+      ["include 監査; extend", "; extend"],
+      ["; extend 検索 #", ";  #"],
+      ["    attr_accessor :設定 # 注記", "     # 注記"],
+      ["attr_accessor :設定", "attr_reader :設定"],
+      ["attr_accessor :設定", "attr_writer :設定"],
+      ["private :残高,", "private :暗証,"],
+      ["            :暗証\r\n", "            :残高\r\n"]
+    ]
+    assert_equal(
+      crlf_expected.map { |from, to| replace_once(crlf_source, from.b, to.b) },
+      crlf_mutations.map { |m| m.apply(crlf_source) }
+    )
+    assert_equal ["    include 監査; extend 検索 # 注記"], crlf_mutations.fetch(1).before_lines
+    assert_equal ["    ; extend 検索 # 注記"], crlf_mutations.fetch(1).after_lines
+
+    euc_source = <<~RUBY.encode("EUC-JP")
+      # encoding: euc-jp
+      module Tracking追跡
+        extend ActiveSupport::Concern
+        included do
+          delegate :名前, to: :所有者 # 委譲
+        end
+      end
+    RUBY
+    euc_mutations = []
+    assert_silent { euc_mutations = Rbymtnts::Generator.for_mutators(CONCERN_DECLARATION_MUTATORS).generate("lib/euc.rb", euc_source) }
+    assert_equal(
+      [
+        replace_once(euc_source.b, "  extend ActiveSupport::Concern\n".b, "  \n".b),
+        replace_once(euc_source.b, "delegate :名前, to: :所有者 #".encode("EUC-JP").b, " #".b)
+      ],
+      euc_mutations.map { |m| m.apply(euc_source.b) }
+    )
+    assert_equal ["    delegate :名前, to: :所有者 # 委譲"], euc_mutations.fetch(1).before_lines
+  end
+
   private
 
   def replace_once(source, from, to)
     assert_equal 1, source.scan(from).size, "Expected exactly one #{from.inspect} in source"
     source.sub(from) { to }
+  end
+
+  def each_namespace_node(node, &block)
+    yield node if node.is_a?(Prism::ClassNode) || node.is_a?(Prism::ModuleNode) || node.is_a?(Prism::SingletonClassNode)
+    node.compact_child_nodes.each { |child| each_namespace_node(child, &block) }
   end
 
   def assert_conditional_ast(code, expected_bool_class)

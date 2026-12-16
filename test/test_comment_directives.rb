@@ -213,6 +213,44 @@ class TestCommentDirectives < Minitest::Test
     assert_equal 7, ignored_count
   end
 
+  def test_directives_ignore_declarations_inside_concern_blocks_inline_next_line_and_block
+    source = <<~RUBY
+      module Trackable
+        extend ActiveSupport::Concern # rbymtnts:disable mixin_removal -- required
+        included do
+          # rbymtnts:disable-next-line mixin_removal
+          include Auditable
+          extend Finders
+          delegate :email, to: :profile # rbymtnts:disable declaration_removal
+          # rbymtnts:disable attr_accessor, visibility_removal
+          attr_accessor :title
+          private :secret,
+                  :token
+          # rbymtnts:enable attr_accessor, visibility_removal
+          alias_method :label, :name
+          private :hidden, # rbymtnts:disable visibility_removal -- only hidden
+                  :internal
+        end
+        class_methods do
+          attr_reader :registry # rbymtnts:disable attr_accessor
+          public
+        end
+      end
+    RUBY
+
+    directives = Rbymtnts::CommentDirectives.parse(source, file_path: "lib/trackable.rb")
+    generator = Rbymtnts::Generator.for_mutators(%w[mixin_removal declaration_removal attr_accessor visibility_removal])
+    active, ignored_count = generator.generate_filtered("lib/trackable.rb", source) { |m| directives.ignored?(m) }
+
+    assert_equal(
+      [[6, "mixin_removal", "extend Finders"], [13, "declaration_removal", "alias_method :label, :name"],
+        [15, "visibility_removal", ":internal"], [19, "visibility_removal", "public"]],
+      active.map { |m| [m.start_line, m.mutator, m.original] }
+    )
+    # Ignored: extend Concern(1) + include(1) + delegate(1) + attr_accessor(3) + secret/token(2) + hidden(1) + registry(1) = 10
+    assert_equal 10, ignored_count
+  end
+
   def test_directives_ignore_statement_removal_inline_next_line_block_and_multiline
     source = <<~RUBY
       class Poster

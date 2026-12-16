@@ -2290,6 +2290,193 @@ class TestE2ECLI < Minitest::Test
     end
   end
 
+  CONCERN_STUB_PATH = File.expand_path("fixtures/active_support/concern.rb", __dir__)
+
+  def test_concern_block_declarations_config_directives_diff_mode_and_output_formats
+    with_clean_git_env do
+      Dir.mktmpdir do |dir|
+        init_git_repo(dir)
+
+        trackable_source = <<~RUBY
+          module Labeling
+            def label; "label"; end
+          end
+
+          module Trackable
+            extend ActiveSupport::Concern
+
+            included do
+              include Labeling
+              attr_accessor :tag
+              alias_method :title, :label
+              private :secret
+            end
+
+            class_methods do
+              attr_reader :registry
+              private
+              def build; new; end
+            end
+
+            def secret; :secret; end
+          end
+        RUBY
+        write_file(dir, "lib/trackable.rb", trackable_source)
+        write_file(dir, "lib/item.rb", <<~RUBY)
+          class Item
+            include Trackable
+          end
+        RUBY
+        # Not loaded by the test: its concern-block mutations are only listed or ignored
+        write_file(dir, "lib/legacy/auditing.rb", <<~RUBY)
+          module Auditing
+            extend ActiveSupport::Concern
+            included do
+              include Comparable
+            end
+          end
+        RUBY
+        write_file(dir, "support/active_support/concern.rb", File.read(CONCERN_STUB_PATH))
+        write_file(dir, "test/item_test.rb", <<~RUBY)
+          require "minitest/autorun"
+          require "active_support/concern"
+          require "trackable"
+          require "item"
+
+          class ItemTest < Minitest::Test
+            def test_item
+              item = Item.new
+              assert_kind_of Labeling, item
+              item.tag = :t
+              assert_equal :t, item.tag
+              assert_equal "label", item.title
+              refute item.respond_to?(:secret)
+              refute Item.respond_to?(:build)
+              assert_instance_of Item, Item.send(:build)
+            end
+          end
+        RUBY
+        test_cmd = "#{RbConfig.ruby} -Ilib:support:test test/item_test.rb"
+        write_file(dir, ".rbymtnts.yml", <<~YAML)
+          test_command: "#{test_cmd}"
+          disabled_mutators:
+            - method_body
+        YAML
+        run_git!(dir, "add", ".")
+        run_git!(dir, "commit", "-m", "initial")
+
+        # 1. Default config: declarations inside included/class_methods are generated; visibility_removal is not
+        def_out, def_err, def_status = run_cli(["--list"], chdir: dir)
+        assert_equal 0, def_status.exitstatus, "stderr: #{def_err}"
+        [
+          "lib/trackable.rb:6 [mixin_removal] extend ActiveSupport::Concern -> ",
+          "lib/trackable.rb:9 [mixin_removal] include Labeling -> ",
+          "lib/trackable.rb:10 [attr_accessor] attr_accessor :tag -> ",
+          "lib/trackable.rb:10 [attr_accessor] attr_accessor -> attr_reader",
+          "lib/trackable.rb:10 [attr_accessor] attr_accessor -> attr_writer",
+          "lib/trackable.rb:11 [declaration_removal] alias_method :title, :label -> ",
+          "lib/trackable.rb:16 [attr_accessor] attr_reader :registry -> ",
+          "lib/item.rb:2 [mixin_removal] include Trackable -> ",
+          "lib/legacy/auditing.rb:2 [mixin_removal] extend ActiveSupport::Concern -> ",
+          "lib/legacy/auditing.rb:4 [mixin_removal] include Comparable -> "
+        ].each { |line| assert_includes def_out, line }
+        refute_includes def_out, "[visibility_removal]"
+        # Generated: the 10 above + string_literal "label"; ignored: method_body for label/build/secret
+        assert_includes def_out, "Total: 11 mutations (ignored: 3)"
+
+        # 2. enabled_mutators, disabled_mutators and a path ignore rule: text and JSON list
+        write_file(dir, ".rbymtnts.yml", <<~YAML)
+          test_command: "#{test_cmd}"
+          enabled_mutators:
+            - visibility_removal
+          disabled_mutators:
+            - method_body
+            - declaration_removal
+          ignore:
+            - path: lib/item.rb
+              mutators:
+                - mixin_removal
+            - path: lib/legacy
+              mutators:
+                - mixin_removal
+        YAML
+        list_out, list_err, list_status = run_cli(["--list"], chdir: dir)
+        assert_equal 0, list_status.exitstatus, "stderr: #{list_err}"
+        assert_equal "", list_err
+        assert_includes list_out, "lib/trackable.rb:12 [visibility_removal] private :secret -> "
+        assert_includes list_out, "lib/trackable.rb:17 [visibility_removal] private -> "
+        refute_includes list_out, "[declaration_removal]"
+        refute_includes list_out, "lib/item.rb"
+        refute_includes list_out, "lib/legacy"
+        # Ignored: method_body(3) + declaration_removal(1) + mixin_removal in lib/item.rb(1) and lib/legacy(2) = 7
+        assert_includes list_out, "Total: 9 mutations (ignored: 7)"
+
+        json_out, json_err, json_status = run_cli(["--list", "--format", "json"], chdir: dir)
+        assert_equal 0, json_status.exitstatus, "stderr: #{json_err}"
+        list_json = JSON.parse(json_out)
+        concern_entries = list_json["mutations"].select { |m| [9, 12, 16, 17].include?(m["start_line"]) }
+        assert_equal(
+          [
+            [9, "mixin_removal", nil, ["    "]],
+            [16, "attr_accessor", nil, ["    "]],
+            [12, "visibility_removal", nil, ["    "]],
+            [17, "visibility_removal", nil, ["    "]]
+          ],
+          concern_entries.map { |m| [m["start_line"], m["mutator"], m["method_scope"], m["after_lines"]] }
+        )
+        assert_equal 9, list_json["mutations"].size
+        assert_equal 7, list_json["ignored"]
+
+        # 3. Run (text): only the untested class-level attr_reader survives
+        run_out, run_err, run_status = run_cli([], chdir: dir)
+        assert_equal 1, run_status.exitstatus, "stderr: #{run_err}\nstdout: #{run_out}"
+        assert_progress_only_stderr(run_err, expected_total: 9, workers: 1)
+        assert_includes run_out, "SURVIVED [attr_accessor] lib/trackable.rb:16"
+        assert_includes run_out, "Summary: total=9 killed=8 survived=1 timeout=0 ignored=7 score=88.89%"
+
+        # 4. Branch change (re-enabling declaration_removal) and uncommitted change with an inline directive
+        run_git!(dir, "checkout", "-b", "feature")
+        branch_source = trackable_source.sub(
+          "    private :secret\n",
+          <<~RUBY.gsub(/^/, "    ")
+            private :secret
+            attr_writer :note # rbymtnts:disable attr_accessor -- assigned by callers
+            include Enumerable
+            alias_method :heading, :label
+            protected :label
+          RUBY
+        )
+        write_file(dir, "lib/trackable.rb", branch_source)
+        write_file(dir, ".rbymtnts.yml", File.read(File.join(dir, ".rbymtnts.yml")).sub("  - declaration_removal\n", ""))
+        run_git!(dir, "add", ".rbymtnts.yml", "lib/trackable.rb")
+        run_git!(dir, "commit", "-m", "add branch lines")
+
+        write_file(dir, "lib/trackable.rb", branch_source.sub("    attr_reader :registry\n", "    attr_reader :registry\n    attr_writer :level\n"))
+
+        # --uncommitted --list extracts only the new class_methods line 21
+        unc_out, unc_err, unc_status = run_cli(["--uncommitted", "--list"], chdir: dir)
+        assert_equal 0, unc_status.exitstatus, "stderr: #{unc_err}"
+        assert_includes unc_out, "lib/trackable.rb:21 [attr_accessor] attr_writer :level -> "
+        assert_includes unc_out, "Total: 1 mutations (ignored: 0)"
+
+        # --base main --format json runs lines 13-16 and 21: the inline-disabled attr_writer is ignored
+        base_out, base_err, base_status = run_cli(["--base", "main", "--format", "json"], chdir: dir)
+        assert_equal 1, base_status.exitstatus, "stderr: #{base_err}\nstdout: #{base_out}"
+        parsed = JSON.parse(base_out)
+        assert_equal(
+          [
+            [14, "mixin_removal", "include Enumerable", "survived"],
+            [15, "declaration_removal", "alias_method :heading, :label", "survived"],
+            [21, "attr_accessor", "attr_writer :level", "survived"],
+            [16, "visibility_removal", "protected :label", "survived"]
+          ],
+          parsed["mutations"].map { |m| [m["start_line"], m["mutator"], m["original"], m["status"]] }
+        )
+        assert_equal 1, parsed.dig("summary", "ignored")
+      end
+    end
+  end
+
   private
 
   def run_cli(args, chdir:, env: {})

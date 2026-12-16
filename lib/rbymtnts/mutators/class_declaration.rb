@@ -6,17 +6,13 @@ module Rbymtnts
   module Mutators
     module ClassDeclaration
       include HeredocGuard
+      include RailsContext
 
       private
 
       def class_body_declarations(node, names)
-        body = case node
-        when Prism::ClassNode, Prism::ModuleNode, Prism::SingletonClassNode
-          node.body
-        end
-
         matched = [] #: Array[Prism::CallNode]
-        extract_body_statements(body).each do |stmt|
+        declaration_statements(node).each do |stmt|
           next unless stmt.is_a?(Prism::CallNode)
           next unless declaration_call?(stmt, names)
 
@@ -25,36 +21,21 @@ module Rbymtnts
         matched
       end
 
-      def extract_body_statements(body)
-        case body
-        when Prism::StatementsNode
-          body.body
-        when Prism::BeginNode
-          collect_begin_statements(body)
-        else
-          []
-        end
-      end
-
-      def collect_begin_statements(begin_node)
-        result = [] #: Array[Prism::Node]
-        stmts = begin_node.statements
-        result.concat(stmts.body) if stmts
-
-        rescue_clause = begin_node.rescue_clause
-        while rescue_clause
-          rescue_stmts = rescue_clause.statements
-          result.concat(rescue_stmts.body) if rescue_stmts
-          rescue_clause = rescue_clause.subsequent
+      # Returns the statements written directly in a class, module or singleton class body. In an
+      # ActiveSupport::Concern module, the statements directly inside its `included` and
+      # `class_methods` blocks replace those calls, as they declare on the including class and
+      # on its class methods.
+      def declaration_statements(node)
+        body = case node
+        when Prism::ClassNode, Prism::ModuleNode, Prism::SingletonClassNode
+          node.body
         end
 
-        else_stmts = begin_node.else_clause&.statements
-        result.concat(else_stmts.body) if else_stmts
-
-        ensure_stmts = begin_node.ensure_clause&.statements
-        result.concat(ensure_stmts.body) if ensure_stmts
-
-        result
+        concern_blocks = concern_block_calls(node)
+        extract_body_statements(body).flat_map do |stmt|
+          concern_block = concern_blocks.find { |call| call.equal?(stmt) }
+          concern_block ? block_statements(concern_block) : [stmt]
+        end
       end
 
       def declaration_call?(node, names)

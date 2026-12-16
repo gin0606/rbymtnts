@@ -28,13 +28,8 @@ module Rbymtnts
       private
 
       def visibility_calls(node)
-        body = case node
-        when Prism::ClassNode, Prism::ModuleNode, Prism::SingletonClassNode
-          node.body
-        end
-
         calls = [] #: Array[Prism::CallNode]
-        extract_body_statements(body).each do |stmt|
+        declaration_statements(node).each do |stmt|
           next unless stmt.is_a?(Prism::CallNode)
           next unless stmt.receiver.nil? && stmt.block.nil?
           next unless TARGET_NAMES.include?(stmt.name)
