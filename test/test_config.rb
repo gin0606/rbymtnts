@@ -568,7 +568,7 @@ class TestConfig < Minitest::Test
 
   def test_loads_disabled_mutators_and_ignore_rules_and_matches_and_conditions
     expected_default_mutators = %w[boolean conditional logical comparison arithmetic method_body method_call safe_navigation numeric_literal numeric_boundary string_literal superclass_removal mixin_removal declaration_removal attr_accessor statement_removal rails_validation_removal rails_callback_removal rails_scope_removal]
-    expected_optional_mutators = %w[alias_swap cardinality_swap visibility_removal]
+    expected_optional_mutators = %w[alias_swap cardinality_swap visibility_removal rails_persistence]
     expected_known_mutators = expected_default_mutators + expected_optional_mutators
     assert_equal expected_default_mutators, Rbymtnts::Mutators::DEFAULT_NAMES
     assert_equal expected_optional_mutators, Rbymtnts::Mutators::OPTIONAL_NAMES
@@ -1087,6 +1087,60 @@ class TestConfig < Minitest::Test
       YAML
       err = assert_raises(Rbymtnts::ConfigError) { Rbymtnts::Config.load(root: dir) }
       assert_match(/cannot be in both enabled_mutators and disabled_mutators: visibility_removal/, err.message)
+    end
+  end
+
+  def test_rails_persistence_config_enable_disable_ignore_and_conflict
+    Dir.mktmpdir do |dir|
+      default_config = Rbymtnts::Config.load(root: dir, list: true)
+      refute_includes default_config.generator_mutators, "rails_persistence"
+
+      File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+        test_command: ruby -e true
+        enabled_mutators:
+          - rails_persistence
+        ignore:
+          - path: app/jobs/**/*.rb
+            mutators:
+              - rails_persistence
+      YAML
+      enabled_config = Rbymtnts::Config.load(root: dir)
+      assert_equal Rbymtnts::Mutators::DEFAULT_NAMES + %w[rails_persistence], enabled_config.generator_mutators
+      assert enabled_config.ignored?(build_mutation(file_path: "app/jobs/import_job.rb", mutator: "rails_persistence", method_scope: nil))
+      refute enabled_config.ignored?(build_mutation(file_path: "app/jobs/import_job.rb", mutator: "method_call", method_scope: nil))
+      refute enabled_config.ignored?(build_mutation(file_path: "app/models/user.rb", mutator: "rails_persistence", method_scope: nil))
+
+      # Enabling every optional mutator selects them in registry order after the defaults
+      File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+        test_command: ruby -e true
+        enabled_mutators:
+          - rails_persistence
+          - visibility_removal
+          - cardinality_swap
+          - alias_swap
+      YAML
+      assert_equal Rbymtnts::Mutators::NAMES, Rbymtnts::Config.load(root: dir).generator_mutators
+
+      # Disabling the unselected optional mutator is allowed and keeps it out of generation
+      File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+        test_command: ruby -e true
+        disabled_mutators:
+          - rails_persistence
+      YAML
+      disabled_config = Rbymtnts::Config.load(root: dir)
+      assert_equal %w[rails_persistence], disabled_config.disabled_mutators
+      assert_equal Rbymtnts::Mutators::DEFAULT_NAMES, disabled_config.generator_mutators
+      assert disabled_config.ignored?(build_mutation(file_path: "lib/any.rb", mutator: "rails_persistence", method_scope: nil))
+
+      File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+        test_command: ruby -e true
+        enabled_mutators:
+          - rails_persistence
+        disabled_mutators:
+          - rails_persistence
+      YAML
+      err = assert_raises(Rbymtnts::ConfigError) { Rbymtnts::Config.load(root: dir) }
+      assert_match(/cannot be in both enabled_mutators and disabled_mutators: rails_persistence/, err.message)
     end
   end
 

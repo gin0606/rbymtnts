@@ -2231,6 +2231,148 @@ class TestE2EMutationComparison < Minitest::Test
     end
   end
 
+  def test_rails_persistence_matches_manual_execution_for_invalid_and_successful_records
+    # A plain service object outside any Rails base class; every bang call is followed by a log entry.
+    accounts_source = <<~RUBY
+      module Accounts
+        LOG = []
+
+        module_function
+
+        def register(name)
+          user = User.new(name:)
+          user.save!
+          LOG << [:registered, name]
+          user
+        end
+
+        def sign_up(name) = User.create!(name:).tap { LOG << [:signed_up, name] }
+
+        def rename(user, name)
+          user.update!(name:)
+          LOG << [:renamed, name]
+        end
+
+        def close(user)
+          user&.destroy!
+          LOG << [:closed, user.name]
+        end
+
+        def invite(name)
+          User.find_or_create_by!(name:) { |user| user.email = "invited" }
+            .tap { LOG << [:invited, name] }
+        end
+
+        def claim(name) = User.create_or_find_by!(name:).tap { LOG << [:claimed, name] }
+
+        def first_named(name) = User.where(name:).first_or_create!.tap { LOG << [:first_named, name] }
+      end
+    RUBY
+    user_source = <<~RUBY
+      class User < ActiveRecord::Base
+        attr_accessor :name, :email, :locked
+
+        validates :name, presence: true
+        before_destroy { throw :abort if locked }
+      end
+    RUBY
+    requires = <<~RUBY
+      require "active_record/base"
+      require "user"
+      require "accounts"
+    RUBY
+
+    # Feeds invalid records and checks that each call raises before its log entry is written
+    detecting_check = requires + <<~RUBY
+      def expect_failure(label, error)
+        yield
+        abort("\#{label}: no \#{error}")
+      rescue error
+        abort("\#{label}: logged after failure \#{Accounts::LOG.inspect}") unless Accounts::LOG.empty?
+      end
+
+      expect_failure("register", ActiveRecord::RecordInvalid) { Accounts.register(nil) }
+      expect_failure("sign_up", ActiveRecord::RecordInvalid) { Accounts.sign_up(nil) }
+      expect_failure("rename", ActiveRecord::RecordInvalid) { Accounts.rename(User.create!(name: "ann"), "") }
+      expect_failure("close", ActiveRecord::RecordNotDestroyed) { Accounts.close(User.create!(name: "bob", locked: true)) }
+      expect_failure("invite", ActiveRecord::RecordInvalid) { Accounts.invite(nil) }
+      expect_failure("claim", ActiveRecord::RecordInvalid) { Accounts.claim(nil) }
+      expect_failure("first_named", ActiveRecord::RecordInvalid) { Accounts.first_named(nil) }
+    RUBY
+
+    # Uses only valid records, where the bang and non-bang calls behave the same
+    success_check = requires + <<~RUBY
+      abort("register") unless Accounts.register("ann").persisted?
+      abort("sign_up") unless Accounts.sign_up("bob").persisted?
+      Accounts.rename(User.find_or_create_by!(name: "cat"), "cy")
+      abort("rename") unless User.where(name: "cy").any?
+      closed = User.create!(name: "dan")
+      Accounts.close(closed)
+      abort("close") unless closed.destroyed?
+      abort("invite") unless Accounts.invite("eve").email == "invited"
+      abort("claim") unless Accounts.claim("fay").persisted?
+      abort("first_named") unless Accounts.first_named("ann").equal?(User.where(name: "ann").first)
+      expected_log = [
+        [:registered, "ann"], [:signed_up, "bob"], [:renamed, "cy"], [:closed, "dan"],
+        [:invited, "eve"], [:claimed, "fay"], [:first_named, "ann"]
+      ]
+      abort("log: \#{Accounts::LOG.inspect}") unless Accounts::LOG == expected_log
+    RUBY
+
+    with_inline_project(
+      "app/services/accounts.rb" => accounts_source,
+      "app/models/user.rb" => user_source,
+      "support/active_record/base.rb" => File.read(File.expand_path("fixtures/active_record/base.rb", __dir__)),
+      "checks/detecting.rb" => detecting_check,
+      "checks/success.rb" => success_check
+    ) do |project_dir|
+      mut = lambda do |from, label|
+        assert_equal 1, accounts_source.scan(from).size, "Ambiguous fragment for #{label}"
+        expected_mutation(
+          file_path: "app/services/accounts.rb",
+          mutator: "rails_persistence",
+          expected_source: accounts_source.sub(from) { from.sub("!", "") },
+          label: label
+        )
+      end
+
+      expected = [
+        mut.call("user.save!", "save! to save"),
+        mut.call("User.create!", "create! to create"),
+        mut.call("user.update!", "update! to update"),
+        mut.call("user&.destroy!", "destroy! to destroy"),
+        mut.call("User.find_or_create_by!", "find_or_create_by! to find_or_create_by"),
+        mut.call("User.create_or_find_by!", "create_or_find_by! to create_or_find_by"),
+        mut.call("first_or_create!", "first_or_create! to first_or_create")
+      ]
+      # Only rails_persistence is active, so the comparison covers exactly its mutations
+      config_yaml = "enabled_mutators:\n  - rails_persistence\ndisabled_mutators:\n" +
+        Rbymtnts::Mutators::DEFAULT_NAMES.map { |name| "  - #{name}\n" }.join
+      ruby = "#{RbConfig.ruby} -Iapp/services:app/models:support"
+      target_paths = ["app/services/accounts.rb", "app/models/user.rb"]
+
+      detecting_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: expected,
+        test_command: "#{ruby} checks/detecting.rb",
+        target_paths: target_paths,
+        config_yaml: config_yaml
+      )
+      expected.each { |m| assert_equal "killed", detecting_report.status_for(m), "Unexpected status for #{m.label}" }
+      assert_equal 0, detecting_report.cli_exit_status
+
+      success_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: expected,
+        test_command: "#{ruby} checks/success.rb",
+        target_paths: target_paths,
+        config_yaml: config_yaml
+      )
+      expected.each { |m| assert_equal "survived", success_report.status_for(m), "Unexpected status for #{m.label}" }
+      assert_equal 1, success_report.cli_exit_status
+    end
+  end
+
   private
 
   def fixture_project(name)

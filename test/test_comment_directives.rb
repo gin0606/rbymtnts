@@ -498,6 +498,42 @@ class TestCommentDirectives < Minitest::Test
     assert_equal 0, default_ignored
   end
 
+  def test_directives_ignore_rails_persistence_inline_next_line_block_and_unselected
+    source = <<~RUBY
+      class ImportJob
+        def perform(rows, user)
+          user.save! # rbymtnts:disable rails_persistence -- failure is reported by the caller
+          # rbymtnts:disable-next-line rails_persistence
+          User.create!(name: rows.first)
+          user.update!(imported: true)
+          # rbymtnts:disable rails_persistence
+          user.destroy!
+          User.find_or_create_by!(name: rows.last)
+          # rbymtnts:enable rails_persistence
+          User.where(name: rows).first_or_create!
+          User.create_or_find_by!(name: rows.first) # rbymtnts:disable mixin_removal
+        end
+      end
+    RUBY
+
+    directives = Rbymtnts::CommentDirectives.parse(source, file_path: "app/jobs/import_job.rb")
+    generator = Rbymtnts::Generator.for_mutators(%w[mixin_removal rails_persistence])
+    active, ignored_count = generator.generate_filtered("app/jobs/import_job.rb", source) { |m| directives.ignored?(m) }
+
+    assert_equal(
+      [[6, "update!"], [11, "first_or_create!"], [12, "create_or_find_by!"]],
+      active.map { |m| [m.start_line, m.original] }
+    )
+    # Ignored: lines 3, 5, 8 and 9
+    assert_equal 4, ignored_count
+
+    # Without rails_persistence selected, the same directives are valid and nothing is generated or ignored
+    default_active, default_ignored = Rbymtnts::Generator.for_mutators(%w[mixin_removal])
+      .generate_filtered("app/jobs/import_job.rb", source) { |m| directives.ignored?(m) }
+    assert_empty default_active
+    assert_equal 0, default_ignored
+  end
+
   def test_multibyte_inline_vs_standalone_distinction_bom_crlf_and_non_utf8
     source = <<~RUBY
       "あいうえお" # rbymtnts:disable

@@ -27,7 +27,8 @@ module Rbymtnts
     OPTIONAL_REGISTRY = {
       AliasSwap::NAME => AliasSwap,
       CardinalitySwap::NAME => CardinalitySwap,
-      VisibilityRemoval::NAME => VisibilityRemoval
+      VisibilityRemoval::NAME => VisibilityRemoval,
+      RailsPersistence::NAME => RailsPersistence
     }.freeze
 
     REGISTRY = DEFAULT_REGISTRY.merge(OPTIONAL_REGISTRY).freeze

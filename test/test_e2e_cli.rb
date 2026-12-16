@@ -2999,6 +2999,146 @@ class TestE2ECLI < Minitest::Test
     end
   end
 
+  def test_rails_persistence_config_directives_diff_mode_and_unselected_by_default
+    with_clean_git_env do
+      Dir.mktmpdir do |dir|
+        init_git_repo(dir)
+
+        signup_source = <<~RUBY
+          class Signup
+            def self.call(user)
+              user.save!
+              user
+            end
+
+            def self.rename(user, name) = user&.update!(name:)
+          end
+        RUBY
+        write_file(dir, "lib/signup.rb", signup_source)
+        write_file(dir, "lib/legacy/import.rb", <<~RUBY)
+          class Import
+            def self.call(user) = User.find_or_create_by!(name: user.name)
+          end
+        RUBY
+        write_file(dir, "support/active_record/base.rb", File.read(ACTIVE_RECORD_STUB_PATH))
+        write_file(dir, "test/signup_test.rb", <<~RUBY)
+          require "minitest/autorun"
+          require "active_record/base"
+          require "signup"
+          require "legacy/import"
+
+          class User < ActiveRecord::Base
+            attr_accessor :name
+
+            validates :name, presence: true
+          end
+
+          class SignupTest < Minitest::Test
+            def test_rejects_invalid_user
+              assert_raises(ActiveRecord::RecordInvalid) { Signup.call(User.new) }
+            end
+
+            def test_renames_and_imports
+              user = Signup.call(User.new(name: "ann"))
+              Signup.rename(user, "bob")
+              assert_equal "bob", user.name
+              assert_equal "bob", Import.call(user).name
+            end
+          end
+        RUBY
+        test_cmd = "#{RbConfig.ruby} -Ilib:support test/signup_test.rb"
+        write_file(dir, ".rbymtnts.yml", <<~YAML)
+          test_command: "#{test_cmd}"
+          disabled_mutators:
+            - method_body
+            - statement_removal
+            - safe_navigation
+        YAML
+        run_git!(dir, "add", ".")
+        run_git!(dir, "commit", "-m", "initial")
+
+        # 1. Default config: rails_persistence is neither generated nor counted in ignored
+        # (ignored: method_body for the 3 defs + statement_removal for `user.save!` + safe_navigation for `user&.`)
+        def_out, def_err, def_status = run_cli(["--list"], chdir: dir)
+        assert_equal 0, def_status.exitstatus, "stderr: #{def_err}"
+        refute_includes def_out, "[rails_persistence]"
+        assert_includes def_out, "Total: 0 mutations (ignored: 5)"
+
+        # 2. enabled_mutators + path ignore rule: text and JSON list
+        write_file(dir, ".rbymtnts.yml", <<~YAML)
+          test_command: "#{test_cmd}"
+          enabled_mutators:
+            - rails_persistence
+          disabled_mutators:
+            - method_body
+            - statement_removal
+            - safe_navigation
+          ignore:
+            - path: lib/legacy
+              mutators:
+                - rails_persistence
+        YAML
+        list_out, list_err, list_status = run_cli(["--list"], chdir: dir)
+        assert_equal 0, list_status.exitstatus, "stderr: #{list_err}"
+        assert_equal "", list_err
+        assert_includes list_out, "lib/signup.rb:3 [rails_persistence] save! -> save"
+        assert_includes list_out, "lib/signup.rb:7 [rails_persistence] update! -> update"
+        refute_includes list_out, "lib/legacy/import.rb"
+        # Ignored: the 5 default candidates + rails_persistence in lib/legacy(1) = 6
+        assert_includes list_out, "Total: 2 mutations (ignored: 6)"
+
+        json_out, json_err, json_status = run_cli(["--list", "--format", "json"], chdir: dir)
+        assert_equal 0, json_status.exitstatus, "stderr: #{json_err}"
+        list_json = JSON.parse(json_out)
+        assert_equal(
+          [
+            [3, "rails_persistence", "Signup.call", "save!", "save", ["    user.save"]],
+            [7, "rails_persistence", "Signup.rename", "update!", "update", ["  def self.rename(user, name) = user&.update(name:)"]]
+          ],
+          list_json["mutations"].map { |m| [m["start_line"], m["mutator"], m["method_scope"], m["original"], m["replacement"], m["after_lines"]] }
+        )
+        assert_equal 6, list_json["ignored"]
+
+        # 3. Run (text): the invalid-record test kills save!, the success-only test lets update! survive
+        run_out, run_err, run_status = run_cli([], chdir: dir)
+        assert_equal 1, run_status.exitstatus, "stderr: #{run_err}\nstdout: #{run_out}"
+        assert_progress_only_stderr(run_err, expected_total: 2, workers: 1)
+        assert_includes run_out, "SURVIVED [rails_persistence] lib/signup.rb:7"
+        assert_includes run_out, "Summary: total=2 killed=1 survived=1 timeout=0 ignored=6 score=50.00%"
+
+        # 4. Branch change with an inline directive, and an uncommitted change
+        run_git!(dir, "checkout", "-b", "feature")
+        branch_source = signup_source.sub(
+          /^end\n\z/,
+          "  def self.close(user) = user.destroy! # rbymtnts:disable rails_persistence -- closing is best effort\nend\n"
+        )
+        write_file(dir, "lib/signup.rb", branch_source)
+        run_git!(dir, "add", ".rbymtnts.yml", "lib/signup.rb")
+        run_git!(dir, "commit", "-m", "add branch lines")
+
+        write_file(dir, "lib/signup.rb", branch_source.sub(/^end\n\z/, "  def self.register(name) = User.create!(name:)\nend\n"))
+
+        # --uncommitted --list extracts only the new create! on line 9
+        unc_out, unc_err, unc_status = run_cli(["--uncommitted", "--list"], chdir: dir)
+        assert_equal 0, unc_status.exitstatus, "stderr: #{unc_err}"
+        assert_includes unc_out, "lib/signup.rb:9 [rails_persistence] create! -> create"
+        # Ignored: method_body for `def self.register` on line 9
+        assert_includes unc_out, "Total: 1 mutations (ignored: 1)"
+
+        # --base main --format json runs lines 8-9: create! survives; the inline-disabled destroy! is ignored
+        base_out, base_err, base_status = run_cli(["--base", "main", "--format", "json"], chdir: dir)
+        assert_equal 1, base_status.exitstatus, "stderr: #{base_err}\nstdout: #{base_out}"
+        parsed = JSON.parse(base_out)
+        assert_equal(
+          [[9, "create!", "survived"]],
+          parsed["mutations"].map { |m| [m["start_line"], m["original"], m["status"]] }
+        )
+        # Ignored: rails_persistence inline(1) + method_body for close and register(2) = 3
+        assert_equal 3, parsed.dig("summary", "ignored")
+      end
+    end
+  end
+
   private
 
   def run_cli(args, chdir:, env: {})

@@ -1,26 +1,41 @@
 # frozen_string_literal: true
 
-# Minimal stand-in for the validation, callback and scope declarations of ActiveRecord::Base, so
-# that end-to-end tests can load models without depending on Rails. Only the options the tests use
+# Minimal stand-in for the validation, callback, scope and persistence methods of ActiveRecord::Base,
+# so that end-to-end tests can load models without depending on Rails. Only the options the tests use
 # are supported, `save` runs the callbacks of a create followed by its commit, and saved records
-# are kept in memory for the scopes to query.
+# are kept in memory for the scopes to query. As in Rails, the bang persistence methods raise when
+# the record is invalid or a before_destroy callback throws :abort, and the others return false or
+# the unsaved record.
 module ActiveRecord
   class StrictValidationFailed < StandardError; end
+
+  class RecordInvalid < StandardError; end
+
+  class RecordNotDestroyed < StandardError; end
 
   class Relation
     include Enumerable
 
-    def initialize(records)
+    def initialize(records, model = nil, conditions = {})
       @records = records
+      @model = model
+      @conditions = conditions
     end
 
     def all = self
 
-    def where(**conditions) = Relation.new(@records.select { |record| conditions.all? { |name, value| record.public_send(name) == value } })
+    def where(**conditions)
+      matching = @records.select { |record| conditions.all? { |name, value| record.public_send(name) == value } }
+      Relation.new(matching, @model, @conditions.merge(conditions))
+    end
 
-    def order(name) = Relation.new(@records.sort_by { |record| record.public_send(name) })
+    def order(name) = Relation.new(@records.sort_by { |record| record.public_send(name) }, @model, @conditions)
 
     def each(&) = @records.each(&)
+
+    def first_or_create(**attributes, &) = first || @model.create(**@conditions, **attributes, &)
+
+    def first_or_create!(**attributes, &) = first || @model.create!(**@conditions, **attributes, &)
   end
 
   class Errors
@@ -43,7 +58,7 @@ module ActiveRecord
     CALLBACK_EVENTS = {
       after_initialize: [:after, :initialize], before_validation: [:before, :validation],
       before_save: [:before, :save], around_save: [:around, :save], after_save: [:after, :save],
-      after_create_commit: [:after, :create_commit]
+      after_create_commit: [:after, :create_commit], before_destroy: [:before, :destroy]
     }.freeze
 
     class << self
@@ -65,9 +80,24 @@ module ActiveRecord
 
       def records = (@records ||= [])
 
-      def unscoped = Relation.new(records)
+      def unscoped = Relation.new(records, self)
 
       def all = default_scopes.inject(unscoped) { |relation, scope| relation.instance_exec(&scope) }
+
+      def where(**conditions) = all.where(**conditions)
+
+      def create(**attributes, &block) = new(**attributes).tap { |record| block&.call(record) }.tap(&:save)
+
+      def create!(**attributes, &block) = new(**attributes).tap { |record| block&.call(record) }.tap(&:save!)
+
+      def find_or_create_by(**attributes, &) = where(**attributes).first_or_create(&)
+
+      def find_or_create_by!(**attributes, &) = where(**attributes).first_or_create!(&)
+
+      # Without unique indexes there is nothing to conflict with, so creating first is the same as finding first.
+      def create_or_find_by(**attributes, &) = find_or_create_by(**attributes, &)
+
+      def create_or_find_by!(**attributes, &) = find_or_create_by!(**attributes, &)
 
       def default_scopes
         inherited = (superclass < Base) ? superclass.default_scopes : []
@@ -125,7 +155,7 @@ module ActiveRecord
     end
 
     def initialize(**attributes)
-      attributes.each { |name, value| public_send(:"#{name}=", value) }
+      assign_attributes(attributes)
       run_callbacks(:initialize) {}
     end
 
@@ -149,6 +179,36 @@ module ActiveRecord
       run_callbacks(:create_commit) {}
       true
     end
+
+    def save! = save || raise(RecordInvalid, "Validation failed: #{errors.attribute_names.join(", ")}")
+
+    def assign_attributes(attributes) = attributes.each { |name, value| public_send(:"#{name}=", value) }
+
+    def update(**attributes)
+      assign_attributes(attributes)
+      save
+    end
+
+    def update!(**attributes)
+      assign_attributes(attributes)
+      save!
+    end
+
+    def destroyed? = !!@destroyed
+
+    def destroy
+      completed = catch(:abort) do
+        run_callbacks(:destroy) { self.class.records.delete(self) }
+        true
+      end
+      return false unless completed
+
+      @persisted = false
+      @destroyed = true
+      self
+    end
+
+    def destroy! = destroy || raise(RecordNotDestroyed, "Failed to destroy the record")
 
     private
 

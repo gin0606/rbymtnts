@@ -465,6 +465,17 @@ module Rbymtnts
       def span: (Prism::Location location, Integer start_offset, Integer end_offset) -> Prism::Location
       def static_name?: (Prism::Node node) -> bool
     end
+
+    class RailsPersistence
+      include CallNameSwap
+
+      NAME: String
+      REPLACEMENTS: Hash[Symbol, String]
+      FUSING_BYTE: Regexp
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+    end
   end
 
   class Generator

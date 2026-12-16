@@ -3447,7 +3447,7 @@ class TestMutators < Minitest::Test
 
   def test_visibility_removal_is_optional_and_selectable
     refute_includes Rbymtnts::Generator.default_mutators.map(&:name), "visibility_removal"
-    assert_equal %w[alias_swap cardinality_swap visibility_removal], Rbymtnts::Mutators::OPTIONAL_NAMES
+    assert_equal %w[alias_swap cardinality_swap visibility_removal rails_persistence], Rbymtnts::Mutators::OPTIONAL_NAMES
     assert_equal %w[visibility_removal], Rbymtnts::Mutators.build(%w[visibility_removal]).map(&:name)
 
     source = "class Account\n  private\n  def pin; end\nend\n"
@@ -5491,7 +5491,341 @@ class TestMutators < Minitest::Test
     assert_equal ["    scope :公開, -> { where(状態: \"公開\") } # 一覧"], euc_mutations.fetch(0).before_lines
   end
 
+  def test_rails_persistence_is_optional_and_selectable
+    refute_includes Rbymtnts::Generator.default_mutators.map(&:name), "rails_persistence"
+    assert_equal %w[rails_persistence], Rbymtnts::Mutators.build(%w[rails_persistence]).map(&:name)
+
+    source = "def call(user)\n  user.save!\nend\n"
+    assert_empty Rbymtnts::Generator.new.generate("app/services/a.rb", source).select { |m| m.mutator == "rails_persistence" }
+    assert_equal [["save!", "save"]],
+      Rbymtnts::Generator.for_mutators(["rails_persistence"]).generate("app/services/a.rb", source).map { |m| [m.original, m.replacement] }
+  end
+
+  def test_rails_persistence_replaces_only_the_call_name_of_each_bang_persistence_call
+    source = <<~RUBY
+      class Importer
+        def call(user, rows, scope)
+          user.save!
+          user.save!(validate: false)
+          user&.save!
+          user::save!
+          User.create!(name: rows.first)
+          User.create! name: "a", email: "b"
+          User.create!(rows) { |record| record.source = :import }
+          user.update!(name: "c")
+          user&.update! name: "d"
+          user.destroy!
+          scope.find_or_create_by!(name: "e") do |record|
+            record.source = :import
+          end
+          User.create_or_find_by!(email: "f")
+          scope.where(name: "g").first_or_create!(&:touch)
+          save!
+          create!(name: "h")
+          update! name: "i"
+          destroy! rescue nil
+          first_or_create! { |record| record.source = :import }
+          User
+            .where(name: "j")
+            .find_or_create_by!(email: "k")
+          user.save!.then { :saved }
+          user.save! && notify(user)
+          return user.update!(name: "l") if rows.any?
+        end
+      end
+
+      Rails.application.executor.wrap { User.create!(name: "outside") }
+      Struct.new(:x) { def go(o) = o.save! }
+    RUBY
+
+    mutations = Rbymtnts::Generator.for_mutators(["rails_persistence"]).generate("app/services/importer.rb", source)
+    expected = [
+      ["    user.save!\n", "    user.save\n"],
+      ["user.save!(validate: false)", "user.save(validate: false)"],
+      ["user&.save!", "user&.save"],
+      ["user::save!", "user::save"],
+      ["User.create!(name: rows.first)", "User.create(name: rows.first)"],
+      ["User.create! name: \"a\", email: \"b\"", "User.create name: \"a\", email: \"b\""],
+      ["User.create!(rows) { |record|", "User.create(rows) { |record|"],
+      ["user.update!(name: \"c\")", "user.update(name: \"c\")"],
+      ["user&.update! name: \"d\"", "user&.update name: \"d\""],
+      ["user.destroy!", "user.destroy"],
+      ["scope.find_or_create_by!(name: \"e\") do", "scope.find_or_create_by(name: \"e\") do"],
+      ["User.create_or_find_by!(email: \"f\")", "User.create_or_find_by(email: \"f\")"],
+      ["first_or_create!(&:touch)", "first_or_create(&:touch)"],
+      ["    save!\n", "    self.save\n"],
+      ["    create!(name: \"h\")", "    create(name: \"h\")"],
+      ["    update! name: \"i\"", "    self.update name: \"i\""],
+      ["    destroy! rescue nil", "    self.destroy rescue nil"],
+      ["    first_or_create! { |record|", "    self.first_or_create { |record|"],
+      [".find_or_create_by!(email: \"k\")", ".find_or_create_by(email: \"k\")"],
+      ["user.save!.then", "user.save.then"],
+      ["user.save! && notify", "user.save && notify"],
+      ["user.update!(name: \"l\")", "user.update(name: \"l\")"],
+      ["User.create!(name: \"outside\")", "User.create(name: \"outside\")"],
+      ["o.save! }", "o.save }"]
+    ]
+    assert_equal expected.map { |from, to| replace_once(source, from, to) }, mutations.map { |m| m.apply(source) }
+
+    # The mutated call keeps its arguments and block and only loses the `!`; it keeps its receiver and
+    # call operator, and a receiverless call without parentheses gets `self.`
+    original_calls = persistence_calls(source)
+    mutations.each do |mutation|
+      mutated_calls = persistence_calls(mutation.apply(source))
+      changed = original_calls.zip(mutated_calls).reject { |before, after| before == after }
+      assert_equal 1, changed.size, "Expected one changed call for #{mutation.original} on line #{mutation.start_line}"
+      before, after = changed.first
+      expected_call = before.merge(name: before[:name].to_s.delete_suffix("!").to_sym)
+      expected_call = expected_call.merge(receiver: "self", operator: ".") if before[:receiver].nil? && before[:opening].nil?
+      assert_equal expected_call, after
+    end
+  end
+
+  def test_rails_persistence_keeps_receiverless_calls_calling_the_method_when_a_local_has_the_shortened_name
+    source = <<~RUBY
+      def calls = (@calls ||= [])
+      %i[save save! update update! destroy destroy! create create!].each do |name|
+        define_method(name) { |*args, &block| calls << [name, *args, block&.call] }
+      end
+
+      def run(save, update: true, destroy: [:d], block: -> { :blk })
+        save!
+        save! -1
+        save! [1]
+        save! &block
+        update! if update
+        destroy! *destroy
+        [:block].each { |create| create!(create) }
+        [:block].each { |create| create! { create } }
+        calls
+      end
+    RUBY
+
+    mutations = Rbymtnts::Generator.for_mutators(["rails_persistence"]).generate("lib/shadow.rb", source)
+    assert_equal(
+      [
+        ["  save!\n", "  self.save\n"],
+        ["save! -1", "self.save -1"],
+        ["save! [1]", "self.save [1]"],
+        ["save! &block", "self.save &block"],
+        ["update! if", "self.update if"],
+        ["destroy! *destroy", "self.destroy *destroy"],
+        ["create!(create)", "create(create)"],
+        ["create! { create }", "self.create { create }"]
+      ].map { |from, to| replace_once(source, from, to) },
+      mutations.map { |m| m.apply(source) }
+    )
+
+    run = ->(code) { Class.new { class_eval(code) }.new.run(:local) }
+    original_calls = nil
+    _, original_warnings = capture_io { original_calls = run.call(source) }
+    assert_equal [[:save!, nil], [:save!, -1, nil], [:save!, [1], nil], [:save!, :blk], [:update!, nil], [:destroy!, :d, nil], [:create!, :block, nil], [:create!, :block]], original_calls
+
+    # Each mutant still calls the method, now in its non-bang form, with the same arguments and block,
+    # and `self.` adds no warning beyond the original's ambiguous-argument warnings
+    mutations.each_with_index do |mutation, index|
+      mutated_calls = nil
+      _, warnings = capture_io { mutated_calls = run.call(mutation.apply(source)) }
+      assert_equal original_warnings, warnings
+      expected_calls = original_calls.dup
+      expected_calls[index] = [expected_calls[index].first.to_s.delete_suffix("!").to_sym, *expected_calls[index].drop(1)]
+      assert_equal expected_calls, mutated_calls, "Unexpected calls for #{mutation.original} on line #{mutation.start_line}"
+    end
+  end
+
+  def test_rails_persistence_separates_the_shortened_name_from_a_directly_following_token
+    source = <<~RUBY
+      def call(user, other)
+        user.save!if other
+        save!unless other
+        user.save!Foo
+        user.save!or other
+        user.save!other
+        save!!other
+        user.save!?a
+        user.destroy!_x
+        user.update!1
+        user.create!あ
+        other ? user.save!: nil
+        save![0]
+        save!.then { :saved }
+        save!-1
+        user.save!::Foo
+        user.save!(true)
+        { a: user.save!}
+      end
+    RUBY
+
+    mutations = Rbymtnts::Generator.for_mutators(["rails_persistence"]).generate("lib/call.rb", source)
+    expected = [
+      ["user.save!if", "user.save if"],
+      ["save!unless", "self.save unless"],
+      ["user.save!Foo", "user.save Foo"],
+      ["user.save!or", "user.save or"],
+      ["user.save!other", "user.save other"],
+      ["save!!other", "self.save !other"],
+      ["user.save!?a", "user.save ?a"],
+      ["user.destroy!_x", "user.destroy _x"],
+      ["user.update!1", "user.update 1"],
+      ["user.create!あ", "user.create あ"],
+      ["user.save!: nil", "user.save: nil"],
+      ["save![0]", "self.save[0]"],
+      ["save!.then", "self.save.then"],
+      ["save!-1", "self.save-1"],
+      ["user.save!::Foo", "user.save::Foo"],
+      ["user.save!(true)", "user.save(true)"],
+      ["user.save!}", "user.save}"]
+    ]
+    assert_equal expected.map { |from, to| replace_once(source, from, to) }, mutations.map { |m| m.apply(source).force_encoding("UTF-8") }
+
+    # Each mutation parses into the same tree, except that one bang call becomes the non-bang call
+    # (the `self` receiver given to receiverless calls is checked in the tests above)
+    original_shape = node_shape(source)
+    mutations.each do |mutation|
+      mutated = mutation.apply(source).force_encoding("UTF-8")
+      mutated_shape = node_shape(mutated).reject { |entry| entry.start_with?("Prism::SelfNode") }
+      line = mutated.lines[mutation.start_line - 1]
+      assert_equal original_shape.size, mutated_shape.size, "Unexpected parse of #{line.inspect}"
+      changed = original_shape.zip(mutated_shape).reject { |before, after| before == after }
+      plain = mutation.original.delete_suffix("!")
+      assert_equal [["Prism::CallNode:#{mutation.original}", "Prism::CallNode:#{plain}"]], changed, "Unexpected parse of #{line.inspect}"
+    end
+  end
+
+  def test_rails_persistence_excludes_definitions_symbols_and_other_names
+    source = <<~RUBY
+      class Record
+        def save!; super; end
+        def self.create!(**) = new
+        def update!(*) = true
+        define_method(:destroy!) { true }
+        alias_method :persist!, :save!
+        alias store! save!
+
+        def call(user)
+          user.save
+          user.create
+          user.update(name: "a")
+          user.destroy
+          User.find_or_create_by(name: "a")
+          User.create_or_find_by(name: "a")
+          User.first_or_create
+          User.find_by!(id: 1)
+          user.reset!
+          user.reload!
+          user.saved!
+          user.save_all!
+          user.update_columns(name: "a")
+          user.update_attribute(:name, "a")
+          User.insert!(name: "a")
+          User.upsert!(name: "a")
+          User.destroy_all
+          User.update_all(name: "a")
+          user.touch
+          user.method(:save!)
+          user.send(:save!)
+          user.public_send(:update!, name: "a")
+          user.try(:destroy!)
+          users.each(&:save!)
+          user.respond_to?(:create!)
+          "user.save!"
+          :"first_or_create!"
+          # user.save!
+          user.save!=other
+          user.sentinel!
+          user.save!
+        end
+      end
+    RUBY
+
+    mutations = Rbymtnts::Generator.for_mutators(["rails_persistence"]).generate("app/models/record.rb", source)
+
+    # Only the last line is a target; `user.save!=other` is `user.save != other`.
+    assert_equal [[40, "save!", "save"]], mutations.map { |m| [m.start_line, m.original, m.replacement] }
+  end
+
+  def test_rails_persistence_preserves_bom_crlf_comments_and_non_utf8_encodings
+    crlf_lines = [
+      "\xEF\xBB\xBFclass Import取込", "  def 実行(利用者)", "    利用者.save! # 保存", "    利用者.update!(名前: \"山田\")", "  end", "end"
+    ]
+    crlf_source = crlf_lines.map { |line| "#{line}\r\n" }.join.b
+    generator = Rbymtnts::Generator.for_mutators(["rails_persistence"])
+    crlf_mutations = generator.generate("app/services/crlf.rb", crlf_source)
+    assert_equal(
+      [
+        replace_once(crlf_source, "利用者.save! #".b, "利用者.save #".b),
+        replace_once(crlf_source, "利用者.update!(".b, "利用者.update(".b)
+      ],
+      crlf_mutations.map { |m| m.apply(crlf_source) }
+    )
+    assert_equal ["    利用者.save! # 保存"], crlf_mutations.fetch(0).before_lines
+    assert_equal ["    利用者.save # 保存"], crlf_mutations.fetch(0).after_lines
+
+    euc_source = <<~RUBY.encode("EUC-JP")
+      # encoding: euc-jp
+      def 実行(利用者)
+        利用者.create!(名前: "山田") # 作成
+        利用者.destroy!漢字
+      end
+    RUBY
+    euc_mutations = []
+    assert_silent { euc_mutations = generator.generate("app/services/euc.rb", euc_source) }
+    assert_equal(
+      [
+        replace_once(euc_source.b, "利用者.create!(".encode("EUC-JP").b, "利用者.create(".encode("EUC-JP").b),
+        replace_once(euc_source.b, "利用者.destroy!漢字".encode("EUC-JP").b, "利用者.destroy 漢字".encode("EUC-JP").b)
+      ],
+      euc_mutations.map { |m| m.apply(euc_source.b) }
+    )
+    assert_equal ["  利用者.create(名前: \"山田\") # 作成"], euc_mutations.fetch(0).after_lines
+
+    sjis_source = "# encoding: shift_jis\ndef 実行(利用者) = 利用者.save!(\"表\")\n".encode("Shift_JIS")
+    assert_equal(
+      [sjis_source.sub("save!", "save").b],
+      generator.generate("app/services/sjis.rb", sjis_source).map { |m| m.apply(sjis_source.b) }
+    )
+
+    # Bytes that are invalid in the source encoding inside comments do not stop generation.
+    invalid_source = "def call(user)\n  user.save! # caf\xE9\nend\n".b
+    assert_equal(
+      [replace_once(invalid_source, "user.save!".b, "user.save".b)],
+      generator.generate("app/services/invalid.rb", invalid_source).map { |m| m.apply(invalid_source) }
+    )
+  end
+
   private
+
+  # Receiver, call operator, name, arguments and block of every call whose name is a persistence name, in source order.
+  def persistence_calls(code)
+    names = Rbymtnts::Mutators::RailsPersistence::REPLACEMENTS.flat_map { |bang, plain| [bang, plain.to_sym] }
+    parsed = Prism.parse(code, version: "current")
+    assert_predicate parsed, :success?, "Expected valid Ruby:\n#{code}"
+    calls = []
+    visit = lambda do |node|
+      if node.is_a?(Prism::CallNode) && names.include?(node.name)
+        calls << {
+          receiver: node.receiver&.slice, operator: node.call_operator_loc&.slice, name: node.name,
+          arguments: node.arguments&.slice, opening: node.opening_loc&.slice, block: node.block&.slice
+        }
+      end
+      node.compact_child_nodes.each(&visit)
+    end
+    visit.call(parsed.value)
+    calls
+  end
+
+  # Class and name of every node in the program, in pre-order.
+  def node_shape(code)
+    parsed = Prism.parse(code, version: "current")
+    assert_predicate parsed, :success?, "Expected valid Ruby:\n#{code}"
+    names = []
+    visit = lambda do |node|
+      names << [node.class.name, (node.name if node.respond_to?(:name))].join(":")
+      node.compact_child_nodes.each(&visit)
+    end
+    visit.call(parsed.value)
+    names
+  end
 
   def replace_once(source, from, to)
     assert_equal 1, source.scan(from).size, "Expected exactly one #{from.inspect} in source"
