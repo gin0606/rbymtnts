@@ -339,6 +339,42 @@ class TestCommentDirectives < Minitest::Test
     assert_equal 7, ignored_count
   end
 
+  def test_directives_ignore_string_interpolation_and_heredoc_inline_next_line_and_block
+    source = <<~RUBY
+      def render(name)
+        a = "a\#{name}" # rbymtnts:disable string_interpolation -- covered elsewhere
+        # rbymtnts:disable-next-line string_interpolation
+        b = "b\#{name}"
+        c = "c\#{name}"
+        # rbymtnts:disable heredoc, string_interpolation
+        d = <<~EOS
+          d \#{name}
+        EOS
+        # rbymtnts:enable heredoc, string_interpolation
+        e = <<~EOS # rbymtnts:disable heredoc -- the mutations are on the body lines, not this one
+          e \#{name}
+        EOS
+        [a, b, c, d, e]
+      end
+    RUBY
+
+    directives = Rbymtnts::CommentDirectives.parse(source, file_path: "lib/render.rb")
+    generator = Rbymtnts::Generator.for_mutators(%w[string_interpolation heredoc])
+    active, ignored_count = generator.generate_filtered("lib/render.rb", source) { |m| directives.ignored?(m) }
+
+    assert_equal(
+      [
+        [5, "string_interpolation", "\#{name}"],
+        [5, "string_interpolation", "\"c\#{name}\""],
+        [12, "string_interpolation", "\#{name}"],
+        [12, "heredoc", "    e \#{name}\n"]
+      ],
+      active.map { |m| [m.start_line, m.mutator, m.original] }
+    )
+    # Ignored: inline(2) + next-line(2) + block around the heredoc(heredoc 1 + string_interpolation 1) = 6
+    assert_equal 6, ignored_count
+  end
+
   def test_directives_ignore_rails_scope_removal_inline_next_line_block_and_multiline
     source = <<~RUBY
       class Post < ApplicationRecord

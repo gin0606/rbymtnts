@@ -426,7 +426,7 @@ class TestMutators < Minitest::Test
 
   def test_default_mutators_include_all_default_categories
     assert_equal(
-      %w[boolean conditional logical comparison arithmetic method_body method_call safe_navigation numeric_literal numeric_boundary string_literal superclass_removal mixin_removal declaration_removal attr_accessor statement_removal rails_validation_removal rails_callback_removal rails_scope_removal],
+      %w[boolean conditional logical comparison arithmetic method_body method_call safe_navigation numeric_literal numeric_boundary string_literal string_interpolation heredoc superclass_removal mixin_removal declaration_removal attr_accessor statement_removal rails_validation_removal rails_callback_removal rails_scope_removal],
       Rbymtnts::Generator.default_mutators.map(&:name)
     )
     refute_includes Rbymtnts::Generator.default_mutators.map(&:name), "alias_swap"
@@ -1740,6 +1740,431 @@ class TestMutators < Minitest::Test
     bin_mutations = generator.generate("lib/bin_data.rb", bin_source)
     assert_equal %w[string_literal], bin_mutations.map(&:mutator)
     assert_equal "# encoding: binary\nDATA_BYTES = \"\"\n".b, bin_mutations.first.apply(bin_source)
+  end
+
+  def test_string_interpolation_mutator_empties_each_interpolation_and_the_string
+    source = <<~RUBY
+      class Greeter
+        def greet(name, items)
+          plain = "Hello, \#{name}!"
+          ivar = "id=\#@id"
+          cvar = "org=\#@@org"
+          gvar = "pid=\#$pid"
+          pct_upper = %Q(count: \#{items.size})
+          pct_bare = %[first \#{items.first}]
+          only = "\#{name}"
+          only_pct = %Q{\#{name}}
+          pair = "\#{name}-\#{items.size}"
+          multi = "line \#{name}
+      next"
+          concat = "a\#{name}" "b"
+          nested = "outer \#{"inner \#{name}"}"
+          hash = {"key-\#{name}" => 1}
+          with_empty = "a\#{}\#{name}"
+          only_with_empty = "\#{}\#{name}"
+          only_continued = "\#{name}\\
+      "
+          [plain, ivar, cvar, gvar, pct_upper, pct_bare, only, only_pct, pair, multi, concat, nested, hash, with_empty, only_with_empty, only_continued]
+        end
+      end
+    RUBY
+
+    generator = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::StringInterpolation.new])
+    mutations = generator.generate("lib/greeter.rb", source)
+
+    assert mutations.all? { |m| m.mutator == "string_interpolation" }
+    assert mutations.all? { |m| m.method_scope == "Greeter#greet" }
+    expected = [
+      ["plain = \"Hello, \#{name}!\"", "plain = \"Hello, \#{}!\""],
+      ["plain = \"Hello, \#{name}!\"", "plain = \"\#{}\""],
+      ["ivar = \"id=\#@id\"", "ivar = \"id=\#{}\""],
+      ["ivar = \"id=\#@id\"", "ivar = \"\#{}\""],
+      ["cvar = \"org=\#@@org\"", "cvar = \"org=\#{}\""],
+      ["cvar = \"org=\#@@org\"", "cvar = \"\#{}\""],
+      ["gvar = \"pid=\#$pid\"", "gvar = \"pid=\#{}\""],
+      ["gvar = \"pid=\#$pid\"", "gvar = \"\#{}\""],
+      ["%Q(count: \#{items.size})", "%Q(count: \#{})"],
+      ["%Q(count: \#{items.size})", "\"\#{}\""],
+      ["%[first \#{items.first}]", "%[first \#{}]"],
+      ["%[first \#{items.first}]", "\"\#{}\""],
+      # Emptying the only interpolation and emptying the string give the same value: one mutation
+      ["only = \"\#{name}\"", "only = \"\#{}\""],
+      ["%Q{\#{name}}", "\"\#{}\""],
+      ["\"\#{name}-\#{items.size}\"", "\"\#{}-\#{items.size}\""],
+      ["\"\#{name}-\#{items.size}\"", "\"\#{name}-\#{}\""],
+      ["\"\#{name}-\#{items.size}\"", "\"\#{}\""],
+      ["\"line \#{name}\nnext\"", "\"line \#{}\nnext\""],
+      ["\"line \#{name}\nnext\"", "\"\#{}\""],
+      ["\"a\#{name}\" \"b\"", "\"a\#{}\" \"b\""],
+      ["\"a\#{name}\" \"b\"", "\"\#{}\" \"b\""],
+      ["\"outer \#{\"inner \#{name}\"}\"", "\"outer \#{}\""],
+      ["\"outer \#{\"inner \#{name}\"}\"", "\"\#{}\""],
+      ["\"outer \#{\"inner \#{name}\"}\"", "\"outer \#{\"inner \#{}\"}\""],
+      ["\"outer \#{\"inner \#{name}\"}\"", "\"outer \#{\"\#{}\"}\""],
+      ["{\"key-\#{name}\" => 1}", "{\"key-\#{}\" => 1}"],
+      ["{\"key-\#{name}\" => 1}", "{\"\#{}\" => 1}"],
+      # An interpolation that is already empty is left alone
+      ["\"a\#{}\#{name}\"", "\"a\#{}\#{}\""],
+      ["\"a\#{}\#{name}\"", "\"\#{}\""],
+      # Parts that add nothing (an empty interpolation, a line continuation) still leave one interpolation only
+      ["only_with_empty = \"\#{}\#{name}\"", "only_with_empty = \"\#{}\""],
+      ["only_continued = \"\#{name}\\\n\"", "only_continued = \"\#{}\""]
+    ].map { |from, to| replace_once(source, from, to) }
+
+    applied = mutations.map { |m| m.apply(source) }
+    assert_equal expected.sort, applied.sort
+    applied.each { |code| assert Prism.parse(code, version: "current").success?, "Expected valid Ruby:\n#{code}" }
+
+    int_node = Prism.parse("1", version: "current").value.statements.body.first
+    assert_equal [], Rbymtnts::Mutators::StringInterpolation.new.mutate(int_node)
+  end
+
+  def test_string_interpolation_mutations_change_only_the_interpolated_value
+    # Deleting these interpolations' bytes would join their neighbours into something else
+    # (RAW_CR becomes a raw carriage return, which a following newline would turn into CRLF)
+    source = <<~'RUBY'.sub("RAW_CR", "\r")
+      # frozen_string_literal: true
+      def build(a)
+        [
+          "##{a}{b}",
+          "#@#{a}b",
+          "#$#{a}b",
+          "\1#{a}2",
+          "\x4#{a}1",
+          "aRAW_CR#{a}
+      b",
+          <<B,
+      #{a}B
+      after
+      B
+          <<~C,
+            C#{a}
+            after
+          C
+          <<~D
+          #{a}  first
+            second
+          D
+        ].map { |text| text << "!" }
+      end
+    RUBY
+    build = lambda do |code|
+      mod = Module.new
+      mod.module_eval(code)
+      Object.new.extend(mod).send(:build, "VALUE")
+    end
+    original = build.call(source)
+    assert_equal ["#VALUE{b}!", "\#@VALUEb!", "\#$VALUEb!", "\u0001VALUE2!", "\u0004VALUE1!", "a\rVALUE\nb!"], original.first(6)
+
+    generator = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::StringInterpolation.new])
+    mutations = generator.generate("lib/build.rb", source)
+    mutations.each do |m|
+      mutated = build.call(m.apply(source))
+      changed = (0...original.size).reject { |i| mutated[i] == original[i] }
+      assert_equal 1, changed.size, "Expected one changed string for #{m.original.inspect} -> #{m.replacement.inspect}"
+      i = changed.first
+      expected = (m.replacement == "\#{}") ? original[i].sub("VALUE", "") : "!"
+      assert_equal expected, mutated[i], "Unexpected value for #{m.original.inspect} -> #{m.replacement.inspect}"
+    end
+    # Six strings get one emptied interpolation and one emptied string each; the three heredocs one emptied interpolation
+    assert_equal 15, mutations.size
+  end
+
+  def test_string_interpolation_mutator_empties_heredoc_interpolations_individually_at_their_body_bytes
+    source = <<~RUBY
+      def render(name, rows)
+        plain = <<EOS
+      plain \#{name} \#@id \#@@org \#$pid
+      EOS
+        dash = <<-EOS
+          dash \#{name}
+          \#{rows.size} dash rows
+          EOS
+        squiggly = <<~"EOS"
+          title: \#{name}
+          \#{rows.size} rows
+            \#{rows.first}
+        EOS
+        both = [<<~A, <<~B]
+          first \#{name}
+        A
+          second \#{rows.last}
+        B
+        [plain, dash, squiggly, both]
+      end
+    RUBY
+
+    generator = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::StringInterpolation.new])
+    mutations = generator.generate("lib/render.rb", source)
+
+    # Heredocs are never emptied by string_interpolation (that is the heredoc mutator's job)
+    expected = [
+      ["plain \#{name} \#@id", "plain \#{} \#@id"],
+      ["\#{name} \#@id \#@@org", "\#{name} \#{} \#@@org"],
+      ["\#@id \#@@org \#$pid", "\#@id \#{} \#$pid"],
+      ["\#@@org \#$pid\n", "\#@@org \#{}\n"],
+      ["dash \#{name}", "dash \#{}"],
+      ["    \#{rows.size} dash rows", "    \#{} dash rows"],
+      ["title: \#{name}", "title: \#{}"],
+      ["    \#{rows.size} rows", "    \#{} rows"],
+      ["      \#{rows.first}", "      \#{}"],
+      ["first \#{name}", "first \#{}"],
+      ["second \#{rows.last}", "second \#{}"]
+    ].map { |from, to| replace_once(source, from, to) }
+
+    applied = mutations.map { |m| m.apply(source) }
+    assert_equal expected.sort, applied.sort
+    assert mutations.all? { |m| m.replacement == "\#{}" }
+    assert_equal [3, 3, 3, 3, 6, 7, 10, 11, 12, 15, 17], mutations.map(&:start_line).sort
+    assert(mutations.all? { |m| m.start_line == m.end_line })
+    applied.each { |code| assert Prism.parse(code, version: "current").success?, "Expected valid Ruby:\n#{code}" }
+  end
+
+  def test_string_interpolation_mutator_excludes_plain_strings_symbols_regexps_commands_and_heredoc_interpolations
+    source = <<~RUBY
+      class Skipped
+        PLAIN = "plain"
+        SINGLE = 'single \#{name}'
+        EMPTY = ""
+        EMPTY_INTERP = "\#{}"
+        EMPTY_INTERP_PCT = %Q(\#{})
+        TEXT_AND_EMPTY_INTERP = "a\#{}"
+        ESCAPED = "\\\#{name}"
+        CONCAT = "a" "b"
+        PLAIN_HEREDOC = <<~EOS
+          plain
+        EOS
+        RAW_HEREDOC = <<~'EOS'
+          raw \#{name}
+        EOS
+        WORDS = %W[a\#{b} c]
+        SYMBOL = :"sym_\#{name}"
+        SYMBOLS = %I[a\#{b}]
+        SYMBOL_KEY = {"key_\#{name}": 1}
+        REGEXP = /re_\#{name}/
+        REGEXP_PCT = %r{re_\#{name}}
+        COMMAND = `echo \#{name}`
+        COMMAND_PCT = %x(echo \#{name})
+        COMMAND_HEREDOC = <<~`CMD`
+          echo \#{name}
+        CMD
+        HEREDOC_IN_INTERP = "a\#{<<~EOS}b"
+          inner
+        EOS
+        HEREDOC_IN_HEREDOC = <<~OUTER
+          \#{<<~INNER}
+            inner
+          INNER
+        OUTER
+      end
+    RUBY
+
+    generator = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::StringInterpolation.new])
+    assert_equal [], generator.generate("lib/skipped.rb", source)
+  end
+
+  def test_heredoc_mutator_empties_each_nonempty_body_and_keeps_identifiers
+    source = <<~RUBY
+      class Templates
+        PLAIN = <<EOS
+      plain body
+      EOS
+        DASH = <<-EOS
+          dash body
+          EOS
+        SQUIGGLY = <<~EOS
+          squiggly one
+            squiggly two
+        EOS
+        SINGLE = <<~'EOS'
+          single \#{raw}
+        EOS
+        DOUBLE = <<-"EOS"
+          double body
+        EOS
+        INTERP = <<~EOS
+          interp \#{RUBY_VERSION}
+        EOS
+        LEADING = <<~EOS
+            \#{RUBY_VERSION} leading
+        EOS
+        CHAINED = <<~EOS.lines.map(&:strip)
+          chained body
+        EOS
+        PAIR = [<<~FIRST, <<~SECOND, "tail"]
+          first body
+        FIRST
+          second body
+        SECOND
+        CALL = format(<<~FMT, 1)
+          %d call body
+        FMT
+        BLANK_LINE = <<~EOS
+
+        EOS
+        OUTER = <<~OUTER
+          outer \#{<<~INNER.strip} end
+            inner body
+          INNER
+          outer tail
+        OUTER
+      end
+    RUBY
+
+    generator = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::Heredoc.new])
+    mutations = generator.generate("lib/templates.rb", source)
+
+    bodies = [
+      "plain body\n",
+      "    dash body\n",
+      "    squiggly one\n      squiggly two\n",
+      "    single \#{raw}\n",
+      "    double body\n",
+      "    interp \#{RUBY_VERSION}\n",
+      # The first part starts after the indentation `<<~` removes; the body still starts at the line start
+      "      \#{RUBY_VERSION} leading\n",
+      "    chained body\n",
+      "    first body\n",
+      "    second body\n",
+      "    %d call body\n",
+      "\n",
+      "    outer \#{<<~INNER.strip} end\n      inner body\n    INNER\n    outer tail\n",
+      "      inner body\n"
+    ]
+    assert mutations.all? { |m| m.mutator == "heredoc" && m.replacement == "" }
+    assert_equal bodies.sort, mutations.map(&:original).sort
+    # Each mutation removes exactly its own body bytes, wherever they are relative to the opening token
+    mutations.each do |m|
+      assert_equal m.original, source.byteslice(m.start_offset, m.end_offset - m.start_offset)
+      mutated = m.apply(source)
+      assert_equal source.bytesize - m.original.bytesize, mutated.bytesize
+      assert_equal source.byteslice(0, m.start_offset) + source.byteslice(m.end_offset..), mutated
+      assert Prism.parse(mutated, version: "current").success?, "Expected valid Ruby:\n#{mutated}"
+    end
+    pair_first = mutations.find { |m| m.original == "    first body\n" }
+    pair_second = mutations.find { |m| m.original == "    second body\n" }
+    # The location ends where the terminator line starts, so end_line is the terminator's line
+    assert_equal [28, 29], [pair_first.start_line, pair_first.end_line]
+    assert_equal [30, 31], [pair_second.start_line, pair_second.end_line]
+    assert_includes pair_second.apply(source), "  PAIR = [<<~FIRST, <<~SECOND, \"tail\"]\n    first body\n  FIRST\n  SECOND\n"
+    assert_includes mutations.find { |m| m.original == "plain body\n" }.apply(source), "  PLAIN = <<EOS\nEOS\n"
+    assert_includes mutations.find { |m| m.original == "    dash body\n" }.apply(source), "  DASH = <<-EOS\n    EOS\n"
+
+    mutator = Rbymtnts::Mutators::Heredoc.new
+    assert_equal [], mutator.mutate(Prism.parse('"x"', version: "current").value.statements.body.first)
+    assert_equal [], mutator.mutate(Prism.parse("<<~EOS\nEOS\n", version: "current").value.statements.body.first)
+  end
+
+  def test_heredoc_mutator_excludes_empty_bodies_commands_and_other_literals
+    source = <<~RUBY
+      class Skipped
+        EMPTY = <<~EOS
+        EOS
+        EMPTY_DASH = <<-'EOS'
+          EOS
+        COMMAND = <<~`CMD`
+          echo hi
+        CMD
+        COMMAND_INTERP = <<~`CMD`
+          echo \#{name}
+        CMD
+        PLAIN = "plain"
+        INTERP = "a\#{b}"
+        MULTILINE = "first
+      second"
+        PCT = %q(x)
+        WORDS = %W[a b]
+        SYMBOL = :"sym"
+        REGEXP = /x/
+        SHIFT = items << "x"
+        SHIFT_CONST = items << EOS
+      end
+    RUBY
+
+    generator = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::Heredoc.new])
+    assert_equal [], generator.generate("lib/skipped.rb", source)
+  end
+
+  def test_string_interpolation_and_heredoc_leave_plain_strings_to_string_literal_by_default
+    source = <<~RUBY
+      def describe(name)
+        plain = "plain"
+        only = "\#{name}"
+        mixed = "x\#{name}"
+        doc = <<~EOS
+          doc \#{name}
+        EOS
+        raw = <<~'EOS'
+          raw
+        EOS
+        [plain, only, mixed, doc, raw]
+      end
+    RUBY
+
+    default_mutations = Rbymtnts::Generator.new.generate("lib/describe.rb", source)
+      .select { |m| %w[string_literal string_interpolation heredoc].include?(m.mutator) }
+    assert_equal(
+      [
+        ["string_literal", 2, '"plain"'],
+        ["string_interpolation", 3, "\"\#{name}\""],
+        ["string_interpolation", 4, "\#{name}"],
+        ["string_interpolation", 4, "\"x\#{name}\""],
+        ["string_interpolation", 6, "\#{name}"],
+        ["heredoc", 6, "    doc \#{name}\n"],
+        ["heredoc", 9, "    raw\n"]
+      ],
+      default_mutations.map { |m| [m.mutator, m.start_line, m.original] }
+    )
+    string_literal_only = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::StringLiteral.new]).generate("lib/describe.rb", source)
+    assert_equal string_literal_only.map(&:original), default_mutations.select { |m| m.mutator == "string_literal" }.map(&:original)
+    all_default = Rbymtnts::Generator.new.generate("lib/describe.rb", source)
+    assert_equal all_default.size, all_default.map { |m| m.apply(source) }.uniq.size
+  end
+
+  def test_string_interpolation_and_heredoc_preserve_bom_crlf_multibyte_and_non_utf8_encodings
+    generator = Rbymtnts::Generator.new(
+      mutators: [Rbymtnts::Mutators::StringInterpolation.new, Rbymtnts::Mutators::Heredoc.new]
+    )
+
+    utf8_source = "\xEF\xBB\xBF# 挨拶\r\ndef 挨拶(名前)\r\n  一行 = \"こんにちは\#{名前}さん\"\r\n  <<~EOS\r\n    本文 \#{名前}\r\n  EOS\r\nend\r\n".b
+    utf8_applied = generator.generate("lib/greet.rb", utf8_source).map { |m| [m.mutator, m.apply(utf8_source)] }
+    assert_equal(
+      [
+        ["string_interpolation", utf8_source.sub("こんにちは\#{名前}さん".b, "こんにちは\#{}さん".b)],
+        ["string_interpolation", utf8_source.sub("\"こんにちは\#{名前}さん\"".b, "\"\#{}\"".b)],
+        ["string_interpolation", utf8_source.sub("本文 \#{名前}".b, "本文 \#{}".b)],
+        ["heredoc", utf8_source.sub("    本文 \#{名前}\r\n".b, "".b)]
+      ],
+      utf8_applied
+    )
+
+    euc_source = "# encoding: euc-jp\ndef 表示(名前)\n  \"表示\#{名前}\"\nend\nTEXT = <<EOS\n表 \#{1}\nEOS\n".encode("EUC-JP").b
+    euc_applied = generator.generate("lib/euc.rb", euc_source).map { |m| m.apply(euc_source) }
+    assert_equal(
+      [
+        "# encoding: euc-jp\ndef 表示(名前)\n  \"表示\#{}\"\nend\nTEXT = <<EOS\n表 \#{1}\nEOS\n",
+        "# encoding: euc-jp\ndef 表示(名前)\n  \"\#{}\"\nend\nTEXT = <<EOS\n表 \#{1}\nEOS\n",
+        "# encoding: euc-jp\ndef 表示(名前)\n  \"表示\#{名前}\"\nend\nTEXT = <<EOS\n表 \#{}\nEOS\n",
+        "# encoding: euc-jp\ndef 表示(名前)\n  \"表示\#{名前}\"\nend\nTEXT = <<EOS\nEOS\n"
+      ].map { |code| code.encode("EUC-JP").b },
+      euc_applied
+    )
+
+    # "表" ends with 0x5C ("\\") in Shift_JIS; it must stay a character, not escape the following byte
+    sjis_source = "# encoding: shift_jis\nX = \"表\#{1}表\"\nY = <<~EOS\n  表\n  \#{2}表\nEOS\n".encode("Shift_JIS").b
+    sjis_applied = generator.generate("lib/sjis.rb", sjis_source).map { |m| m.apply(sjis_source) }
+    assert_equal(
+      [
+        "# encoding: shift_jis\nX = \"表\#{}表\"\nY = <<~EOS\n  表\n  \#{2}表\nEOS\n",
+        "# encoding: shift_jis\nX = \"\#{}\"\nY = <<~EOS\n  表\n  \#{2}表\nEOS\n",
+        "# encoding: shift_jis\nX = \"表\#{1}表\"\nY = <<~EOS\n  表\n  \#{}表\nEOS\n",
+        "# encoding: shift_jis\nX = \"表\#{1}表\"\nY = <<~EOS\nEOS\n"
+      ].map { |code| code.encode("Shift_JIS").b },
+      sjis_applied
+    )
+    (utf8_applied.map(&:last) + euc_applied + sjis_applied).each do |code|
+      assert Prism.parse(code, version: "current").success?
+    end
   end
 
   def test_superclass_removal_mutator_removes_superclass_across_forms_and_skips_non_targets

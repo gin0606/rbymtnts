@@ -261,6 +261,36 @@ module Rbymtnts
       def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
     end
 
+    class StringInterpolation
+      include HeredocGuard
+
+      NAME: String
+      EMPTY_INTERPOLATION: String
+      EMPTY_STRING: String
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+
+      private
+
+      def interpolation?: (Prism::Node part) -> bool
+      def empty_interpolation?: (Prism::Node part) -> bool
+      def adds_nothing?: (Prism::Node part) -> bool
+    end
+
+    class Heredoc
+      include HeredocGuard
+
+      NAME: String
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+
+      private
+
+      def body_start_offset: (Prism::StringNode | Prism::InterpolatedStringNode node) -> Integer?
+    end
+
     class SuperclassRemoval
       include HeredocGuard
 

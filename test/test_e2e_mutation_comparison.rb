@@ -951,6 +951,8 @@ class TestE2EMutationComparison < Minitest::Test
           - method_body
           - arithmetic
           - numeric_boundary
+          - string_interpolation
+          - heredoc
       YAML
 
       killed_report = compare_cli_with_manual(
@@ -2122,6 +2124,114 @@ class TestE2EMutationComparison < Minitest::Test
       )
       expected.each { |m| assert_equal "survived", return_value_report.status_for(m), "Unexpected status for #{m.label}" }
       assert_equal 1, return_value_report.cli_exit_status
+    end
+  end
+
+  def test_string_interpolation_and_heredoc_match_manual_execution
+    original_source = <<~RUBY
+      # frozen_string_literal: true
+
+      class Notifier
+        def initialize(name, count)
+          @name = name
+          @count = count
+        end
+
+        def subject
+          %Q(Hello \#@name)
+        end
+
+        def summary
+          "\#{@count} new for \#{@name}"
+        end
+
+        def body
+          <<~TEXT
+            Dear \#@name,
+            \#{@count} messages
+          TEXT
+        end
+
+        def footer(lines)
+          [<<~A, <<~B]
+            Regards
+          A
+            \#{lines} lines
+          B
+        end
+      end
+    RUBY
+
+    requires = <<~RUBY
+      require "notifier"
+      notifier = Notifier.new("Ann", 3)
+    RUBY
+
+    # Checks the full text of every message
+    detecting_check = requires + <<~RUBY
+      abort("subject: \#{notifier.subject.inspect}") unless notifier.subject == "Hello Ann"
+      abort("summary: \#{notifier.summary.inspect}") unless notifier.summary == "3 new for Ann"
+      abort("body: \#{notifier.body.inspect}") unless notifier.body == "Dear Ann,\\n3 messages\\n"
+      abort("footer: \#{notifier.footer(2).inspect}") unless notifier.footer(2) == ["Regards\\n", "2 lines\\n"]
+    RUBY
+
+    # Checks only that messages are strings, so no missing interpolation or empty body is noticed.
+    # Appending also checks that emptied interpolated strings stay unfrozen under the magic comment.
+    type_check = requires + <<~RUBY
+      abort("types") unless [notifier.subject, notifier.summary, notifier.body, *notifier.footer(2)].all?(String)
+      notifier.subject << "!"
+      notifier.summary << "!"
+    RUBY
+
+    with_inline_project(
+      "lib/notifier.rb" => original_source,
+      "checks/detecting.rb" => detecting_check,
+      "checks/type_only.rb" => type_check
+    ) do |project_dir|
+      mut = lambda do |mutator, from, to, label|
+        assert_equal 1, original_source.scan(from).size, "Ambiguous fragment for #{label}"
+        expected_mutation(
+          file_path: "lib/notifier.rb",
+          mutator: mutator,
+          expected_source: original_source.sub(from) { to },
+          label: label
+        )
+      end
+
+      expected = [
+        mut.call("string_interpolation", "%Q(Hello \#@name)", "%Q(Hello \#{})", "%Q instance variable interpolation emptied"),
+        mut.call("string_interpolation", "%Q(Hello \#@name)", "\"\#{}\"", "%Q string emptied"),
+        mut.call("string_interpolation", "\"\#{@count} new for", "\"\#{} new for", "first interpolation emptied"),
+        mut.call("string_interpolation", "new for \#{@name}\"", "new for \#{}\"", "last interpolation emptied"),
+        mut.call("string_interpolation", "\"\#{@count} new for \#{@name}\"", "\"\#{}\"", "interpolated string emptied"),
+        mut.call("string_interpolation", "Dear \#@name,", "Dear \#{},", "heredoc instance variable interpolation emptied"),
+        mut.call("string_interpolation", "      \#{@count} messages", "      \#{} messages", "heredoc line-leading interpolation emptied"),
+        mut.call("heredoc", "      Dear \#@name,\n      \#{@count} messages\n", "", "heredoc body emptied"),
+        mut.call("heredoc", "      Regards\n", "", "first heredoc on a line emptied"),
+        mut.call("string_interpolation", "      \#{lines} lines", "      \#{} lines", "second heredoc interpolation emptied"),
+        mut.call("heredoc", "      \#{lines} lines\n", "", "second heredoc on a line emptied")
+      ]
+      # Only string_interpolation and heredoc are active, so the comparison covers exactly their mutations
+      config_yaml = "disabled_mutators:\n" + (Rbymtnts::Mutators::DEFAULT_NAMES - %w[string_interpolation heredoc]).map { |name| "  - #{name}\n" }.join
+      ruby = "#{RbConfig.ruby} -Ilib"
+
+      detecting_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: expected,
+        test_command: "#{ruby} checks/detecting.rb",
+        config_yaml: config_yaml
+      )
+      expected.each { |m| assert_equal "killed", detecting_report.status_for(m), "Unexpected status for #{m.label}" }
+      assert_equal 0, detecting_report.cli_exit_status
+
+      type_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: expected,
+        test_command: "#{ruby} checks/type_only.rb",
+        config_yaml: config_yaml
+      )
+      expected.each { |m| assert_equal "survived", type_report.status_for(m), "Unexpected status for #{m.label}" }
+      assert_equal 1, type_report.cli_exit_status
     end
   end
 

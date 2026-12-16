@@ -14,6 +14,8 @@ module Rbymtnts
       NumericLiteral::NAME => NumericLiteral,
       NumericBoundary::NAME => NumericBoundary,
       StringLiteral::NAME => StringLiteral,
+      StringInterpolation::NAME => StringInterpolation,
+      Heredoc::NAME => Heredoc,
       SuperclassRemoval::NAME => SuperclassRemoval,
       MixinRemoval::NAME => MixinRemoval,
       DeclarationRemoval::NAME => DeclarationRemoval,

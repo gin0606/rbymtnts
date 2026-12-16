@@ -3139,6 +3139,173 @@ class TestE2ECLI < Minitest::Test
     end
   end
 
+  def test_string_interpolation_and_heredoc_config_directives_diff_mode_and_output_formats
+    with_clean_git_env do
+      Dir.mktmpdir do |dir|
+        init_git_repo(dir)
+
+        mailer_source = <<~RUBY
+          class Mailer
+            def self.subject(name)
+              "Hello, \#{name}!"
+            end
+
+            def self.body(name, count)
+              <<~TEXT
+                Dear \#{name},
+                you have \#{count} messages.
+              TEXT
+            end
+
+            def self.footer
+              <<~TEXT
+                Regards
+              TEXT
+            end
+
+            def self.line_count(text)
+              text.lines.size
+            end
+          end
+        RUBY
+        write_file(dir, "lib/mailer.rb", mailer_source)
+        write_file(dir, "test/mailer_test.rb", <<~RUBY)
+          require "minitest/autorun"
+          require "mailer"
+
+          class MailerTest < Minitest::Test
+            def test_messages
+              assert_equal "Hello, Ann!", Mailer.subject("Ann")
+              assert_equal "Dear Ann,\\nyou have 2 messages.\\n", Mailer.body("Ann", 2)
+              assert_kind_of String, Mailer.footer
+              assert_equal 2, Mailer.line_count("a\\nb\\n")
+            end
+          end
+        RUBY
+        test_cmd = "#{RbConfig.ruby} -Ilib:test test/mailer_test.rb"
+        write_file(dir, ".rbymtnts.yml", <<~YAML)
+          test_command: "#{test_cmd}"
+          disabled_mutators:
+            - method_body
+        YAML
+        run_git!(dir, "add", ".")
+        run_git!(dir, "commit", "-m", "initial")
+
+        # 1. Default config: each interpolation and the interpolated string are emptied to `#{}`, and heredoc bodies are emptied
+        def_out, def_err, def_status = run_cli(["--list"], chdir: dir)
+        assert_equal 0, def_status.exitstatus, "stderr: #{def_err}"
+        assert_equal "", def_err
+        assert_equal <<~TEXT, def_out
+          lib/mailer.rb:3 [string_interpolation] \#{name} -> \#{}
+          lib/mailer.rb:3 [string_interpolation] "Hello, \#{name}!" -> "\#{}"
+          lib/mailer.rb:8 [string_interpolation] \#{name} -> \#{}
+          lib/mailer.rb:9 [string_interpolation] \#{count} -> \#{}
+          lib/mailer.rb:8-10 [heredoc] Dear \#{name}, you have \#{count} messages. -> 
+          lib/mailer.rb:15-16 [heredoc] Regards -> 
+          Total: 6 mutations (ignored: 4)
+        TEXT
+
+        # Run (text): only the footer, whose content no test checks, survives
+        run_out, run_err, run_status = run_cli([], chdir: dir)
+        assert_equal 1, run_status.exitstatus, "stderr: #{run_err}\nstdout: #{run_out}"
+        assert_progress_only_stderr(run_err, expected_total: 6, workers: 1)
+        assert_includes run_out, "SURVIVED [heredoc] lib/mailer.rb:15-16\n  -      Regards\n  -    TEXT\n  +    TEXT\n"
+        assert_includes run_out, "Summary: total=6 killed=5 survived=1 timeout=0 ignored=4 score=83.33%"
+
+        # 2. disabled_mutators drops both and counts their candidates as ignored: method_body(4) + string_interpolation(4) + heredoc(2),
+        #    without the unselected opt-in cardinality_swap candidates of `text.lines.size`
+        write_file(dir, ".rbymtnts.yml", <<~YAML)
+          test_command: "#{test_cmd}"
+          disabled_mutators:
+            - method_body
+            - string_interpolation
+            - heredoc
+        YAML
+        dis_out, dis_err, dis_status = run_cli(["--list"], chdir: dir)
+        assert_equal 0, dis_status.exitstatus, "stderr: #{dis_err}"
+        assert_equal "Total: 0 mutations (ignored: 10)\n", dis_out
+
+        # 3. enabled_mutators and an ignore rule for the footer: JSON list and run
+        write_file(dir, ".rbymtnts.yml", <<~YAML)
+          test_command: "#{test_cmd}"
+          enabled_mutators:
+            - string_interpolation
+            - heredoc
+          disabled_mutators:
+            - method_body
+          ignore:
+            - method: Mailer.footer
+              mutators:
+                - heredoc
+        YAML
+        json_out, json_err, json_status = run_cli(["--list", "--format", "json"], chdir: dir)
+        assert_equal 0, json_status.exitstatus, "stderr: #{json_err}"
+        list_json = JSON.parse(json_out)
+        assert_equal(
+          [
+            ["string_interpolation", 3, 3, "Mailer.subject", "\#{name}", "\#{}"],
+            ["string_interpolation", 3, 3, "Mailer.subject", "\"Hello, \#{name}!\"", "\"\#{}\""],
+            ["string_interpolation", 8, 8, "Mailer.body", "\#{name}", "\#{}"],
+            ["string_interpolation", 9, 9, "Mailer.body", "\#{count}", "\#{}"],
+            ["heredoc", 8, 10, "Mailer.body", "      Dear \#{name},\n      you have \#{count} messages.\n", ""]
+          ],
+          list_json["mutations"].map { |m| [m["mutator"], m["start_line"], m["end_line"], m["method_scope"], m["original"], m["replacement"]] }
+        )
+        assert_equal 5, list_json["ignored"]
+
+        run_json_out, run_json_err, run_json_status = run_cli(["--format", "json"], chdir: dir)
+        assert_equal 0, run_json_status.exitstatus, "stderr: #{run_json_err}\nstdout: #{run_json_out}"
+        run_json = JSON.parse(run_json_out)
+        assert_equal ["killed"] * 5, run_json["mutations"].map { |m| m["status"] }
+        assert_equal 5, run_json.dig("summary", "ignored")
+
+        # 4. Branch change with directives, and an uncommitted change inside a heredoc body
+        write_file(dir, ".rbymtnts.yml", <<~YAML)
+          test_command: "#{test_cmd}"
+          disabled_mutators:
+            - method_body
+        YAML
+        run_git!(dir, "checkout", "-b", "feature")
+        branch_source = mailer_source.sub("  def self.line_count(text)\n", <<~RUBY.gsub(/^(?=.)/, "  "))
+          def self.signature(name)
+            "-- \#{name}" # rbymtnts:disable string_interpolation -- checked by the template specs
+          end
+
+          # rbymtnts:disable heredoc, string_interpolation
+          def self.legal
+            <<~TEXT
+              Copyright \#{Time.now.year}
+            TEXT
+          end
+          # rbymtnts:enable heredoc, string_interpolation
+
+          def self.line_count(text)
+        RUBY
+        write_file(dir, "lib/mailer.rb", branch_source)
+        run_git!(dir, "add", ".")
+        run_git!(dir, "commit", "-m", "add branch lines")
+
+        write_file(dir, "lib/mailer.rb", branch_source.sub("      Regards\n", "      Regards\n      Ann\n"))
+
+        # --uncommitted --list extracts only the heredoc whose body gained a line (method_body is disabled, so counted as ignored)
+        unc_out, unc_err, unc_status = run_cli(["--uncommitted", "--list"], chdir: dir)
+        assert_equal 0, unc_status.exitstatus, "stderr: #{unc_err}"
+        assert_equal "lib/mailer.rb:15-17 [heredoc] Regards Ann -> \nTotal: 1 mutations (ignored: 1)\n", unc_out
+
+        # --base main --format json runs the branch and uncommitted lines; directive-disabled mutations are ignored
+        base_out, base_err, base_status = run_cli(["--base", "main", "--format", "json"], chdir: dir)
+        assert_equal 1, base_status.exitstatus, "stderr: #{base_err}\nstdout: #{base_out}"
+        parsed = JSON.parse(base_out)
+        assert_equal(
+          [["heredoc", 15, "survived"]],
+          parsed["mutations"].map { |m| [m["mutator"], m["start_line"], m["status"]] }
+        )
+        # Ignored: inline directive(2) + block around the heredoc(heredoc 1 + string_interpolation 1) + disabled method_body on changed methods(3) = 7
+        assert_equal 7, parsed.dig("summary", "ignored")
+      end
+    end
+  end
+
   private
 
   def run_cli(args, chdir:, env: {})
