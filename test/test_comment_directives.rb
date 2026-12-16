@@ -251,6 +251,50 @@ class TestCommentDirectives < Minitest::Test
     assert_equal 10, ignored_count
   end
 
+  def test_directives_ignore_rails_validation_removal_inline_next_line_block_and_multiline
+    source = <<~RUBY
+      class User < ApplicationRecord
+        validates :name, presence: true # rbymtnts:disable rails_validation_removal -- covered elsewhere
+        # rbymtnts:disable-next-line rails_validation_removal
+        validates_presence_of :email
+        validate :check_owner
+        # rbymtnts:disable rails_validation_removal
+        validates_uniqueness_of :email
+        validate do
+          errors.add(:base, "blocked") if blocked?
+        end
+        # rbymtnts:enable rails_validation_removal
+        validates_each :first_name do |record, attr, value| # rbymtnts:disable rails_validation_removal
+          record.errors.add(attr, "blank") if value.blank?
+        end
+        validates(
+          :nickname,
+          presence: true
+        ) # rbymtnts:disable rails_validation_removal
+      end
+
+      module Trackable
+        extend ActiveSupport::Concern
+        included do
+          # rbymtnts:disable-next-line rails_validation_removal
+          validates :note, presence: true
+          validates! :token, presence: true
+        end
+      end
+    RUBY
+
+    directives = Rbymtnts::CommentDirectives.parse(source, file_path: "app/models/user.rb")
+    generator = Rbymtnts::Generator.for_mutators(%w[rails_validation_removal])
+    active, ignored_count = generator.generate_filtered("app/models/user.rb", source) { |m| directives.ignored?(m) }
+
+    assert_equal(
+      [[5, "validate :check_owner"], [26, "validates! :token, presence: true"]],
+      active.map { |m| [m.start_line, m.original] }
+    )
+    # Ignored: inline(1) + next-line(1) + block(2) + first line of a multi-line declaration(1) + last line of a multi-line declaration(1) + concern next-line(1) = 7
+    assert_equal 7, ignored_count
+  end
+
   def test_directives_ignore_statement_removal_inline_next_line_block_and_multiline
     source = <<~RUBY
       class Poster

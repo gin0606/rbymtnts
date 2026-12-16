@@ -426,7 +426,7 @@ class TestMutators < Minitest::Test
 
   def test_default_mutators_include_all_default_categories
     assert_equal(
-      %w[boolean conditional logical comparison arithmetic method_body method_call safe_navigation numeric_literal numeric_boundary string_literal superclass_removal mixin_removal declaration_removal attr_accessor statement_removal],
+      %w[boolean conditional logical comparison arithmetic method_body method_call safe_navigation numeric_literal numeric_boundary string_literal superclass_removal mixin_removal declaration_removal attr_accessor statement_removal rails_validation_removal],
       Rbymtnts::Generator.default_mutators.map(&:name)
     )
     refute_includes Rbymtnts::Generator.default_mutators.map(&:name), "alias_swap"
@@ -4391,6 +4391,381 @@ class TestMutators < Minitest::Test
       euc_mutations.map { |m| m.apply(euc_source.b) }
     )
     assert_equal ["    delegate :名前, to: :所有者 # 委譲"], euc_mutations.fetch(1).before_lines
+  end
+
+  def test_rails_validation_removal_removes_each_standard_validation_declaration_whole
+    source = <<~RUBY
+      class User < ApplicationRecord
+        validates :name, presence: true, length: { maximum: 20 }, if: :active?, on: :create
+        validates! :token, presence: true
+        validate :check_owner, unless: -> { admin? }
+        validate do
+          errors.add(:base, <<~MSG) if banned?
+            banned
+          MSG
+        end
+        validate { errors.add(:base, "blocked") if blocked? }
+        validate(&:check_quota)
+        validates_with QuotaValidator, fields: [:quota]
+        validates_each :first_name, :last_name do |record, attr, value|
+          record.errors.add(attr, "lower") if value&.match?(/\\A[a-z]/)
+        end
+        validates_associated :profile
+        validates_absence_of :deleted_at
+        validates_acceptance_of :terms
+        validates_comparison_of :ends_at, greater_than: :starts_at
+        validates_confirmation_of :password
+        validates_exclusion_of :role, in: %w[root]
+        validates_format_of :code, with: /\\A[A-Z]+\\z/
+        validates_inclusion_of :plan, in: %w[free paid]
+        validates_length_of :bio, maximum: 100
+        validates_size_of :tags, maximum: 3
+        validates_numericality_of :age, only_integer: true
+        validates_presence_of :email
+        validates_uniqueness_of :email, case_sensitive: false
+        validates(
+          :nickname,
+          presence: true # required
+        )
+        validates :a, presence: true; validates :b, presence: true # pair
+        validates :c, format: { with: /c/, message: "bad" } # trailing
+      rescue NameError
+        validates :in_rescue, presence: true
+      end
+
+      class Account < ::ApplicationRecord
+        validates :root_relative, presence: true
+      end
+
+      class LegacyRecord < ActiveRecord::Base
+        validates :legacy, presence: true
+      end
+
+      module Trackable
+        extend ActiveSupport::Concern
+
+        included do
+          validates :concern_note, presence: true
+          validate { errors.add(:concern_flag, "set") if concern_flag }
+        end
+      end
+
+      module Braced
+        extend ::ActiveSupport::Concern
+        included { validates_presence_of :braced }
+      end
+    RUBY
+
+    mutations = Rbymtnts::Generator.for_mutators(%w[rails_validation_removal]).generate("app/models/user.rb", source)
+
+    expected = [
+      [2, "validates :name, presence: true, length: { maximum: 20 }, if: :active?, on: :create"],
+      [3, "validates! :token, presence: true"],
+      [4, "validate :check_owner, unless: -> { admin? }"],
+      [5, "validate do\n    errors.add(:base, <<~MSG) if banned?\n      banned\n    MSG\n  end"],
+      [10, "validate { errors.add(:base, \"blocked\") if blocked? }"],
+      [11, "validate(&:check_quota)"],
+      [12, "validates_with QuotaValidator, fields: [:quota]"],
+      [13, "validates_each :first_name, :last_name do |record, attr, value|\n    record.errors.add(attr, \"lower\") if value&.match?(/\\A[a-z]/)\n  end"],
+      [16, "validates_associated :profile"],
+      [17, "validates_absence_of :deleted_at"],
+      [18, "validates_acceptance_of :terms"],
+      [19, "validates_comparison_of :ends_at, greater_than: :starts_at"],
+      [20, "validates_confirmation_of :password"],
+      [21, "validates_exclusion_of :role, in: %w[root]"],
+      [22, "validates_format_of :code, with: /\\A[A-Z]+\\z/"],
+      [23, "validates_inclusion_of :plan, in: %w[free paid]"],
+      [24, "validates_length_of :bio, maximum: 100"],
+      [25, "validates_size_of :tags, maximum: 3"],
+      [26, "validates_numericality_of :age, only_integer: true"],
+      [27, "validates_presence_of :email"],
+      [28, "validates_uniqueness_of :email, case_sensitive: false"],
+      [29, "validates(\n    :nickname,\n    presence: true # required\n  )"],
+      [33, "validates :a, presence: true"],
+      [33, "validates :b, presence: true"],
+      [34, "validates :c, format: { with: /c/, message: \"bad\" }"],
+      [36, "validates :in_rescue, presence: true"],
+      [40, "validates :root_relative, presence: true"],
+      [44, "validates :legacy, presence: true"],
+      [51, "validates :concern_note, presence: true"],
+      [52, "validate { errors.add(:concern_flag, \"set\") if concern_flag }"],
+      [58, "validates_presence_of :braced"]
+    ]
+    assert_equal expected, mutations.map { |m| [m.start_line, m.original] }
+    # Each declaration is removed whole, once, so options such as if:/on: are never removed on their own.
+    expected.each do |line, original|
+      mutation = mutations.find { |m| m.start_line == line && m.original == original }
+      assert_equal "rails_validation_removal", mutation.mutator
+      assert_equal "", mutation.replacement
+      assert_nil mutation.method_scope
+      assert_equal source.sub(original) { "" }, mutation.apply(source)
+      assert Prism.parse(mutation.apply(source), version: "current").success?
+    end
+    pair = mutations.select { |m| m.start_line == 33 }.map { |m| m.after_lines }
+    assert_equal [["  ; validates :b, presence: true # pair"], ["  validates :a, presence: true;  # pair"]], pair
+    assert_equal ["   # trailing"], mutations.find { |m| m.start_line == 34 }.after_lines
+  end
+
+  def test_rails_validation_removal_skips_non_standard_names_nested_dsl_and_non_rails_classes
+    source = <<~RUBY
+      class User < ApplicationRecord
+        validates :model_control, presence: true
+        validates_email_format_of :email
+        validates_timeliness_of :born_on
+        validates_presence :name
+        validate_each :name
+        validate
+        validates()
+        def self.validates_slug_of(*attrs) = validates_format_of(*attrs, with: /\\A[a-z-]+\\z/)
+        validates_slug_of :slug
+        with_options if: :strict? do
+          validates :in_with_options, presence: true
+        end
+        with_options(on: :create) { |o| o.validates :yielded, presence: true }
+        validates :modified, presence: true if Rails.env.production?
+        validates :rescued, presence: true rescue nil
+        self.validates :with_receiver, presence: true
+        ActiveRecord::Base.validates :other_receiver, presence: true
+        x = validates :assigned, presence: true
+        validates :heredoc_message, presence: { message: <<~MSG }
+          required
+        MSG
+        def check
+          validates :in_def, presence: true
+          validate { errors.add(:base, "x") }
+        end
+        class << self
+          validates :in_singleton, presence: true
+        end
+        class Nested
+          validates :in_nested_class, presence: true
+        end
+        module Helpers
+          validates :in_nested_module, presence: true
+        end
+        scope :active, -> { validates :in_lambda, presence: true }
+      end
+
+      class SignupForm
+        include ActiveModel::Model
+        validates :plain_active_model, presence: true
+      end
+
+      class Widget < BaseRecord
+        validates :custom_base, presence: true
+      end
+
+      class Admin < User
+        validates :indirect, presence: true
+      end
+
+      class Prefixed < Lib::ApplicationRecord
+        validates :prefixed, presence: true
+      end
+
+      class PostsController < ApplicationController
+        validates :controller, presence: true
+      end
+
+      class Rule
+        def self.validates(*) = nil
+        validates :plain_ruby_dsl, presence: true
+        validate { :plain_ruby_block }
+      end
+
+      module Trackable
+        extend ActiveSupport::Concern
+        validates :module_body, presence: true
+
+        class_methods do
+          validates :in_class_methods, presence: true
+        end
+
+        included(base) do
+          validates :included_with_argument, presence: true
+        end
+
+        included do
+          validates :concern_control, presence: true
+          with_options if: :flag do
+            validates :in_concern_with_options, presence: true
+          end
+        end
+
+        module Inner
+          included do
+            validates :leaked_to_inner_module, presence: true
+          end
+        end
+      end
+
+      module PlainIncluded
+        included do
+          validates :not_a_concern, presence: true
+        end
+      end
+
+      validates :top_level, presence: true
+    RUBY
+
+    mutations = Rbymtnts::Generator.for_mutators(%w[rails_validation_removal]).generate("app/models/user.rb", source)
+
+    # Only the control declarations written directly in the model body and the concern's included block remain.
+    assert_equal [[2, "validates :model_control, presence: true"], [79, "validates :concern_control, presence: true"]],
+      mutations.map { |m| [m.start_line, m.original] }
+  end
+
+  def test_rails_validation_removal_keeps_definitions_and_skips_class_body_locals_other_dsl_shapes_and_heredoc_overlaps
+    source = <<~RUBY
+      class User < ApplicationRecord
+        validate def name_must_be_titlecase
+          errors.add(:name) unless name == name.capitalize
+        end
+        validate(def code_must_be_upper = code == code.upcase || errors.add(:code)) # keep
+        validates *ATTRIBUTES, presence: true
+        validates :lambda_local, presence: true, if: -> { limit = 3; size > limit }
+        validates :block_local, presence: true, if: proc { limit = 3; size > limit }
+        validates :code, format: { with: (code_re = /\\A[A-Z]+\\z/) }
+        validates :alt_code, format: { with: code_re }
+        validates :multi, inclusion: { in: (a, b = 1, 2) }
+        validates :named_capture, format: { with: (/(?<prefix>[A-Z]+)/ =~ "ABC") ? /x/ : /y/ }
+        validates :pattern_capture, inclusion: { in: (CONFIG => {kinds:}; kinds) }
+        validates :rescue_target, inclusion: { in: (begin; [1]; rescue => error; [error]; end) }
+        validates :local_or_write, length: { maximum: (lim ||= 3) }
+        validates :local_operator_write, length: { maximum: (lim += 1) }
+        validates :local_and_write, length: { maximum: (lim &&= 2) }
+        validates :outer_local, length: { maximum: [5].each { |v| lim = v }.first }
+        validates :outer_local_in_lambda, length: { maximum: -> { lim = 4 }.call }
+        validates :lambda_ivar, presence: true, if: -> { @memo ||= true }
+        validates :constant, length: { maximum: (MAX_BIO = 100) }
+        validates :setter, length: { maximum: (self.max_len = 3) }
+        validates :nested_def, inclusion: { in: (def self.kinds(value = (inner = 1)) = inner; [1]) }
+        validates :class_body_local, inclusion: { in: (class Kinds; local = 1; end; [Kinds]) }
+        validates :module_body_local, inclusion: { in: (module Modes; local = 1; end; [Modes]) }
+        validates :singleton_body_local, inclusion: { in: (class << self; local = 1; end; [1]) }
+        validates_each :block_argument, &(checker = ->(record, attribute, value) {})
+        validates_each :block_argument_reuse, &checker
+        validates_each :lambda_block_argument, &->(record, attribute, value) { size = value.size; record.errors.add(attribute) if size > 3 }
+        validate(&:check_quota)
+        validate { total = items.size; errors.add(:items) if total > 3 }
+        validates_each(:items) { |record, attribute, value| count = value.size; record.errors.add(attribute) if count > 3 }
+        validates :braced_options, { presence: true }
+        validates({ required: { one_of: [:id] } })
+        validate def self.class_check = nil, if: :flag?
+        validate(def with_block = nil) { true }
+        validates required: { one_of: [:id, :slug] }
+        validates! presence: true
+        validates_presence_of message: "blank"
+        validates_each { |record, attribute, value| }
+        validates_with if: :flag?
+        validate if: :flag?
+        validate
+        foo(<<~X); validate do
+          heredoc body
+        X
+          errors.add(:a)
+        end
+        bar(<<~X); validates :single_line, presence: true
+          other body
+        X
+        validates :interpolated, presence: { message: <<~MSG }
+          Name \#{name} is
+          required
+        MSG
+        validates :raw, format: { with: Regexp.new(<<~'RE'.strip) }
+          \\A[a-z]+
+        RE
+        validate (def paren_check = nil)
+        validate ((def double_paren_check = nil))
+        validate (def paren_with_option = nil), if: :flag?
+        validates :keyword_def, presence: true, if: def needs_keyword_def? = true
+        validates :lambda_def, presence: true, if: -> { def lazy_check = nil }
+        validates :superclass_local, inclusion: { in: (class Kinds2 < (base = Object); end; [1]) }
+        validates :constant_path_local, inclusion: { in: (module (ns = Object)::Modes2; end; [1]) }
+        validates :singleton_expression_local, inclusion: { in: (class << (target = Object.new); end; [1]) }
+        validates :def_receiver_local, inclusion: { in: (def (receiver = Object.new).kind = 1; [1]) }
+        validates :nested_class_def, inclusion: { in: (class Kinds3; def kind = 1; end; [1]) }
+        validates :singleton_def, inclusion: { in: (class << self; def kinds = %w[a b]; end; kinds) }
+        validates :class_path_local, inclusion: { in: (class (path = Object)::Kinds4; end; [1]) }
+        validate { def runtime_helper = nil; errors.add(:base) unless runtime_helper.nil? }
+        validates :module_def, inclusion: { in: (module Modes3; def self.kinds = [1]; end; Modes3.kinds) }
+        validates :nested_body_block_local, inclusion: { in: (class Kinds5; local = 0; [1].each { |v| local = v }; end; [1]) }
+      end
+    RUBY
+
+    mutations = Rbymtnts::Generator.for_mutators(%w[rails_validation_removal]).generate("app/models/user.rb", source)
+
+    assert_equal(
+      [
+        [2, "validate ", ""],
+        [6, "validates *ATTRIBUTES, presence: true", ""],
+        # Locals that stay inside a lambda or block
+        [7, "validates :lambda_local, presence: true, if: -> { limit = 3; size > limit }", ""],
+        [8, "validates :block_local, presence: true, if: proc { limit = 3; size > limit }", ""],
+        [10, "validates :alt_code, format: { with: code_re }", ""],
+        # Side effects other than class-body locals are removed with the declaration
+        [20, "validates :lambda_ivar, presence: true, if: -> { @memo ||= true }", ""],
+        [21, "validates :constant, length: { maximum: (MAX_BIO = 100) }", ""],
+        [22, "validates :setter, length: { maximum: (self.max_len = 3) }", ""],
+        [24, "validates :class_body_local, inclusion: { in: (class Kinds; local = 1; end; [Kinds]) }", ""],
+        [25, "validates :module_body_local, inclusion: { in: (module Modes; local = 1; end; [Modes]) }", ""],
+        [26, "validates :singleton_body_local, inclusion: { in: (class << self; local = 1; end; [1]) }", ""],
+        [28, "validates_each :block_argument_reuse, &checker", ""],
+        [29, "validates_each :lambda_block_argument, &->(record, attribute, value) { size = value.size; record.errors.add(attribute) if size > 3 }", ""],
+        [30, "validate(&:check_quota)", ""],
+        # Locals in the declaration's own block are not arguments
+        [31, "validate { total = items.size; errors.add(:items) if total > 3 }", ""],
+        [32, "validates_each(:items) { |record, attribute, value| count = value.size; record.errors.add(attribute) if count > 3 }", ""],
+        [33, "validates :braced_options, { presence: true }", ""],
+        [49, "validates :single_line, presence: true", ""],
+        [59, "validate ", ""],
+        [60, "validate ", ""],
+        # The declaration's own block runs at validation time, not in the class body
+        [71, "validate { def runtime_helper = nil; errors.add(:base) unless runtime_helper.nil? }", ""],
+        # Blocks inside a nested class body stay in that body's scope
+        [73, "validates :nested_body_block_local, inclusion: { in: (class Kinds5; local = 0; [1].each { |v| local = v }; end; [1]) }", ""]
+      ],
+      mutations.map { |m| [m.start_line, m.original, m.replacement] }
+    )
+    assert_equal ["  def name_must_be_titlecase"], mutations.fetch(0).after_lines
+    assert_equal ["  (def paren_check = nil)"], mutations.fetch(-4).after_lines
+    assert_equal ["  ((def double_paren_check = nil))"], mutations.fetch(-3).after_lines
+    mutations.each { |m| assert Prism.parse(m.apply(source), version: "current").success?, "Expected valid Ruby:\n#{m.apply(source)}" }
+  end
+
+  def test_rails_validation_removal_preserves_bom_crlf_and_non_utf8_encodings
+    crlf_lines = [
+      "\xEF\xBB\xBFclass User利用者 < ApplicationRecord", "  validates :名前, presence: true # 必須", "  validate do", "    errors.add(:base, \"禁止\") if 禁止?",
+      "  end", "end"
+    ]
+    crlf_source = crlf_lines.map { |line| "#{line}\r\n" }.join.b
+    crlf_mutations = Rbymtnts::Generator.for_mutators(%w[rails_validation_removal]).generate("app/models/crlf.rb", crlf_source)
+    assert_equal(
+      [
+        replace_once(crlf_source, "validates :名前, presence: true #".b, " #".b),
+        replace_once(crlf_source, "validate do\r\n    errors.add(:base, \"禁止\") if 禁止?\r\n  end".b, "".b)
+      ],
+      crlf_mutations.map { |m| m.apply(crlf_source) }
+    )
+    assert_equal ["  validates :名前, presence: true # 必須"], crlf_mutations.fetch(0).before_lines
+    assert_equal ["   # 必須"], crlf_mutations.fetch(0).after_lines
+
+    euc_source = <<~RUBY.encode("EUC-JP")
+      # encoding: euc-jp
+      module Tracking追跡
+        extend ActiveSupport::Concern
+        included do
+          validates_presence_of :名前 # 検証
+        end
+      end
+    RUBY
+    euc_mutations = []
+    assert_silent { euc_mutations = Rbymtnts::Generator.for_mutators(%w[rails_validation_removal]).generate("app/models/euc.rb", euc_source) }
+    assert_equal(
+      [replace_once(euc_source.b, "validates_presence_of :名前 #".encode("EUC-JP").b, " #".b)],
+      euc_mutations.map { |m| m.apply(euc_source.b) }
+    )
+    assert_equal ["    validates_presence_of :名前 # 検証"], euc_mutations.fetch(0).before_lines
   end
 
   private

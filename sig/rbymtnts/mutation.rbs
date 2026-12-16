@@ -104,6 +104,7 @@ module Rbymtnts
 
       def rails_model_class?: (Prism::Node node) -> bool
       def rails_controller_class?: (Prism::Node node) -> bool
+      def model_declaration_statements: (Prism::Node node) -> Array[Prism::Node]
       def concern_block_calls: (Prism::Node node) -> Array[Prism::CallNode]
       def block_statements: (Prism::CallNode call) -> Array[Prism::Node]
       def concern_extend?: (Prism::CallNode call) -> bool
@@ -121,6 +122,7 @@ module Rbymtnts
       def declaration_statements: (Prism::Node node) -> Array[Prism::Node]
       def declaration_call?: (Prism::CallNode node, Array[Symbol] names) -> bool
       def mutate_declaration_removals: (Prism::Node node, Array[Symbol] names) -> Array[[Prism::Location, String]]
+      def unwrap_parentheses: (Prism::Node? node) -> Prism::Node?
     end
 
     class Boolean
@@ -365,6 +367,25 @@ module Rbymtnts
       def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
     end
 
+    class RailsValidationRemoval
+      include ClassDeclaration
+
+      NAME: String
+      TARGET_NAMES: Array[Symbol]
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+
+      private
+
+      def validation_call?: (Prism::CallNode call) -> bool
+      def sole_def_argument: (Prism::CallNode call) -> Prism::Node?
+      def modifier_removal: (Prism::CallNode call, Prism::Node argument) -> [Prism::Location, String]
+      def defines_method_or_local?: (Prism::CallNode call) -> bool
+      def heredoc_body_outside?: (Prism::CallNode call) -> bool
+      def after_heredoc_opener?: (Prism::CallNode call) -> bool
+    end
+
     class VisibilityRemoval
       include ClassDeclaration
 
@@ -399,7 +420,6 @@ module Rbymtnts
       def trailing_comma_end: (Prism::Location location, Prism::Node last_item, Prism::Location? closing) -> Integer?
       def slice: (Prism::Location location, Integer start_offset, Integer end_offset) -> String
       def span: (Prism::Location location, Integer start_offset, Integer end_offset) -> Prism::Location
-      def unwrap_parentheses: (Prism::Node? node) -> Prism::Node?
       def static_name?: (Prism::Node node) -> bool
     end
   end

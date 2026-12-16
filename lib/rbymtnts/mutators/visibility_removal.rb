@@ -140,16 +140,6 @@ module Rbymtnts
         location.copy(start_offset: start_offset, length: end_offset - start_offset)
       end
 
-      def unwrap_parentheses(node)
-        while node.is_a?(Prism::ParenthesesNode)
-          body = node.body
-          return node unless body.is_a?(Prism::StatementsNode) && body.body.size == 1
-
-          node = body.body.first # rbymtnts:disable method_call -- size == 1 makes first and last identical
-        end
-        node
-      end
-
       def static_name?(node)
         case (target = unwrap_parentheses(node))
         when Prism::SymbolNode

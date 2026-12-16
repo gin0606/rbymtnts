@@ -1822,6 +1822,135 @@ class TestE2EMutationComparison < Minitest::Test
     end
   end
 
+  def test_rails_validation_removal_matches_manual_execution
+    user_source = <<~RUBY
+      class User < ApplicationRecord
+        include Trackable
+        attr_accessor :name, :email, :token, :age, :note
+
+        validates :name, presence: true
+        validates! :token, presence: true
+        validates_presence_of :email
+        validate :check_age
+        validate { errors.add(:email, :format) if email.to_s.include?(" ") }
+        validates_with AgeLimit, maximum: 150
+        validates_each :name do |record, attribute, value|
+          record.errors.add(attribute, :lowercase) if value.to_s.match?(/\\A[a-z]/)
+        end
+        validate def check_note_length
+          errors.add(:note, :too_long) if note.to_s.size > 5
+        end
+
+        def check_age
+          errors.add(:age, :negative) if age.to_i.negative?
+        end
+      end
+    RUBY
+    trackable_source = <<~RUBY
+      module Trackable
+        extend ActiveSupport::Concern
+
+        included do
+          validates :note, presence: true
+        end
+      end
+    RUBY
+
+    requires = <<~RUBY
+      require "active_support/concern"
+      require "active_record/base"
+      require "application_record"
+      require "age_limit"
+      require "concerns/trackable"
+      require "user"
+      VALID = {name: "Ann", email: "ann@example.com", token: "t", age: 30, note: "n"}.freeze
+    RUBY
+
+    # Checks a valid input and one invalid input per declaration
+    detecting_check = requires + <<~RUBY
+      abort("valid input rejected") unless User.new(**VALID).valid?
+      {name: "", email: "", age: -1, note: ""}.each do |attribute, value|
+        abort("blank or negative \#{attribute} accepted") if User.new(**VALID, attribute => value).valid?
+      end
+      abort("email with a space accepted") if User.new(**VALID, email: "ann @example.com").valid?
+      abort("age over the limit accepted") if User.new(**VALID, age: 151).valid?
+      abort("lowercase name accepted") if User.new(**VALID, name: "ann").valid?
+      abort("long note accepted") if User.new(**VALID, note: "too long").valid?
+      abort("check_note_length lost") unless User.new(**VALID).respond_to?(:check_note_length)
+      begin
+        User.new(**VALID, token: nil).valid?
+        abort("missing token accepted")
+      rescue ActiveRecord::StrictValidationFailed
+      end
+    RUBY
+
+    # Checks only that a valid input is accepted, so no removed validation is noticed
+    valid_only_check = requires + "abort('valid input rejected') unless User.new(**VALID).valid?\n"
+
+    with_inline_project(
+      "app/models/user.rb" => user_source,
+      "app/models/concerns/trackable.rb" => trackable_source,
+      "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\nend\n",
+      "app/models/age_limit.rb" => "class AgeLimit\n  def initialize(maximum:) = @maximum = maximum\n\n  def validate(record)\n    record.errors.add(:age, :too_large) if record.age > @maximum\n  end\nend\n",
+      "support/active_record/base.rb" => File.read(File.expand_path("fixtures/active_record/base.rb", __dir__)),
+      "support/active_support/concern.rb" => File.read(File.expand_path("fixtures/active_support/concern.rb", __dir__)),
+      "checks/detecting.rb" => detecting_check,
+      "checks/valid_only.rb" => valid_only_check
+    ) do |project_dir|
+      mut = lambda do |file_path, source, from, label|
+        assert_equal 1, source.scan(from).size, "Ambiguous fragment for #{label}"
+        expected_mutation(
+          file_path: file_path,
+          mutator: "rails_validation_removal",
+          expected_source: source.sub(from) { from[/\A */] + "\n" },
+          label: label
+        )
+      end
+      user = ->(from, label) { mut.call("app/models/user.rb", user_source, from, label) }
+
+      expected = [
+        user.call("  validates :name, presence: true\n", "validates removed"),
+        user.call("  validates! :token, presence: true\n", "validates! removed"),
+        user.call("  validates_presence_of :email\n", "validates_presence_of removed"),
+        user.call("  validate :check_age\n", "validate method removed"),
+        user.call("  validate { errors.add(:email, :format) if email.to_s.include?(\" \") }\n", "validate block removed"),
+        user.call("  validates_with AgeLimit, maximum: 150\n", "validates_with removed"),
+        user.call("  validates_each :name do |record, attribute, value|\n    record.errors.add(attribute, :lowercase) if value.to_s.match?(/\\A[a-z]/)\n  end\n", "validates_each removed"),
+        expected_mutation(
+          file_path: "app/models/user.rb",
+          mutator: "rails_validation_removal",
+          expected_source: user_source.sub("  validate def check_note_length\n") { "  def check_note_length\n" },
+          label: "validate def modifier removed"
+        ),
+        mut.call("app/models/concerns/trackable.rb", trackable_source, "    validates :note, presence: true\n", "concern included validates removed")
+      ]
+      # Only rails_validation_removal is active, so the comparison covers exactly its mutations
+      config_yaml = "disabled_mutators:\n" + (Rbymtnts::Mutators::DEFAULT_NAMES - ["rails_validation_removal"]).map { |name| "  - #{name}\n" }.join
+      ruby = "#{RbConfig.ruby} -Iapp/models:support"
+      target_paths = ["app/models/user.rb", "app/models/concerns/trackable.rb"]
+
+      detecting_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: expected,
+        test_command: "#{ruby} checks/detecting.rb",
+        target_paths: target_paths,
+        config_yaml: config_yaml
+      )
+      expected.each { |m| assert_equal "killed", detecting_report.status_for(m), "Unexpected status for #{m.label}" }
+      assert_equal 0, detecting_report.cli_exit_status
+
+      valid_only_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: expected,
+        test_command: "#{ruby} checks/valid_only.rb",
+        target_paths: target_paths,
+        config_yaml: config_yaml
+      )
+      expected.each { |m| assert_equal "survived", valid_only_report.status_for(m), "Unexpected status for #{m.label}" }
+      assert_equal 1, valid_only_report.cli_exit_status
+    end
+  end
+
   private
 
   def fixture_project(name)

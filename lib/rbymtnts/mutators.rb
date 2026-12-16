@@ -18,7 +18,8 @@ module Rbymtnts
       MixinRemoval::NAME => MixinRemoval,
       DeclarationRemoval::NAME => DeclarationRemoval,
       AttrAccessor::NAME => AttrAccessor,
-      StatementRemoval::NAME => StatementRemoval
+      StatementRemoval::NAME => StatementRemoval,
+      RailsValidationRemoval::NAME => RailsValidationRemoval
     }.freeze
 
     OPTIONAL_REGISTRY = {

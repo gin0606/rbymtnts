@@ -2477,6 +2477,177 @@ class TestE2ECLI < Minitest::Test
     end
   end
 
+  ACTIVE_RECORD_STUB_PATH = File.expand_path("fixtures/active_record/base.rb", __dir__)
+
+  def test_rails_validation_removal_config_directives_diff_mode_and_output_formats
+    with_clean_git_env do
+      Dir.mktmpdir do |dir|
+        init_git_repo(dir)
+
+        user_source = <<~RUBY
+          class User < ApplicationRecord
+            include Trackable
+            attr_accessor :name, :email, :note
+
+            validates :name, presence: true
+            validates_presence_of :email
+          end
+        RUBY
+        trackable_source = <<~RUBY
+          module Trackable
+            extend ActiveSupport::Concern
+
+            included do
+              validates :note, presence: true
+            end
+          end
+        RUBY
+        write_file(dir, "app/models/user.rb", user_source)
+        write_file(dir, "app/models/concerns/trackable.rb", trackable_source)
+        write_file(dir, "app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\nend\n")
+        # Not loaded by the test: its validation is only listed or ignored
+        write_file(dir, "app/models/legacy/audit.rb", "class Audit < ApplicationRecord\n  validates :reason, presence: true\nend\n")
+        # Same-name DSL outside a model: never mutated by rails_validation_removal
+        write_file(dir, "lib/rule.rb", "class Rule\n  def self.validates(*) = nil\n  validates :plain, presence: true\nend\n")
+        write_file(dir, "support/active_record/base.rb", File.read(ACTIVE_RECORD_STUB_PATH))
+        write_file(dir, "support/active_support/concern.rb", File.read(CONCERN_STUB_PATH))
+        write_file(dir, "test/user_test.rb", <<~RUBY)
+          require "minitest/autorun"
+          require "active_support/concern"
+          require "active_record/base"
+          require "application_record"
+          require "concerns/trackable"
+          require "user"
+
+          class UserTest < Minitest::Test
+            VALID = {name: "Ann", email: "ann@example.com", note: "n"}.freeze
+
+            def test_user
+              assert User.new(**VALID).valid?
+              refute User.new(**VALID, name: "").valid?
+              refute User.new(**VALID, note: "").valid?
+            end
+          end
+        RUBY
+        test_cmd = "#{RbConfig.ruby} -Iapp/models:support:test test/user_test.rb"
+        write_file(dir, ".rbymtnts.yml", <<~YAML)
+          test_command: "#{test_cmd}"
+          disabled_mutators:
+            - method_body
+            - boolean
+        YAML
+        run_git!(dir, "add", ".")
+        run_git!(dir, "commit", "-m", "initial")
+
+        # 1. Default config: validations in models and concern included blocks are generated
+        def_out, def_err, def_status = run_cli(["--list"], chdir: dir)
+        assert_equal 0, def_status.exitstatus, "stderr: #{def_err}"
+        [
+          "app/models/user.rb:5 [rails_validation_removal] validates :name, presence: true -> ",
+          "app/models/user.rb:6 [rails_validation_removal] validates_presence_of :email -> ",
+          "app/models/concerns/trackable.rb:5 [rails_validation_removal] validates :note, presence: true -> ",
+          "app/models/legacy/audit.rb:2 [rails_validation_removal] validates :reason, presence: true -> "
+        ].each { |line| assert_includes def_out, line }
+        refute_includes def_out, "lib/rule.rb"
+        # Generated: the 4 above + superclass_removal(3) + include Trackable(1) + attr_accessor(3) + extend ActiveSupport::Concern(1);
+        # ignored: boolean on the 3 `presence: true` in models and concerns and the one in lib/rule.rb
+        assert_includes def_out, "Total: 12 mutations (ignored: 4)"
+
+        # 2. disabled_mutators drops it and counts its candidates as ignored
+        write_file(dir, ".rbymtnts.yml", <<~YAML)
+          test_command: "#{test_cmd}"
+          disabled_mutators:
+            - method_body
+            - boolean
+            - rails_validation_removal
+        YAML
+        dis_out, dis_err, dis_status = run_cli(["--list"], chdir: dir)
+        assert_equal 0, dis_status.exitstatus, "stderr: #{dis_err}"
+        refute_includes dis_out, "[rails_validation_removal]"
+        assert_includes dis_out, "Total: 8 mutations (ignored: 8)"
+
+        # 3. enabled_mutators and a path ignore rule: text and JSON list
+        write_file(dir, ".rbymtnts.yml", <<~YAML)
+          test_command: "#{test_cmd}"
+          enabled_mutators:
+            - rails_validation_removal
+          disabled_mutators:
+            - method_body
+            - boolean
+          ignore:
+            - path: app/models/legacy
+              mutators:
+                - rails_validation_removal
+                - superclass_removal
+        YAML
+        list_out, list_err, list_status = run_cli(["--list"], chdir: dir)
+        assert_equal 0, list_status.exitstatus, "stderr: #{list_err}"
+        assert_equal "", list_err
+        refute_includes list_out, "app/models/legacy"
+        # Ignored: boolean(4) + rails_validation_removal and superclass_removal in app/models/legacy(2)
+        assert_includes list_out, "Total: 10 mutations (ignored: 6)"
+
+        json_out, json_err, json_status = run_cli(["--list", "--format", "json"], chdir: dir)
+        assert_equal 0, json_status.exitstatus, "stderr: #{json_err}"
+        list_json = JSON.parse(json_out)
+        assert_equal(
+          [
+            ["app/models/concerns/trackable.rb", 5, nil, ["    "]],
+            ["app/models/user.rb", 5, nil, ["  "]],
+            ["app/models/user.rb", 6, nil, ["  "]]
+          ],
+          list_json["mutations"].select { |m| m["mutator"] == "rails_validation_removal" }
+            .map { |m| [m["file_path"], m["start_line"], m["method_scope"], m["after_lines"]] }
+        )
+        assert_equal 10, list_json["mutations"].size
+        assert_equal 6, list_json["ignored"]
+
+        # 4. Run (text): only the untested email validation survives
+        run_out, run_err, run_status = run_cli([], chdir: dir)
+        assert_equal 1, run_status.exitstatus, "stderr: #{run_err}\nstdout: #{run_out}"
+        assert_progress_only_stderr(run_err, expected_total: 10, workers: 1)
+        assert_includes run_out, "SURVIVED [rails_validation_removal] app/models/user.rb:6"
+        assert_includes run_out, "Summary: total=10 killed=9 survived=1 timeout=0 ignored=6 score=90.00%"
+
+        # 5. Branch change with an inline directive, and an uncommitted change in the concern
+        run_git!(dir, "checkout", "-b", "feature")
+        branch_source = user_source.sub("  validates_presence_of :email\n", <<~RUBY.gsub(/^/, "  "))
+          validates_presence_of :email
+          validates! :email, presence: true # rbymtnts:disable rails_validation_removal -- checked by request specs
+          validates_each :note do |record, attribute, value|
+            record.errors.add(attribute, :too_long) if value.to_s.size > 3
+          end
+        RUBY
+        write_file(dir, "app/models/user.rb", branch_source)
+        run_git!(dir, "add", "app/models/user.rb")
+        run_git!(dir, "commit", "-m", "add branch lines")
+
+        write_file(dir, "app/models/concerns/trackable.rb", trackable_source.sub("    validates :note, presence: true\n", "    validates :note, presence: true\n    validates :email, presence: true\n"))
+
+        # --uncommitted --list extracts only the new included line 6
+        unc_out, unc_err, unc_status = run_cli(["--uncommitted", "--list"], chdir: dir)
+        assert_equal 0, unc_status.exitstatus, "stderr: #{unc_err}"
+        assert_includes unc_out, "app/models/concerns/trackable.rb:6 [rails_validation_removal] validates :email, presence: true -> "
+        assert_includes unc_out, "Total: 1 mutations (ignored: 1)"
+
+        # --base main --format json runs the branch and uncommitted lines; the inline-disabled validates! is ignored
+        base_out, base_err, base_status = run_cli(["--base", "main", "--format", "json"], chdir: dir)
+        assert_equal 1, base_status.exitstatus, "stderr: #{base_err}\nstdout: #{base_out}"
+        parsed = JSON.parse(base_out)
+        assert_equal(
+          [
+            ["app/models/concerns/trackable.rb", 6, "validates :email, presence: true", "survived"],
+            ["app/models/user.rb", 8, "validates_each :note do |record, attribute, value|", "survived"]
+          ],
+          parsed["mutations"].select { |m| m["mutator"] == "rails_validation_removal" }
+            .map { |m| [m["file_path"], m["start_line"], m["original"].lines.first.chomp, m["status"]] }
+        )
+        # Ignored: the inline-disabled validates!(1) + boolean on the new `presence: true` lines(2)
+        assert_equal 3, parsed.dig("summary", "ignored")
+      end
+    end
+  end
+
   private
 
   def run_cli(args, chdir:, env: {})

@@ -25,6 +25,19 @@ module Rbymtnts
         node.is_a?(Prism::ClassNode) && CONTROLLER_SUPERCLASSES.any? { |path| constant_path?(node.superclass, path) }
       end
 
+      # Returns the statements written directly in a model class body and directly inside the
+      # `included` blocks of a concern. The classes that include the concern are not looked up.
+      def model_declaration_statements(node)
+        case node
+        when Prism::ClassNode
+          rails_model_class?(node) ? extract_body_statements(node.body) : []
+        when Prism::ModuleNode
+          concern_block_calls(node).select { |call| call.name == :included }.flat_map { |call| block_statements(call) }
+        else
+          []
+        end
+      end
+
       # Returns the `included do ... end` and `class_methods do ... end` calls written directly in
       # a module body after `extend ActiveSupport::Concern`, in source order.
       def concern_block_calls(node)
