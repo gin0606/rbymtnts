@@ -30,7 +30,9 @@ module Rbymtnts
       AliasSwap::NAME => AliasSwap,
       CardinalitySwap::NAME => CardinalitySwap,
       VisibilityRemoval::NAME => VisibilityRemoval,
-      RailsPersistence::NAME => RailsPersistence
+      RailsPersistence::NAME => RailsPersistence,
+      ArgumentRemoval::NAME => ArgumentRemoval,
+      ArgumentSwap::NAME => ArgumentSwap
     }.freeze
 
     REGISTRY = DEFAULT_REGISTRY.merge(OPTIONAL_REGISTRY).freeze

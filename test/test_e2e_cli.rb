@@ -3306,6 +3306,148 @@ class TestE2ECLI < Minitest::Test
     end
   end
 
+  def test_argument_mutators_config_directives_diff_mode_and_unselected_by_default
+    with_clean_git_env do
+      Dir.mktmpdir do |dir|
+        init_git_repo(dir)
+
+        mailer_source = <<~RUBY
+          module Mailer
+            def self.compose(to, subject = "none", body: "") = [to, subject, body]
+
+            def self.welcome(name)
+              compose(name, "Welcome", body: "Hi")
+            end
+          end
+        RUBY
+        write_file(dir, "lib/mailer.rb", mailer_source)
+        write_file(dir, "lib/legacy/notice.rb", <<~RUBY)
+          module Notice
+            def self.call(to, subject) = Mailer.compose(to, subject)
+          end
+        RUBY
+        write_file(dir, "test/mailer_test.rb", <<~RUBY)
+          require "minitest/autorun"
+          require "mailer"
+          require "legacy/notice"
+
+          class MailerTest < Minitest::Test
+            def test_welcome_addresses_the_recipient
+              to, subject, = Mailer.welcome("ann")
+              assert_equal ["ann", "Welcome"], [to, subject]
+            end
+
+            def test_notice_passes_recipient_and_subject
+              assert_equal ["bob", "Hey", ""], Notice.call("bob", "Hey")
+            end
+          end
+        RUBY
+        test_cmd = "#{RbConfig.ruby} -Ilib test/mailer_test.rb"
+        write_file(dir, ".rbymtnts.yml", <<~YAML)
+          test_command: "#{test_cmd}"
+          disabled_mutators:
+            - method_body
+            - string_literal
+        YAML
+        run_git!(dir, "add", ".")
+        run_git!(dir, "commit", "-m", "initial")
+
+        # 1. Default config: neither argument mutator is generated nor counted in ignored
+        # (ignored: method_body for the 3 defs + string_literal for "none", "Welcome" and "Hi")
+        def_out, def_err, def_status = run_cli(["--list"], chdir: dir)
+        assert_equal 0, def_status.exitstatus, "stderr: #{def_err}"
+        refute_includes def_out, "[argument_"
+        assert_includes def_out, "Total: 0 mutations (ignored: 6)"
+
+        # 2. enabled_mutators + path ignore rule for one of them: text and JSON list
+        write_file(dir, ".rbymtnts.yml", <<~YAML)
+          test_command: "#{test_cmd}"
+          enabled_mutators:
+            - argument_removal
+            - argument_swap
+          disabled_mutators:
+            - method_body
+            - string_literal
+          ignore:
+            - path: lib/legacy
+              mutators:
+                - argument_swap
+        YAML
+        list_out, list_err, list_status = run_cli(["--list"], chdir: dir)
+        assert_equal 0, list_status.exitstatus, "stderr: #{list_err}"
+        assert_equal "", list_err
+        assert_includes list_out, "lib/mailer.rb:5 [argument_removal] name, -> "
+        assert_includes list_out, "lib/mailer.rb:5 [argument_swap] name, \"Welcome\" -> \"Welcome\", name"
+        assert_includes list_out, "lib/legacy/notice.rb:2 [argument_removal] to, -> "
+        refute_includes list_out, "lib/legacy/notice.rb:2 [argument_swap]"
+        # Ignored: the 6 default candidates + argument_swap in lib/legacy(1) = 7
+        assert_includes list_out, "Total: 6 mutations (ignored: 7)"
+
+        json_out, json_err, json_status = run_cli(["--list", "--format", "json"], chdir: dir)
+        assert_equal 0, json_status.exitstatus, "stderr: #{json_err}"
+        list_json = JSON.parse(json_out)
+        assert_equal(
+          [
+            [2, "argument_removal", "Notice.call", ["  def self.call(to, subject) = Mailer.compose(subject)"]],
+            [2, "argument_removal", "Notice.call", ["  def self.call(to, subject) = Mailer.compose(to)"]],
+            [5, "argument_removal", "Mailer.welcome", ["    compose(\"Welcome\", body: \"Hi\")"]],
+            [5, "argument_removal", "Mailer.welcome", ["    compose(name, body: \"Hi\")"]],
+            [5, "argument_removal", "Mailer.welcome", ["    compose(name, \"Welcome\")"]],
+            [5, "argument_swap", "Mailer.welcome", ["    compose(\"Welcome\", name, body: \"Hi\")"]]
+          ].sort,
+          list_json["mutations"].map { |m| [m["start_line"], m["mutator"], m["method_scope"], m["after_lines"]] }.sort
+        )
+        assert_equal 7, list_json["ignored"]
+
+        # 3. Run (text): the tests check the recipient and subject of welcome, so dropping its body survives
+        run_out, run_err, run_status = run_cli([], chdir: dir)
+        assert_equal 1, run_status.exitstatus, "stderr: #{run_err}\nstdout: #{run_out}"
+        assert_progress_only_stderr(run_err, expected_total: 6, workers: 1)
+        assert_includes run_out, "SURVIVED [argument_removal] lib/mailer.rb:5"
+        assert_includes run_out, "    compose(name, \"Welcome\")"
+        assert_includes run_out, "Summary: total=6 killed=5 survived=1 timeout=0 ignored=7 score=83.33%"
+
+        # 4. Branch change with an inline directive, and an uncommitted change
+        run_git!(dir, "checkout", "-b", "feature")
+        branch_source = mailer_source.sub(
+          /^end\n\z/,
+          "  def self.remind(name) = compose(name, \"Reminder\") # rbymtnts:disable argument_swap -- order is checked by the caller\nend\n"
+        )
+        write_file(dir, "lib/mailer.rb", branch_source)
+        run_git!(dir, "add", ".rbymtnts.yml", "lib/mailer.rb")
+        run_git!(dir, "commit", "-m", "add branch lines")
+
+        write_file(dir, "lib/mailer.rb", branch_source.sub(/^end\n\z/, "  def self.farewell(name) = compose(name, \"Bye\")\nend\n"))
+
+        # --uncommitted --list extracts only the new line 8
+        unc_out, unc_err, unc_status = run_cli(["--uncommitted", "--list"], chdir: dir)
+        assert_equal 0, unc_status.exitstatus, "stderr: #{unc_err}"
+        assert_includes unc_out, "lib/mailer.rb:8 [argument_removal] name, -> "
+        assert_includes unc_out, "lib/mailer.rb:8 [argument_removal] , \"Bye\" -> "
+        assert_includes unc_out, "lib/mailer.rb:8 [argument_swap] name, \"Bye\" -> \"Bye\", name"
+        # Ignored: method_body for farewell + string_literal for "Bye"
+        assert_includes unc_out, "Total: 3 mutations (ignored: 2)"
+
+        # --base main --format json runs lines 7-8; the inline-disabled swap on line 7 is ignored
+        base_out, base_err, base_status = run_cli(["--base", "main", "--format", "json"], chdir: dir)
+        assert_equal 1, base_status.exitstatus, "stderr: #{base_err}\nstdout: #{base_out}"
+        parsed = JSON.parse(base_out)
+        assert_equal(
+          [
+            [7, "argument_removal", "name, ", "survived"],
+            [7, "argument_removal", ", \"Reminder\"", "survived"],
+            [8, "argument_removal", "name, ", "survived"],
+            [8, "argument_removal", ", \"Bye\"", "survived"],
+            [8, "argument_swap", "name, \"Bye\"", "survived"]
+          ],
+          parsed["mutations"].map { |m| [m["start_line"], m["mutator"], m["original"], m["status"]] }
+        )
+        # Ignored: argument_swap inline(1) + method_body(2) + string_literal(2) = 5
+        assert_equal 5, parsed.dig("summary", "ignored")
+      end
+    end
+  end
+
   private
 
   def run_cli(args, chdir:, env: {})

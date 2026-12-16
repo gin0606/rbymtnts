@@ -3872,7 +3872,7 @@ class TestMutators < Minitest::Test
 
   def test_visibility_removal_is_optional_and_selectable
     refute_includes Rbymtnts::Generator.default_mutators.map(&:name), "visibility_removal"
-    assert_equal %w[alias_swap cardinality_swap visibility_removal rails_persistence], Rbymtnts::Mutators::OPTIONAL_NAMES
+    assert_equal %w[alias_swap cardinality_swap visibility_removal rails_persistence argument_removal argument_swap], Rbymtnts::Mutators::OPTIONAL_NAMES
     assert_equal %w[visibility_removal], Rbymtnts::Mutators.build(%w[visibility_removal]).map(&:name)
 
     source = "class Account\n  private\n  def pin; end\nend\n"
@@ -6218,7 +6218,652 @@ class TestMutators < Minitest::Test
     )
   end
 
+  def test_argument_removal_and_argument_swap_are_optional_and_selectable
+    default_names = Rbymtnts::Generator.default_mutators.map(&:name)
+    refute_includes default_names, "argument_removal"
+    refute_includes default_names, "argument_swap"
+    assert_equal %w[argument_removal argument_swap], Rbymtnts::Mutators.build(%w[argument_removal argument_swap]).map(&:name)
+
+    source = "def call(a, b) = send_mail(a, b)\n"
+    assert_empty Rbymtnts::Generator.new.generate("lib/a.rb", source).select { |m| m.mutator.start_with?("argument_") }
+    assert_equal [["argument_removal", "a, "], ["argument_removal", ", b"]],
+      Rbymtnts::Generator.for_mutators(["argument_removal"]).generate("lib/a.rb", source).map { |m| [m.mutator, m.original] }
+    assert_equal [["argument_swap", "a, b", "b, a"]],
+      Rbymtnts::Generator.for_mutators(["argument_swap"]).generate("lib/a.rb", source).map { |m| [m.mutator, m.original, m.replacement] }
+  end
+
+  def test_argument_removal_removes_each_positional_and_keyword_argument_one_at_a_time
+    source = <<~RUBY
+      class Runner
+        def run(a, b, c, r, o, blk)
+          one(a)
+          two(a, b)
+          three a, b, c
+          keywords(a, k: b, "s" => c)
+          shorthand(a, b:)
+          hash_argument({k: a}, b)
+          obj&.safe(a, b)
+          obj::colon a, b
+          with_block(a, b) { |x| x }
+          command_block a, b do |x| x end
+          command_shorthand a, b:, k: c
+          splats(a, *r, b, **o, &blk)
+          forward_block a, &blk
+          trailing(a, b,)
+          sole_trailing(a,)
+          multi(
+            a, # first
+            b,
+            c
+          )
+          command a, # first
+            b
+          yield a, b
+          yield(a)
+          obj.(a, b)
+          Integer a
+          multiline([
+            a
+          ], b)
+          spaced(a , b)
+          continued a \\
+            , b
+          valid?(a, b)
+          save!(a, b)
+          raise ArgumentError,
+            "too deep" if a
+          command_block a,
+            b do |x| x end
+          yield(
+            a,
+            b
+          )
+          yield(a,
+                b)
+          endless 1..,
+            b
+          keyword_endless k: 1..,
+            j: b
+          fail ArgumentError,
+            "glued"if a
+          glued a, b if c
+          glued a, "m"if c
+        end
+
+        def initialize(a, b, &blk)
+          super(a)
+          super a, b
+          super(a, &blk)
+          super(a) { |x| x }
+        end
+
+        def anonymous(a, *, **)
+          splat_first *, a
+          double_splat_first **, k: a
+          a
+        end
+
+        def relay(a, ...) = target(a, ...)
+      end
+    RUBY
+
+    mutations = Rbymtnts::Generator.for_mutators(["argument_removal"]).generate("lib/runner.rb", source)
+    expected = [
+      ["one(a)", "one()"],
+      ["two(a, b)", "two(b)"],
+      ["two(a, b)", "two(a)"],
+      ["three a, b, c", "three(b, c)"],
+      ["three a, b, c", "three a, c"],
+      ["three a, b, c", "three a, b"],
+      ["keywords(a, k: b,", "keywords(k: b,"],
+      ["k: b, \"s\"", "\"s\""],
+      [", \"s\" => c)", ")"],
+      ["shorthand(a, b:)", "shorthand(b:)"],
+      ["shorthand(a, b:)", "shorthand(a)"],
+      ["hash_argument({k: a}, b)", "hash_argument(b)"],
+      ["hash_argument({k: a}, b)", "hash_argument({k: a})"],
+      ["obj&.safe(a, b)", "obj&.safe(b)"],
+      ["obj&.safe(a, b)", "obj&.safe(a)"],
+      ["obj::colon a, b", "obj::colon(b)"],
+      ["obj::colon a, b", "obj::colon a"],
+      ["with_block(a, b) {", "with_block(b) {"],
+      ["with_block(a, b) {", "with_block(a) {"],
+      ["command_block a, b do", "command_block(b) do"],
+      ["command_block a, b do", "command_block a do"],
+      ["command_shorthand a, b:, k: c", "command_shorthand(b:, k: c)"],
+      ["command_shorthand a, b:, k: c", "command_shorthand a, k: c"],
+      # Left last without parentheses, `b:` would take the next line as its value
+      ["command_shorthand a, b:, k: c", "command_shorthand(a, b:)"],
+      ["splats(a, *r,", "splats(*r,"],
+      ["*r, b, **o", "*r, **o"],
+      ["forward_block a, &blk", "forward_block(&blk)"],
+      ["trailing(a, b,)", "trailing(b,)"],
+      ["trailing(a, b,)", "trailing(a,)"],
+      ["sole_trailing(a,)", "sole_trailing()"],
+      ["    a, # first\n", "    # first\n"],
+      ["    b,\n      c\n", "    \n      c\n"],
+      ["      c\n    )", "      \n    )"],
+      ["command a, # first\n      b\n", "command(# first\n      b)\n"],
+      ["command a, # first\n      b\n", "command a # first\n      \n"],
+      ["yield a, b", "yield(b)"],
+      ["yield a, b", "yield a"],
+      ["yield(a)", "yield()"],
+      ["obj.(a, b)", "obj.(b)"],
+      ["obj.(a, b)", "obj.(a)"],
+      ["Integer a", "Integer()"],
+      # A multi-line argument goes as a whole
+      ["multiline([\n      a\n    ], b)", "multiline(b)"],
+      ["multiline([\n      a\n    ], b)", "multiline([\n      a\n    ])"],
+      ["spaced(a , b)", "spaced(b)"],
+      ["spaced(a , b)", "spaced(a)"],
+      ["continued a \\\n      , b\n", "continued(b)\n"],
+      ["continued a \\\n      , b\n", "continued a \\\n       \n"],
+      # Calls whose names end in `?` or `!`
+      ["valid?(a, b)", "valid?(b)"],
+      ["valid?(a, b)", "valid?(a)"],
+      ["save!(a, b)", "save!(b)"],
+      ["save!(a, b)", "save!(a)"],
+      # When code follows the last argument on its line, the line joins the previous argument's line
+      ["raise ArgumentError,\n      \"too deep\"", "raise(\n      \"too deep\")"],
+      ["raise ArgumentError,\n      \"too deep\" if a", "raise ArgumentError if a"],
+      ["command_block a,\n      b do", "command_block(\n      b) do"],
+      ["command_block a,\n      b do", "command_block a do"],
+      # `yield` takes no trailing comma
+      ["yield(\n      a,\n", "yield(\n      \n"],
+      ["yield(\n      a,\n      b\n", "yield(\n      a\n      \n"],
+      ["yield(a,\n          b)", "yield(\n          b)"],
+      ["yield(a,\n          b)", "yield(a)"],
+      # An endless range left last without parentheses would take the next line as its end
+      ["endless 1..,\n      b", "endless(\n      b)"],
+      ["endless 1..,\n      b", "endless(1..\n      )"],
+      ["keyword_endless k: 1..,\n      j: b", "keyword_endless(\n      j: b)"],
+      ["keyword_endless k: 1..,\n      j: b", "keyword_endless(k: 1..\n      )"],
+      # Code right after the removed argument does not join the previous argument
+      ["fail ArgumentError,\n      \"glued\"if a", "fail(\n      \"glued\")if a"],
+      ["fail ArgumentError,\n      \"glued\"if a", "fail ArgumentError if a"],
+      ["glued a, b if c", "glued(b) if c"],
+      ["glued a, b if c", "glued a if c"],
+      ["glued a, \"m\"if c", "glued(\"m\")if c"],
+      ["glued a, \"m\"if c", "glued a if c"],
+      ["super(a)\n", "super()\n"],
+      ["super a, b", "super(b)"],
+      ["super a, b", "super a"],
+      ["super(a, &blk)", "super(&blk)"],
+      ["super(a) { |x| x }", "super() { |x| x }"],
+      # An anonymous splat left last without parentheses would take the next line as its operand
+      ["splat_first *, a", "splat_first(*)"],
+      ["double_splat_first **, k: a", "double_splat_first(**)"],
+      # Other arguments of a call forwarding `...`
+      ["target(a, ...)", "target(...)"]
+    ]
+    assert_equal expected.map { |from, to| replace_once(source, from, to) }, mutations.map { |m| m.apply(source) }
+
+    # Each mutation parses into the same calls, except that one call (still a call, `super` with
+    # explicit arguments, or `yield`) has lost exactly one argument and keeps its other arguments
+    # and block
+    original_calls = argument_calls(source)
+    mutations.each do |mutation|
+      before, after = changed_argument_call(original_calls, mutation, source)
+      removed = before[:arguments].each_index.select { |index| before[:arguments].dup.tap { |list| list.delete_at(index) } == after[:arguments] }
+      refute_empty removed, "Expected #{after[:arguments].inspect} to be #{before[:arguments].inspect} without one argument"
+    end
+  end
+
+  def test_argument_swap_swaps_each_pair_of_positional_arguments_once
+    source = <<~RUBY
+      class Runner
+        def run(a, b, c, d, r, o, blk)
+          two(a, b)
+          four(a, b, c, d)
+          three a, b, c
+          keywords(a, b, k: c, j: d)
+          same(a, a, b)
+          same_command a, a, b
+          hash_argument({k: a}, b)
+          obj&.safe(a, b)
+          with_block(a, b) { |x| x }
+          command_block a, b do |x| x end
+          splats(a, *r, b, **o, &blk)
+          multi(
+            a, # first
+            b
+          )
+          command a, # first
+            b
+          yield a, b
+          obj.(a, b)
+          one(a, k: b)
+          valid?(a, b)
+          save!(a, b)
+        end
+
+        def initialize(a, b)
+          super(a, b)
+          super a, b
+        end
+
+        def relay(a, b, ...) = target(a, b, ...)
+      end
+    RUBY
+
+    mutations = Rbymtnts::Generator.for_mutators(["argument_swap"]).generate("lib/runner.rb", source)
+    expected = [
+      ["two(a, b)", "two(b, a)"],
+      ["four(a, b, c, d)", "four(b, a, c, d)"],
+      ["four(a, b, c, d)", "four(c, b, a, d)"],
+      ["four(a, b, c, d)", "four(d, b, c, a)"],
+      ["four(a, b, c, d)", "four(a, c, b, d)"],
+      ["four(a, b, c, d)", "four(a, d, c, b)"],
+      ["four(a, b, c, d)", "four(a, b, d, c)"],
+      ["three a, b, c", "three(b, a, c)"],
+      ["three a, b, c", "three(c, b, a)"],
+      ["three a, b, c", "three a, c, b"],
+      ["keywords(a, b,", "keywords(b, a,"],
+      ["same(a, a, b)", "same(b, a, a)"],
+      ["same(a, a, b)", "same(a, b, a)"],
+      ["same_command a, a, b", "same_command(b, a, a)"],
+      ["same_command a, a, b", "same_command a, b, a"],
+      ["hash_argument({k: a}, b)", "hash_argument(b, {k: a})"],
+      ["obj&.safe(a, b)", "obj&.safe(b, a)"],
+      ["with_block(a, b) {", "with_block(b, a) {"],
+      ["command_block a, b do", "command_block(b, a) do"],
+      ["splats(a, *r, b, **o", "splats(b, *r, a, **o"],
+      ["    a, # first\n      b\n", "    b, # first\n      a\n"],
+      ["command a, # first\n      b\n", "command(b, # first\n      a)\n"],
+      ["yield a, b", "yield(b, a)"],
+      ["obj.(a, b)", "obj.(b, a)"],
+      ["valid?(a, b)", "valid?(b, a)"],
+      ["save!(a, b)", "save!(b, a)"],
+      ["super(a, b)", "super(b, a)"],
+      ["super a, b", "super(b, a)"],
+      ["target(a, b, ...)", "target(b, a, ...)"]
+    ]
+    assert_equal expected.map { |from, to| replace_once(source, from, to) }, mutations.map { |m| m.apply(source) }
+
+    # Each mutation parses into the same calls, except that two positional arguments of one call have
+    # traded places; keyword arguments, splats, block arguments and blocks stay where they were
+    original_calls = argument_calls(source)
+    mutations.each do |mutation|
+      before, after = changed_argument_call(original_calls, mutation, source)
+      moved = before[:arguments].each_index.reject { |index| before[:arguments][index] == after[:arguments][index] }
+      assert_equal 2, moved.size
+      assert_equal before[:arguments].values_at(*moved.reverse), after[:arguments].values_at(*moved)
+      moved.each { |index| refute_match(/\A(?:\*|&|\w+:|"s" =>|\.\.\.)/, before[:arguments][index]) }
+    end
+  end
+
+  def test_argument_mutators_keep_calls_calling_the_method_with_the_remaining_arguments
+    source = <<~RUBY
+      class Base
+        def base = @base
+        def initialize(*args) = (@base = args)
+      end
+
+      class Child < Base
+        def calls = (@calls ||= [])
+        def record(*args) = (calls << args)
+
+        def initialize(record = :local, x = 1, y = 2)
+          super x
+          record x
+          record x, *[y]
+          record x, -y
+          record x, [y]
+          record x, y
+        end
+      end
+    RUBY
+
+    run = lambda do |code|
+      namespace = Module.new
+      namespace.module_eval(code)
+      child = namespace::Child.new
+      [child.base, child.calls]
+    end
+    original = [[1], [[1], [1, 2], [1, -2], [1, [2]], [1, 2]]]
+    assert_equal original, run.call(source)
+
+    # Without parentheses, `super` would pass the method's own arguments, a bare `record` would read the
+    # local variable, and `record *[y]`, `record -y` and `record [y]` would apply operators to it
+    removals = Rbymtnts::Generator.for_mutators(["argument_removal"]).generate("lib/child.rb", source)
+    assert_equal(
+      [
+        ["super x", "super()", [[], original[1]]],
+        ["record x\n", "record()\n", [[1], [[], [1, 2], [1, -2], [1, [2]], [1, 2]]]],
+        ["record x, *[y]", "record(*[y])", [[1], [[1], [2], [1, -2], [1, [2]], [1, 2]]]],
+        ["record x, -y", "record(-y)", [[1], [[1], [1, 2], [-2], [1, [2]], [1, 2]]]],
+        ["record x, -y", "record x", [[1], [[1], [1, 2], [1], [1, [2]], [1, 2]]]],
+        ["record x, [y]", "record([y])", [[1], [[1], [1, 2], [1, -2], [[2]], [1, 2]]]],
+        ["record x, [y]", "record x", [[1], [[1], [1, 2], [1, -2], [1], [1, 2]]]],
+        ["record x, y", "record(y)", [[1], [[1], [1, 2], [1, -2], [1, [2]], [2]]]],
+        ["record x, y", "record x", [[1], [[1], [1, 2], [1, -2], [1, [2]], [1]]]]
+      ].map { |from, to, result| [replace_once(source, from, to), result] },
+      removals.map { |m| [m.apply(source), run.call(m.apply(source))] }
+    )
+
+    swaps = Rbymtnts::Generator.for_mutators(["argument_swap"]).generate("lib/child.rb", source)
+    assert_equal(
+      [
+        ["record x, -y", "record(-y, x)", [[1], [[1], [1, 2], [-2, 1], [1, [2]], [1, 2]]]],
+        ["record x, [y]", "record([y], x)", [[1], [[1], [1, 2], [1, -2], [[2], 1], [1, 2]]]],
+        ["record x, y", "record(y, x)", [[1], [[1], [1, 2], [1, -2], [1, [2]], [2, 1]]]]
+      ].map { |from, to, result| [replace_once(source, from, to), result] },
+      swaps.map { |m| [m.apply(source), run.call(m.apply(source))] }
+    )
+  end
+
+  def test_argument_mutators_exclude_operators_setters_index_access_and_special_arguments
+    source = <<~RUBY
+      def run(a, b, h, blk, *, **, &)
+        a + b
+        a.+(b)
+        a == b
+        a =~ b
+        !a
+        not(a)
+        -a
+        a << b
+        a.b = 1
+        a&.b = 1
+        a.b += 1
+        a[1, 2]
+        a[1, 2] = 3
+        a.[](1, 2)
+        only_splat(*a)
+        only_double_splat(**h)
+        only_block_argument(&blk)
+        anonymous(*, **, &)
+        no_arguments()
+        no_arguments
+        yield
+        super
+        super()
+        super(&blk)
+        [a, b]
+        { a => b }
+        defined?(a)
+      end
+
+      def forward(...) = target(...)
+    RUBY
+
+    mutations = Rbymtnts::Generator.for_mutators(%w[argument_removal argument_swap]).generate("lib/run.rb", source)
+    assert_empty mutations.map { |m| [m.start_line, m.mutator, m.original] }
+  end
+
+  def test_argument_mutators_skip_heredocs_local_definitions_and_implicit_block_parameters
+    source = <<~RUBY
+      def run(a, b, s)
+        heredoc(<<~TEXT, a)
+          body, with a comma
+        TEXT
+        local(x = a, b)
+        x
+        capture(/(?<word>\\w+)/ =~ s, word)
+        each_pair { pair(_1, _2) }
+        each_item { item(it, a) }
+        nested(proc { _1 }, proc { |y| z = y }, -> { it })
+        [b].each { assigned(s = _1, a) }
+        each_user { notify(it.email, it.name) }
+        each_pair { triple(_1, _2.upcase, _2) }
+        defined_after((y = a; def helper; end), b)
+        y
+        [b].each { listed([_1, def helper; end], a) }
+      end
+
+      bodies(def helper; local = 1; end, class Inner; local = 2; end)
+      more_bodies(module Mixin; local = 3; end, class << self; local = 4; end)
+      heads(def (owner = self).helper; end, class Child < (base = Object); end)
+      more_heads(module (namespace = Object)::Mixin; end, class << (target = Object.new); end)
+      superclass_after((z = 1; class Outer; end), 2)
+      z
+    RUBY
+
+    removals = Rbymtnts::Generator.for_mutators(["argument_removal"]).generate("lib/run.rb", source)
+    assert_equal(
+      [
+        # The heredoc keeps its body; only the argument after it is removed
+        ["heredoc(<<~TEXT, a)", "heredoc(<<~TEXT)"],
+        # `x = a` and the named capture define locals read later; `_1`, `_2` and `it` that no other
+        # argument reads are the block's parameters
+        ["local(x = a, b)", "local(x = a)"],
+        ["capture(/(?<word>\\w+)/ =~ s, word)", "capture(/(?<word>\\w+)/ =~ s)"],
+        ["item(it, a)", "item(it)"],
+        # Parameters and locals of blocks inside the argument belong to those blocks
+        ["nested(proc { _1 }, ", "nested("],
+        ["proc { |y| z = y }, ", ""],
+        [", -> { it })", ")"],
+        # `s` is a local of the method, defined before the block
+        ["assigned(s = _1, a)", "assigned(s = _1)"],
+        # Another argument reading the same implicit parameters keeps the block's parameters
+        ["notify(it.email, it.name)", "notify(it.name)"],
+        ["notify(it.email, it.name)", "notify(it.email)"],
+        ["triple(_1, _2.upcase, _2)", "triple(_1, _2)"],
+        ["triple(_1, _2.upcase, _2)", "triple(_1, _2.upcase)"],
+        # A method or class definition in the same argument does not hide a local or `_1`
+        ["defined_after((y = a; def helper; end), b)", "defined_after((y = a; def helper; end))"],
+        ["listed([_1, def helper; end], a)", "listed([_1, def helper; end])"],
+        # Locals of method, class and module bodies are their own; receivers, superclasses, namespaces
+        # and `class << obj` targets are evaluated in the scope of the call
+        ["bodies(def helper; local = 1; end, ", "bodies("],
+        [", class Inner; local = 2; end)", ")"],
+        ["more_bodies(module Mixin; local = 3; end, ", "more_bodies("],
+        [", class << self; local = 4; end)", ")"],
+        ["superclass_after((z = 1; class Outer; end), 2)", "superclass_after((z = 1; class Outer; end))"]
+      ].map { |from, to| replace_once(source, from, to) },
+      removals.map { |m| m.apply(source) }
+    )
+
+    swaps = Rbymtnts::Generator.for_mutators(["argument_swap"]).generate("lib/run.rb", source)
+    assert_equal(
+      [
+        ["pair(_1, _2)", "pair(_2, _1)"],
+        ["item(it, a)", "item(a, it)"],
+        ["nested(proc { _1 }, proc { |y| z = y },", "nested(proc { |y| z = y }, proc { _1 },"],
+        ["nested(proc { _1 }, proc { |y| z = y }, -> { it })", "nested(-> { it }, proc { |y| z = y }, proc { _1 })"],
+        ["proc { |y| z = y }, -> { it }", "-> { it }, proc { |y| z = y }"],
+        ["assigned(s = _1, a)", "assigned(a, s = _1)"],
+        ["notify(it.email, it.name)", "notify(it.name, it.email)"],
+        ["triple(_1, _2.upcase, _2)", "triple(_2.upcase, _1, _2)"],
+        ["triple(_1, _2.upcase, _2)", "triple(_2, _2.upcase, _1)"],
+        ["triple(_1, _2.upcase, _2)", "triple(_1, _2, _2.upcase)"],
+        ["listed([_1, def helper; end], a)", "listed(a, [_1, def helper; end])"],
+        ["def helper; local = 1; end, class Inner; local = 2; end", "class Inner; local = 2; end, def helper; local = 1; end"],
+        ["module Mixin; local = 3; end, class << self; local = 4; end", "class << self; local = 4; end, module Mixin; local = 3; end"]
+      ].map { |from, to| replace_once(source, from, to) },
+      swaps.map { |m| m.apply(source) }
+    )
+  end
+
+  def test_argument_mutators_keep_heredoc_bodies_of_other_arguments_in_place
+    source = <<~RUBY
+      def run(a, b)
+        log(<<~TEXT, wrap(a
+        , body line
+        TEXT
+        ))
+        call(<<~X, nest(1,
+        X
+        ), 2)
+        X
+        multi(a,
+      =begin
+        note
+      =end
+          b)
+        continued(<<~X, a \\
+        , x
+        X
+        , b)
+        command <<~X, a \\
+        , x
+        X
+        , b
+        raise_after <<~X,
+          body
+        X
+          a rescue b
+        same_line <<~X, a rescue b
+          body
+        X
+        digit_heredoc <<~1,
+          body
+        1
+          a if b
+        log <<~1
+          other
+        1
+        yield(<<~X,
+          body
+        X
+          a)
+        later(<<~X,
+          body
+        X
+          a,
+          b
+        )
+        errors << Error.new(
+          a,
+          b
+        )
+        list << build(a, {
+          k: b
+        })
+      end
+    RUBY
+
+    removals = Rbymtnts::Generator.for_mutators(["argument_removal"]).generate("lib/run.rb", source)
+    # Not removed: `a` of `wrap`, since the `, body line` below it lies in the heredoc body and is not
+    # its trailing comma, and the `wrap(...)` and `nest(...)` arguments that hold that body; removing
+    # `nest(...)` would make the stray `X` on the next line the terminator. Likewise the `, x` body lines
+    # after a line continuation are not the commas after `a` (or, without parentheses, before `b`). A
+    # comma before an embedded document is still found.
+    assert_equal(
+      [
+        ["  ), 2)\n", "  ))\n"],
+        ["nest(1,\n", "nest(\n"],
+        ["multi(a,\n", "multi(\n"],
+        ["multi(a,\n=begin\n  note\n=end\n    b)", "multi(a,\n=begin\n  note\n=end\n    )"],
+        ["  X\n  , b)\n", "  X\n  , )\n"],
+        # Without a trailing comma in `yield`, the comma after the heredoc opener goes and its body stays;
+        # `a` of `raise_after` is not removed: joining its line would cut the body out, and keeping the
+        # lines apart would turn `rescue b` into a rescue clause of the method; the same goes for
+        # `digit_heredoc`, whose heredoc identifier is a digit
+        ["same_line <<~X, a rescue b", "same_line <<~X rescue b"],
+        ["yield(<<~X,\n    body\n  X\n    a)", "yield(<<~X\n    body\n  X\n    )"],
+        # A heredoc opened on an earlier line of the call has its body above, and a shift (`<<`) opens
+        # no heredoc
+        ["X\n    a,\n", "X\n    \n"],
+        ["    a,\n    b\n  )\n  errors", "    a,\n    \n  )\n  errors"],
+        ["Error.new(\n    a,\n", "Error.new(\n    \n"],
+        ["    a,\n    b\n  )\n  list", "    a,\n    \n  )\n  list"],
+        ["build(a, {", "build({"],
+        ["build(a, {\n    k: b\n  })", "build(a)"]
+      ].map { |from, to| replace_once(source, from, to) },
+      removals.map { |m| m.apply(source) }
+    )
+
+    swaps = Rbymtnts::Generator.for_mutators(["argument_swap"]).generate("lib/run.rb", source)
+    assert_equal(
+      [
+        replace_once(source, "multi(a,\n=begin\n  note\n=end\n    b)", "multi(b,\n=begin\n  note\n=end\n    a)"),
+        replace_once(source, "continued(<<~X, a \\\n  , x\n  X\n  , b)", "continued(<<~X, b \\\n  , x\n  X\n  , a)"),
+        replace_once(source, "command <<~X, a \\\n  , x\n  X\n  , b\n", "command <<~X, b \\\n  , x\n  X\n  , a\n"),
+        replace_once(source, "X\n    a,\n    b\n", "X\n    b,\n    a\n"),
+        replace_once(source, "Error.new(\n    a,\n    b\n", "Error.new(\n    b,\n    a\n"),
+        replace_once(source, "build(a, {\n    k: b\n  })", "build({\n    k: b\n  }, a)")
+      ],
+      swaps.map { |m| m.apply(source) }
+    )
+  end
+
+  def test_argument_mutators_preserve_bom_crlf_comments_and_non_utf8_encodings
+    crlf_lines = [
+      "\xEF\xBB\xBFdef 実行(利用者, 件数)", "  通知 利用者, # 宛先", "    件数", "end"
+    ]
+    crlf_source = crlf_lines.map { |line| "#{line}\r\n" }.join.b
+    removals = Rbymtnts::Generator.for_mutators(["argument_removal"]).generate("lib/crlf.rb", crlf_source)
+    assert_equal(
+      [
+        replace_once(crlf_source, " 利用者, # 宛先\r\n    件数\r\n".b, "(# 宛先\r\n    件数)\r\n".b),
+        replace_once(crlf_source, ", # 宛先\r\n    件数\r\n".b, " # 宛先\r\n    \r\n".b)
+      ],
+      removals.map { |m| m.apply(crlf_source) }
+    )
+    assert_equal ["  通知 利用者, # 宛先", "    件数"], removals.fetch(0).before_lines
+    assert_equal ["  通知(# 宛先", "    件数)"], removals.fetch(0).after_lines
+    swaps = Rbymtnts::Generator.for_mutators(["argument_swap"]).generate("lib/crlf.rb", crlf_source)
+    assert_equal [replace_once(crlf_source, " 利用者, # 宛先\r\n    件数\r\n".b, "(件数, # 宛先\r\n    利用者)\r\n".b)],
+      swaps.map { |m| m.apply(crlf_source) }
+
+    generator = Rbymtnts::Generator.for_mutators(%w[argument_removal argument_swap])
+    euc_source = <<~RUBY.encode("EUC-JP")
+      # encoding: euc-jp
+      def 実行(利用者)
+        表示(利用者, "山田") # 表示
+      end
+    RUBY
+    euc_mutations = []
+    assert_silent { euc_mutations = generator.generate("lib/euc.rb", euc_source) }
+    assert_equal(
+      [
+        replace_once(euc_source.b, "表示(利用者, \"山田\")".encode("EUC-JP").b, "表示(\"山田\")".encode("EUC-JP").b),
+        replace_once(euc_source.b, "表示(利用者, \"山田\")".encode("EUC-JP").b, "表示(利用者)".encode("EUC-JP").b),
+        replace_once(euc_source.b, "表示(利用者, \"山田\")".encode("EUC-JP").b, "表示(\"山田\", 利用者)".encode("EUC-JP").b)
+      ],
+      euc_mutations.map { |m| m.apply(euc_source.b) }
+    )
+    assert_equal ["\"山田\", 利用者"], [euc_mutations.fetch(2).replacement]
+    assert_equal ["  表示(\"山田\", 利用者) # 表示"], euc_mutations.fetch(2).after_lines
+
+    # 表 and 示 end with the bytes of `\` and `ｦ` in Shift_JIS, and the name still counts as a method name
+    sjis_source = "# encoding: shift_jis\ndef 実行(利用者) = 表示 利用者, \"表\"\n".encode("Shift_JIS")
+    assert_equal(
+      [
+        sjis_source.sub(" 利用者, \"表\"".encode("Shift_JIS"), "(\"表\")".encode("Shift_JIS")).b,
+        sjis_source.sub(", \"表\"".encode("Shift_JIS"), "".encode("Shift_JIS")).b,
+        sjis_source.sub(" 利用者, \"表\"".encode("Shift_JIS"), "(\"表\", 利用者)".encode("Shift_JIS")).b
+      ],
+      generator.generate("lib/sjis.rb", sjis_source).map { |m| m.apply(sjis_source.b) }
+    )
+  end
+
   private
+
+  # The only call whose arguments the mutation changed, before and after; nothing else about it changes.
+  def changed_argument_call(original_calls, mutation, source)
+    changed = original_calls.zip(argument_calls(mutation.apply(source))).reject { |before, after| before == after }
+    assert_equal 1, changed.size, "Expected one changed call for #{mutation.original.inspect} on line #{mutation.start_line}"
+    before, after = changed.first
+    assert_equal before.except(:arguments), after.except(:arguments)
+    [before, after]
+  end
+
+  # Kind, receiver, name, arguments (keyword arguments one by one, then a block argument) and literal
+  # block of every call, `super` and `yield`, in source order.
+  def argument_calls(code)
+    parsed = Prism.parse(code, version: "current")
+    assert_predicate parsed, :success?, "Expected valid Ruby:\n#{code}"
+    calls = []
+    visit = lambda do |node|
+      case node
+      when Prism::CallNode, Prism::SuperNode, Prism::ForwardingSuperNode, Prism::YieldNode
+        block = node.block if node.respond_to?(:block)
+        arguments = (node.respond_to?(:arguments) && node.arguments&.arguments) || []
+        arguments = arguments.flat_map { |argument| argument.is_a?(Prism::KeywordHashNode) ? argument.elements : [argument] }
+        arguments += [block] if block.is_a?(Prism::BlockArgumentNode)
+        calls << {
+          kind: node.class.name, receiver: (node.receiver&.slice if node.respond_to?(:receiver)),
+          name: (node.name if node.respond_to?(:name)), arguments: arguments.map(&:slice),
+          block: (block.slice if block.is_a?(Prism::BlockNode))
+        }
+      end
+      node.compact_child_nodes.each(&visit)
+    end
+    visit.call(parsed.value)
+    calls
+  end
 
   # Receiver, call operator, name, arguments and block of every call whose name is a persistence name, in source order.
   def persistence_calls(code)

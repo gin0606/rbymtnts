@@ -568,7 +568,7 @@ class TestConfig < Minitest::Test
 
   def test_loads_disabled_mutators_and_ignore_rules_and_matches_and_conditions
     expected_default_mutators = %w[boolean conditional logical comparison arithmetic method_body method_call safe_navigation numeric_literal numeric_boundary string_literal string_interpolation heredoc superclass_removal mixin_removal declaration_removal attr_accessor statement_removal rails_validation_removal rails_callback_removal rails_scope_removal]
-    expected_optional_mutators = %w[alias_swap cardinality_swap visibility_removal rails_persistence]
+    expected_optional_mutators = %w[alias_swap cardinality_swap visibility_removal rails_persistence argument_removal argument_swap]
     expected_known_mutators = expected_default_mutators + expected_optional_mutators
     assert_equal expected_default_mutators, Rbymtnts::Mutators::DEFAULT_NAMES
     assert_equal expected_optional_mutators, Rbymtnts::Mutators::OPTIONAL_NAMES
@@ -1090,6 +1090,68 @@ class TestConfig < Minitest::Test
     end
   end
 
+  def test_argument_mutators_config_enable_disable_ignore_and_conflict
+    Dir.mktmpdir do |dir|
+      default_config = Rbymtnts::Config.load(root: dir, list: true)
+      refute_includes default_config.generator_mutators, "argument_removal"
+      refute_includes default_config.generator_mutators, "argument_swap"
+
+      # Each can be enabled on its own, and an ignore rule names one of them
+      %w[argument_removal argument_swap].each do |name|
+        other = (%w[argument_removal argument_swap] - [name]).first
+        File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+          test_command: ruby -e true
+          enabled_mutators:
+            - #{name}
+          ignore:
+            - path: lib/legacy/**/*.rb
+              mutators:
+                - #{name}
+        YAML
+        enabled_config = Rbymtnts::Config.load(root: dir)
+        assert_equal Rbymtnts::Mutators::DEFAULT_NAMES + [name], enabled_config.generator_mutators
+        assert enabled_config.ignored?(build_mutation(file_path: "lib/legacy/mailer.rb", mutator: name, method_scope: nil))
+        refute enabled_config.ignored?(build_mutation(file_path: "lib/legacy/mailer.rb", mutator: other, method_scope: nil))
+        refute enabled_config.ignored?(build_mutation(file_path: "lib/mailer.rb", mutator: name, method_scope: nil))
+      end
+
+      # Disabling the unselected optional mutators is allowed and keeps them out of generation
+      File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+        test_command: ruby -e true
+        disabled_mutators:
+          - argument_swap
+          - argument_removal
+      YAML
+      disabled_config = Rbymtnts::Config.load(root: dir)
+      assert_equal %w[argument_swap argument_removal], disabled_config.disabled_mutators
+      assert_equal Rbymtnts::Mutators::DEFAULT_NAMES, disabled_config.generator_mutators
+      assert disabled_config.ignored?(build_mutation(file_path: "lib/any.rb", mutator: "argument_removal", method_scope: nil))
+      assert disabled_config.ignored?(build_mutation(file_path: "lib/any.rb", mutator: "argument_swap", method_scope: nil))
+
+      # Enabling one and disabling the other selects only the enabled one
+      File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+        test_command: ruby -e true
+        enabled_mutators:
+          - argument_swap
+        disabled_mutators:
+          - argument_removal
+      YAML
+      assert_equal Rbymtnts::Mutators::DEFAULT_NAMES + %w[argument_swap], Rbymtnts::Config.load(root: dir).generator_mutators
+
+      %w[argument_removal argument_swap].each do |name|
+        File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+          test_command: ruby -e true
+          enabled_mutators:
+            - #{name}
+          disabled_mutators:
+            - #{name}
+        YAML
+        err = assert_raises(Rbymtnts::ConfigError) { Rbymtnts::Config.load(root: dir) }
+        assert_match(/cannot be in both enabled_mutators and disabled_mutators: #{name}/, err.message)
+      end
+    end
+  end
+
   def test_rails_persistence_config_enable_disable_ignore_and_conflict
     Dir.mktmpdir do |dir|
       default_config = Rbymtnts::Config.load(root: dir, list: true)
@@ -1114,6 +1176,8 @@ class TestConfig < Minitest::Test
       File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
         test_command: ruby -e true
         enabled_mutators:
+          - argument_swap
+          - argument_removal
           - rails_persistence
           - visibility_removal
           - cardinality_swap

@@ -534,6 +534,56 @@ class TestCommentDirectives < Minitest::Test
     assert_equal 0, default_ignored
   end
 
+  def test_directives_ignore_argument_mutators_inline_next_line_block_and_unselected
+    source = <<~RUBY
+      class Mailer
+        def deliver(to, subject, body)
+          send_mail(to, subject) # rbymtnts:disable argument_removal -- both are required
+          # rbymtnts:disable-next-line argument_swap
+          send_mail(subject, body)
+          send_mail(body, to)
+          # rbymtnts:disable argument_removal, argument_swap
+          log(to, body)
+          # rbymtnts:enable argument_removal, argument_swap
+          notify(to,
+            body) # rbymtnts:disable argument_swap
+          notify subject, # rbymtnts:disable argument_removal
+            body
+        end
+      end
+    RUBY
+
+    directives = Rbymtnts::CommentDirectives.parse(source, file_path: "lib/mailer.rb")
+    generator = Rbymtnts::Generator.for_mutators(%w[mixin_removal argument_removal argument_swap])
+    active, ignored_count = generator.generate_filtered("lib/mailer.rb", source) { |m| directives.ignored?(m) }
+
+    # A mutation is ignored by a directive on its first or last line: the swap on lines 10-11 by the one
+    # on line 11 (removing `body` there changes only line 11), and both removals from `notify subject, ...`
+    # (which start on line 12) by the one there
+    assert_equal(
+      [
+        [3, "argument_swap", "to, subject"],
+        [5, "argument_removal", "subject, "],
+        [5, "argument_removal", ", body"],
+        [6, "argument_removal", "body, "],
+        [6, "argument_removal", ", to"],
+        [6, "argument_swap", "body, to"],
+        [10, "argument_removal", "to,"],
+        [11, "argument_removal", "body"],
+        [12, "argument_swap", " subject, # rbymtnts:disable argument_removal\n      body"]
+      ],
+      active.map { |m| [m.start_line, m.mutator, m.original] }
+    )
+    # Ignored: removals on lines 3, 8 and 12 (2 each), swaps on lines 5, 8 and 10-11
+    assert_equal 9, ignored_count
+
+    # Without the argument mutators selected, the same directives are valid and nothing is generated or ignored
+    default_active, default_ignored = Rbymtnts::Generator.for_mutators(%w[mixin_removal])
+      .generate_filtered("lib/mailer.rb", source) { |m| directives.ignored?(m) }
+    assert_empty default_active
+    assert_equal 0, default_ignored
+  end
+
   def test_directives_ignore_rails_persistence_inline_next_line_block_and_unselected
     source = <<~RUBY
       class ImportJob

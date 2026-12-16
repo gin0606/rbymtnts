@@ -2483,6 +2483,116 @@ class TestE2EMutationComparison < Minitest::Test
     end
   end
 
+  def test_argument_mutators_match_manual_execution_for_value_checks_and_type_only_checks
+    pricing_source = <<~RUBY
+      class Base
+        def parts = @parts
+        def initialize(*parts) = (@parts = parts)
+      end
+
+      class Quote < Base
+        def tax = @tax
+
+        def initialize(net, tax = 0)
+          super(net)
+          @tax = tax
+        end
+      end
+
+      module Pricing
+        def self.build(net, tax)
+          Quote.new net, tax
+        end
+
+        def self.charge(quote, rate)
+          quote&.parts&.sum.then { |sum| price(sum + quote.tax, rate, fee: 1) }
+        end
+
+        def self.price(amount, rate = 0, fee: 0) = (amount * (1 + rate)) + fee
+
+        def self.each_part(quote) = quote.parts.each { |part| yield part, quote.tax }
+      end
+    RUBY
+
+    # Checks the values each argument carries
+    detecting_check = <<~RUBY
+      require "pricing"
+
+      quote = Pricing.build(100, 8)
+      abort("parts: \#{quote.parts.inspect}") unless quote.parts == [100]
+      abort("tax: \#{quote.tax.inspect}") unless quote.tax == 8
+      charged = Pricing.charge(quote, 0.5)
+      abort("charge: \#{charged.inspect}") unless charged == 163.0
+      seen = []
+      Pricing.each_part(quote) { |part, tax| seen << [part, tax] }
+      abort("each_part: \#{seen.inspect}") unless seen == [[100, 8]]
+    RUBY
+
+    # Only checks that the calls return without errors
+    type_only_check = <<~RUBY
+      require "pricing"
+
+      quote = Pricing.build(100, 8)
+      abort("charge") unless Pricing.charge(quote, 0.5).is_a?(Numeric)
+      Pricing.each_part(quote) { |*| }
+    RUBY
+
+    with_inline_project(
+      "lib/pricing.rb" => pricing_source,
+      "checks/detecting.rb" => detecting_check,
+      "checks/type_only.rb" => type_only_check
+    ) do |project_dir|
+      mut = lambda do |mutator, from, to, label|
+        assert_equal 1, pricing_source.scan(from).size, "Ambiguous fragment for #{label}"
+        expected_mutation(
+          file_path: "lib/pricing.rb",
+          mutator: mutator,
+          expected_source: pricing_source.sub(from) { to },
+          label: label
+        )
+      end
+
+      expected = [
+        mut.call("argument_removal", "super(net)", "super()", "super without its argument"),
+        mut.call("argument_removal", "Quote.new net, tax", "Quote.new(tax)", "new without net"),
+        mut.call("argument_removal", "Quote.new net, tax", "Quote.new net", "new without tax"),
+        mut.call("argument_swap", "Quote.new net, tax", "Quote.new(tax, net)", "new with net and tax swapped"),
+        mut.call("argument_removal", "price(sum + quote.tax, rate, fee: 1)", "price(rate, fee: 1)", "price without amount"),
+        mut.call("argument_removal", "price(sum + quote.tax, rate, fee: 1)", "price(sum + quote.tax, fee: 1)", "price without rate"),
+        mut.call("argument_removal", "price(sum + quote.tax, rate, fee: 1)", "price(sum + quote.tax, rate)", "price without fee"),
+        mut.call("argument_swap", "price(sum + quote.tax, rate, fee: 1)", "price(rate, sum + quote.tax, fee: 1)", "price with amount and rate swapped"),
+        mut.call("argument_removal", "yield part, quote.tax", "yield(quote.tax)", "yield without part"),
+        mut.call("argument_removal", "yield part, quote.tax", "yield part", "yield without tax"),
+        mut.call("argument_swap", "yield part, quote.tax", "yield(quote.tax, part)", "yield with part and tax swapped")
+      ]
+      # Only the argument mutators are active, so the comparison covers exactly their mutations
+      config_yaml = "enabled_mutators:\n  - argument_removal\n  - argument_swap\ndisabled_mutators:\n" +
+        Rbymtnts::Mutators::DEFAULT_NAMES.map { |name| "  - #{name}\n" }.join
+      ruby = "#{RbConfig.ruby} -Ilib"
+      target_paths = ["lib/pricing.rb"]
+
+      detecting_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: expected,
+        test_command: "#{ruby} checks/detecting.rb",
+        target_paths: target_paths,
+        config_yaml: config_yaml
+      )
+      expected.each { |m| assert_equal "killed", detecting_report.status_for(m), "Unexpected status for #{m.label}" }
+      assert_equal 0, detecting_report.cli_exit_status
+
+      type_only_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: expected,
+        test_command: "#{ruby} checks/type_only.rb",
+        target_paths: target_paths,
+        config_yaml: config_yaml
+      )
+      expected.each { |m| assert_equal "survived", type_only_report.status_for(m), "Unexpected status for #{m.label}" }
+      assert_equal 1, type_only_report.cli_exit_status
+    end
+  end
+
   private
 
   def fixture_project(name)

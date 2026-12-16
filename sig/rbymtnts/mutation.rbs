@@ -506,6 +506,97 @@ module Rbymtnts
       def name: () -> String
       def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
     end
+
+    module ArgumentList
+      include HeredocGuard
+
+      type list = [Array[Prism::Node], Integer?, Prism::Location?]
+
+      NAME_START: Regexp
+      NUMBERED_PARAMETER: Regexp
+      SEPARATOR_GAP: Regexp
+      SPACES: Regexp
+      HEREDOC_OPENER: Regexp
+
+      private
+
+      def argument_list: (Prism::Node node) -> list?
+      def list_items: (
+        Prism::ArgumentsNode? arguments,
+        Prism::BlockArgumentNode? block_argument,
+        Prism::Location? name_loc,
+        Prism::Location? closing
+      ) -> list
+      def rewrite: (
+        Prism::Location location,
+        list list,
+        Integer start_offset,
+        Integer end_offset,
+        String text,
+        ?wrap: bool
+      ) -> [Prism::Location, String]
+      def separator_comma: (Prism::Location location, Integer from, Integer to) -> Integer?
+      def heredoc_free?: (Prism::Node argument) -> bool
+      def heredoc_opened_before?: (Prism::Location location, Integer offset) -> bool
+      def declares_local?: (Prism::Node argument) -> bool
+      def implicit_parameter_reads: (Prism::Node argument) -> Array[Symbol]
+      def scope_nodes: (Prism::Node root) -> Array[Prism::Node]
+      def slice: (Prism::Location location, Integer start_offset, Integer end_offset) -> String
+      def span: (Prism::Location location, Integer start_offset, Integer end_offset) -> Prism::Location
+    end
+
+    class ArgumentRemoval
+      include ArgumentList
+
+      NAME: String
+      LINE_END: Regexp
+      OPEN_END: Regexp
+      WORD_CHARACTER: Regexp
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+
+      private
+
+      def removable?: (Prism::Node item) -> bool
+      def removal: (Prism::Node node, ArgumentList::list list, Integer index) -> [Prism::Location, String]?
+      def removal_with_following_comma: (
+        Prism::Location location,
+        ArgumentList::list list,
+        Prism::Location item,
+        Integer following
+      ) -> [Prism::Location, String]?
+      def last_removal_in_parentheses: (
+        Prism::Location location,
+        ArgumentList::list list,
+        Prism::Location? previous,
+        Prism::Location item,
+        Prism::Location closing
+      ) -> [Prism::Location, String]?
+      def removal_with_preceding_comma: (
+        Prism::Location location,
+        ArgumentList::list list,
+        Prism::Location previous,
+        Prism::Location item,
+        wrap: bool
+      ) -> [Prism::Location, String]?
+      def open_ended?: (Prism::Node previous) -> bool
+      def line_ends_after?: (Prism::Location location, Integer offset) -> bool
+    end
+
+    class ArgumentSwap
+      include ArgumentList
+
+      NAME: String
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+
+      private
+
+      def swappable?: (Prism::Node item) -> bool
+      def swap: (Prism::Location location, ArgumentList::list list, Integer first_index, Integer second_index) -> [Prism::Location, String]?
+    end
   end
 
   class Generator
