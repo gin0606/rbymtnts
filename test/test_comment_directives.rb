@@ -295,6 +295,50 @@ class TestCommentDirectives < Minitest::Test
     assert_equal 7, ignored_count
   end
 
+  def test_directives_ignore_rails_callback_removal_inline_next_line_block_and_multiline
+    source = <<~RUBY
+      class PostsController < ApplicationController
+        before_action :authenticate, only: :show # rbymtnts:disable rails_callback_removal -- covered elsewhere
+        # rbymtnts:disable-next-line rails_callback_removal
+        skip_before_action :verify_authenticity_token
+        after_action :log_request
+        # rbymtnts:disable rails_callback_removal
+        around_action :measure
+        prepend_before_action do
+          head :forbidden unless allowed?
+        end
+        # rbymtnts:enable rails_callback_removal
+        before_action do # rbymtnts:disable rails_callback_removal
+          @loaded = true
+        end
+        after_action(
+          :track,
+          only: :show
+        ) # rbymtnts:disable rails_callback_removal
+      end
+
+      module Trackable
+        extend ActiveSupport::Concern
+        included do
+          # rbymtnts:disable-next-line rails_callback_removal
+          after_save :touch_owner
+          after_commit :publish
+        end
+      end
+    RUBY
+
+    directives = Rbymtnts::CommentDirectives.parse(source, file_path: "app/controllers/posts_controller.rb")
+    generator = Rbymtnts::Generator.for_mutators(%w[rails_callback_removal])
+    active, ignored_count = generator.generate_filtered("app/controllers/posts_controller.rb", source) { |m| directives.ignored?(m) }
+
+    assert_equal(
+      [[5, "after_action :log_request"], [26, "after_commit :publish"]],
+      active.map { |m| [m.start_line, m.original] }
+    )
+    # Ignored: inline(1) + next-line(1) + block(2) + first line of a multi-line declaration(1) + last line of a multi-line declaration(1) + concern next-line(1) = 7
+    assert_equal 7, ignored_count
+  end
+
   def test_directives_ignore_statement_removal_inline_next_line_block_and_multiline
     source = <<~RUBY
       class Poster

@@ -105,6 +105,8 @@ module Rbymtnts
       def rails_model_class?: (Prism::Node node) -> bool
       def rails_controller_class?: (Prism::Node node) -> bool
       def model_declaration_statements: (Prism::Node node) -> Array[Prism::Node]
+      def controller_declaration_statements: (Prism::Node node) -> Array[Prism::Node]
+      def rails_declaration_statements: (Prism::Node node) { (Prism::ClassNode klass) -> bool } -> Array[Prism::Node]
       def concern_block_calls: (Prism::Node node) -> Array[Prism::CallNode]
       def block_statements: (Prism::CallNode call) -> Array[Prism::Node]
       def concern_extend?: (Prism::CallNode call) -> bool
@@ -393,6 +395,23 @@ module Rbymtnts
       private
 
       def validation_call?: (Prism::CallNode call) -> bool
+    end
+
+    class RailsCallbackRemoval
+      include RailsDeclarationRemoval
+
+      NAME: String
+      SKIP_ACTION_NAMES: Array[Symbol]
+      CONTROLLER_NAMES: Array[Symbol]
+      MODEL_NAMES: Array[Symbol]
+      CONCERN_NAMES: Array[Symbol]
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+
+      private
+
+      def callback_call?: (Prism::CallNode call, Array[Symbol] names) -> bool
     end
 
     class VisibilityRemoval

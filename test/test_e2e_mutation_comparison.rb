@@ -1951,6 +1951,180 @@ class TestE2EMutationComparison < Minitest::Test
     end
   end
 
+  def test_rails_callback_removal_matches_manual_execution
+    controller_source = <<~RUBY
+      class PostsController < ApplicationController
+        skip_before_action :require_login, only: :index
+        prepend_before_action :set_locale
+        before_action :load_post, only: :show
+        around_action :measure
+        after_action { headers["X-Done"] = "1" }
+        before_action def track_visit
+          headers["X-Visit"] = action_name_for_log
+        end
+
+        def index = render(plain: "index \#{@locale}")
+
+        def show = render(plain: "show \#{@post}")
+
+        private
+
+        def set_locale = @locale = params.fetch(:locale, "en")
+
+        def load_post = @post = params.fetch(:id)
+
+        def measure
+          headers["X-Measured"] = "before"
+          yield
+          headers["X-Measured"] = "after"
+        end
+
+        def action_name_for_log = "visited"
+      end
+    RUBY
+    user_source = <<~RUBY
+      class User < ApplicationRecord
+        include Trackable
+        attr_accessor :name, :email, :status, :saves
+
+        after_initialize { self.status ||= "draft" }
+        before_validation :normalize_email
+        before_save :strip_name
+        around_save :count_saves
+        after_save :log_save
+        after_create_commit :enqueue_welcome
+
+        def normalize_email = self.email = email.to_s.downcase
+
+        def strip_name = self.name = name.to_s.strip
+
+        def count_saves
+          self.saves = saves.to_i + 1
+          yield
+        end
+
+        def log_save = AUDIT << [:saved, name]
+
+        def enqueue_welcome = AUDIT << [:welcome, email]
+      end
+    RUBY
+    trackable_source = <<~RUBY
+      module Trackable
+        extend ActiveSupport::Concern
+
+        included do
+          after_save { AUDIT << [:tracked, name] }
+        end
+      end
+    RUBY
+
+    requires = <<~RUBY
+      require "action_controller/base"
+      require "active_support/concern"
+      require "active_record/base"
+      require "application_controller"
+      require "application_record"
+      require "posts_controller"
+      require "concerns/trackable"
+      require "user"
+      AUDIT = []
+    RUBY
+
+    # Checks each action's response and each save side effect
+    detecting_check = requires + <<~RUBY
+      index = PostsController.new(locale: "ja").process(:index)
+      abort("index: \#{index.status} \#{index.body.inspect}") unless [index.status, index.body] == [200, "index ja"]
+      abort("index headers: \#{index.headers}") unless index.headers == {"X-Visit" => "visited", "X-Measured" => "after", "X-Done" => "1"}
+      abort("show without login") unless PostsController.new(id: "1").process(:show).status == 401
+      show = PostsController.new(id: "1", user: "ann").process(:show)
+      abort("show: \#{show.body.inspect}") unless show.body == "show 1"
+      abort("track_visit lost") unless PostsController.private_method_defined?(:track_visit) || PostsController.method_defined?(:track_visit)
+
+      user = User.new(name: " Ann ", email: "ANN@EXAMPLE.COM")
+      abort("initialize: \#{user.status.inspect}") unless user.status == "draft"
+      abort("save failed") unless user.save
+      abort("attributes: \#{[user.name, user.email, user.saves].inspect}") unless [user.name, user.email, user.saves] == ["Ann", "ann@example.com", 1]
+      expected_audit = [[:tracked, "Ann"], [:saved, "Ann"], [:welcome, "ann@example.com"]]
+      abort("audit: \#{AUDIT.inspect}") unless AUDIT == expected_audit
+    RUBY
+
+    # Checks only the return values, so no removed callback is noticed
+    return_value_check = requires + <<~RUBY
+      abort("index raised") unless PostsController.new.process(:index).is_a?(PostsController)
+      abort("save failed") unless User.new(name: "Ann", email: "ann@example.com").save
+    RUBY
+
+    with_inline_project(
+      "app/controllers/posts_controller.rb" => controller_source,
+      "app/controllers/application_controller.rb" => "class ApplicationController < ActionController::Base\n  before_action :require_login\n\n  private\n\n  def require_login = params[:user] || head(401)\nend\n",
+      "app/models/user.rb" => user_source,
+      "app/models/concerns/trackable.rb" => trackable_source,
+      "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\nend\n",
+      "support/action_controller/base.rb" => File.read(File.expand_path("fixtures/action_controller/base.rb", __dir__)),
+      "support/active_record/base.rb" => File.read(File.expand_path("fixtures/active_record/base.rb", __dir__)),
+      "support/active_support/concern.rb" => File.read(File.expand_path("fixtures/active_support/concern.rb", __dir__)),
+      "checks/detecting.rb" => detecting_check,
+      "checks/return_value.rb" => return_value_check
+    ) do |project_dir|
+      mut = lambda do |file_path, source, from, label|
+        assert_equal 1, source.scan(from).size, "Ambiguous fragment for #{label}"
+        expected_mutation(
+          file_path: file_path,
+          mutator: "rails_callback_removal",
+          expected_source: source.sub(from) { from[/\A */] + "\n" },
+          label: label
+        )
+      end
+      controller = ->(from, label) { mut.call("app/controllers/posts_controller.rb", controller_source, from, label) }
+      user = ->(from, label) { mut.call("app/models/user.rb", user_source, from, label) }
+
+      expected = [
+        controller.call("  skip_before_action :require_login, only: :index\n", "skip_before_action removed"),
+        controller.call("  prepend_before_action :set_locale\n", "prepend_before_action removed"),
+        controller.call("  before_action :load_post, only: :show\n", "before_action removed"),
+        controller.call("  around_action :measure\n", "around_action removed"),
+        controller.call("  after_action { headers[\"X-Done\"] = \"1\" }\n", "after_action block removed"),
+        expected_mutation(
+          file_path: "app/controllers/posts_controller.rb",
+          mutator: "rails_callback_removal",
+          expected_source: controller_source.sub("  before_action def track_visit\n") { "  def track_visit\n" },
+          label: "before_action def modifier removed"
+        ),
+        user.call("  after_initialize { self.status ||= \"draft\" }\n", "after_initialize block removed"),
+        user.call("  before_validation :normalize_email\n", "before_validation removed"),
+        user.call("  before_save :strip_name\n", "before_save removed"),
+        user.call("  around_save :count_saves\n", "around_save removed"),
+        user.call("  after_save :log_save\n", "after_save removed"),
+        user.call("  after_create_commit :enqueue_welcome\n", "after_create_commit removed"),
+        mut.call("app/models/concerns/trackable.rb", trackable_source, "    after_save { AUDIT << [:tracked, name] }\n", "concern included after_save removed")
+      ]
+      # Only rails_callback_removal is active, so the comparison covers exactly its mutations
+      config_yaml = "disabled_mutators:\n" + (Rbymtnts::Mutators::DEFAULT_NAMES - ["rails_callback_removal"]).map { |name| "  - #{name}\n" }.join
+      ruby = "#{RbConfig.ruby} -Iapp/controllers:app/models:support"
+      target_paths = ["app/controllers/posts_controller.rb", "app/models/user.rb", "app/models/concerns/trackable.rb"]
+
+      detecting_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: expected,
+        test_command: "#{ruby} checks/detecting.rb",
+        target_paths: target_paths,
+        config_yaml: config_yaml
+      )
+      expected.each { |m| assert_equal "killed", detecting_report.status_for(m), "Unexpected status for #{m.label}" }
+      assert_equal 0, detecting_report.cli_exit_status
+
+      return_value_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: expected,
+        test_command: "#{ruby} checks/return_value.rb",
+        target_paths: target_paths,
+        config_yaml: config_yaml
+      )
+      expected.each { |m| assert_equal "survived", return_value_report.status_for(m), "Unexpected status for #{m.label}" }
+      assert_equal 1, return_value_report.cli_exit_status
+    end
+  end
+
   private
 
   def fixture_project(name)

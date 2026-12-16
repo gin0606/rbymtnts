@@ -19,7 +19,8 @@ module Rbymtnts
       DeclarationRemoval::NAME => DeclarationRemoval,
       AttrAccessor::NAME => AttrAccessor,
       StatementRemoval::NAME => StatementRemoval,
-      RailsValidationRemoval::NAME => RailsValidationRemoval
+      RailsValidationRemoval::NAME => RailsValidationRemoval,
+      RailsCallbackRemoval::NAME => RailsCallbackRemoval
     }.freeze
 
     OPTIONAL_REGISTRY = {

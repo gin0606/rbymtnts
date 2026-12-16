@@ -2648,6 +2648,203 @@ class TestE2ECLI < Minitest::Test
     end
   end
 
+  ACTION_CONTROLLER_STUB_PATH = File.expand_path("fixtures/action_controller/base.rb", __dir__)
+
+  def test_rails_callback_removal_config_directives_diff_mode_and_output_formats
+    with_clean_git_env do
+      Dir.mktmpdir do |dir|
+        init_git_repo(dir)
+
+        controller_source = <<~RUBY
+          class PostsController < ApplicationController
+            before_action :set_locale
+            after_action :stamp
+          end
+        RUBY
+        trackable_source = <<~RUBY
+          module Trackable
+            extend ActiveSupport::Concern
+
+            included do
+              after_create_commit :announce
+            end
+          end
+        RUBY
+        write_file(dir, "app/controllers/posts_controller.rb", controller_source)
+        write_file(dir, "app/models/user.rb", "class User < ApplicationRecord\n  before_save :strip_name\n  after_save :log_save\nend\n")
+        write_file(dir, "app/models/concerns/trackable.rb", trackable_source)
+        # Not loaded by the test: its callback is only listed or ignored
+        write_file(dir, "app/models/legacy/audit.rb", "class Audit < ApplicationRecord\n  after_save :archive\nend\n")
+        # Same-name DSL outside a controller or model: never mutated by rails_callback_removal
+        write_file(dir, "lib/hook.rb", "class Hook\n  before_action :plain_action\n  before_save :plain_save\nend\n")
+        # The callback methods live outside the mutated paths, so only the declarations are mutated
+        write_file(dir, "support/app_hooks.rb", <<~RUBY)
+          class PostsController
+            def index = render(plain: "index \#{@locale}")
+
+            private
+
+            def set_locale = @locale = "en"
+
+            def stamp = headers["X-Stamp"] = "1"
+
+            def authenticate = nil
+          end
+
+          class User
+            include Trackable
+            attr_accessor :name
+
+            def strip_name = self.name = name.strip
+
+            def log_save = AUDIT << [:saved, name]
+
+            def announce = AUDIT << [:announced, name]
+
+            def touch_owner = nil
+          end
+        RUBY
+        write_file(dir, "support/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n")
+        write_file(dir, "support/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\nend\n")
+        write_file(dir, "support/action_controller/base.rb", File.read(ACTION_CONTROLLER_STUB_PATH))
+        write_file(dir, "support/active_record/base.rb", File.read(ACTIVE_RECORD_STUB_PATH))
+        write_file(dir, "support/active_support/concern.rb", File.read(CONCERN_STUB_PATH))
+        write_file(dir, "test/app_test.rb", <<~RUBY)
+          require "minitest/autorun"
+          require "action_controller/base"
+          require "active_support/concern"
+          require "active_record/base"
+          require "application_controller"
+          require "application_record"
+          require "posts_controller"
+          require "concerns/trackable"
+          require "user"
+          require "app_hooks"
+          AUDIT = []
+
+          class AppTest < Minitest::Test
+            def test_index
+              assert_equal "index en", PostsController.new.process(:index).body
+            end
+
+            def test_user_save
+              user = User.new(name: " Ann ")
+              assert user.save
+              assert_equal "Ann", user.name
+              assert_equal [[:saved, "Ann"], [:announced, "Ann"]], AUDIT
+            end
+          end
+        RUBY
+        test_cmd = "#{RbConfig.ruby} -Iapp/controllers:app/models:support:test test/app_test.rb"
+        write_file(dir, ".rbymtnts.yml", "test_command: \"#{test_cmd}\"\n")
+        run_git!(dir, "add", ".")
+        run_git!(dir, "commit", "-m", "initial")
+
+        # 1. Default config: callbacks in controllers, models and concern included blocks are generated
+        def_out, def_err, def_status = run_cli(["--list"], chdir: dir)
+        assert_equal 0, def_status.exitstatus, "stderr: #{def_err}"
+        [
+          "app/controllers/posts_controller.rb:2 [rails_callback_removal] before_action :set_locale -> ",
+          "app/controllers/posts_controller.rb:3 [rails_callback_removal] after_action :stamp -> ",
+          "app/models/user.rb:2 [rails_callback_removal] before_save :strip_name -> ",
+          "app/models/user.rb:3 [rails_callback_removal] after_save :log_save -> ",
+          "app/models/concerns/trackable.rb:5 [rails_callback_removal] after_create_commit :announce -> ",
+          "app/models/legacy/audit.rb:2 [rails_callback_removal] after_save :archive -> "
+        ].each { |line| assert_includes def_out, line }
+        refute_includes def_out, "lib/hook.rb"
+        # Generated: the 6 above + superclass_removal(3) + extend ActiveSupport::Concern(1)
+        assert_includes def_out, "Total: 10 mutations (ignored: 0)"
+
+        # 2. disabled_mutators drops it and counts its candidates as ignored
+        write_file(dir, ".rbymtnts.yml", <<~YAML)
+          test_command: "#{test_cmd}"
+          disabled_mutators:
+            - rails_callback_removal
+        YAML
+        dis_out, dis_err, dis_status = run_cli(["--list"], chdir: dir)
+        assert_equal 0, dis_status.exitstatus, "stderr: #{dis_err}"
+        refute_includes dis_out, "[rails_callback_removal]"
+        assert_includes dis_out, "Total: 4 mutations (ignored: 6)"
+
+        # 3. enabled_mutators and a path ignore rule: text and JSON list
+        write_file(dir, ".rbymtnts.yml", <<~YAML)
+          test_command: "#{test_cmd}"
+          enabled_mutators:
+            - rails_callback_removal
+          ignore:
+            - path: app/models/legacy
+              mutators:
+                - rails_callback_removal
+                - superclass_removal
+        YAML
+        list_out, list_err, list_status = run_cli(["--list"], chdir: dir)
+        assert_equal 0, list_status.exitstatus, "stderr: #{list_err}"
+        assert_equal "", list_err
+        refute_includes list_out, "app/models/legacy"
+        assert_includes list_out, "Total: 8 mutations (ignored: 2)"
+
+        json_out, json_err, json_status = run_cli(["--list", "--format", "json"], chdir: dir)
+        assert_equal 0, json_status.exitstatus, "stderr: #{json_err}"
+        list_json = JSON.parse(json_out)
+        assert_equal(
+          [
+            ["app/controllers/posts_controller.rb", 2, nil, ["  "]],
+            ["app/controllers/posts_controller.rb", 3, nil, ["  "]],
+            ["app/models/concerns/trackable.rb", 5, nil, ["    "]],
+            ["app/models/user.rb", 2, nil, ["  "]],
+            ["app/models/user.rb", 3, nil, ["  "]]
+          ],
+          list_json["mutations"].select { |m| m["mutator"] == "rails_callback_removal" }
+            .map { |m| [m["file_path"], m["start_line"], m["method_scope"], m["after_lines"]] }
+        )
+        assert_equal 8, list_json["mutations"].size
+        assert_equal 2, list_json["ignored"]
+
+        # 4. Run (text): only the untested after_action survives
+        run_out, run_err, run_status = run_cli([], chdir: dir)
+        assert_equal 1, run_status.exitstatus, "stderr: #{run_err}\nstdout: #{run_out}"
+        assert_progress_only_stderr(run_err, expected_total: 8, workers: 1)
+        assert_includes run_out, "SURVIVED [rails_callback_removal] app/controllers/posts_controller.rb:3"
+        assert_includes run_out, "Summary: total=8 killed=7 survived=1 timeout=0 ignored=2 score=87.50%"
+
+        # 5. Branch change with an inline directive, and an uncommitted change in the concern
+        run_git!(dir, "checkout", "-b", "feature")
+        branch_source = controller_source.sub("  after_action :stamp\n", <<~RUBY.gsub(/^/, "  "))
+          after_action :stamp
+          prepend_before_action :authenticate # rbymtnts:disable rails_callback_removal -- checked by request specs
+          around_action do |controller, action|
+            action.call
+          end
+        RUBY
+        write_file(dir, "app/controllers/posts_controller.rb", branch_source)
+        run_git!(dir, "add", "app/controllers/posts_controller.rb")
+        run_git!(dir, "commit", "-m", "add branch lines")
+
+        write_file(dir, "app/models/concerns/trackable.rb", trackable_source.sub("    after_create_commit :announce\n", "    after_create_commit :announce\n    after_save :touch_owner\n"))
+
+        # --uncommitted --list extracts only the new included line 6
+        unc_out, unc_err, unc_status = run_cli(["--uncommitted", "--list"], chdir: dir)
+        assert_equal 0, unc_status.exitstatus, "stderr: #{unc_err}"
+        assert_includes unc_out, "app/models/concerns/trackable.rb:6 [rails_callback_removal] after_save :touch_owner -> "
+        assert_includes unc_out, "Total: 1 mutations (ignored: 0)"
+
+        # --base main --format json runs the branch and uncommitted lines; the inline-disabled prepend_before_action is ignored
+        base_out, base_err, base_status = run_cli(["--base", "main", "--format", "json"], chdir: dir)
+        assert_equal 1, base_status.exitstatus, "stderr: #{base_err}\nstdout: #{base_out}"
+        parsed = JSON.parse(base_out)
+        assert_equal(
+          [
+            ["app/controllers/posts_controller.rb", 5, "around_action do |controller, action|", "survived"],
+            ["app/models/concerns/trackable.rb", 6, "after_save :touch_owner", "survived"]
+          ],
+          parsed["mutations"].select { |m| m["mutator"] == "rails_callback_removal" }
+            .map { |m| [m["file_path"], m["start_line"], m["original"].lines.first.chomp, m["status"]] }
+        )
+        assert_equal 1, parsed.dig("summary", "ignored")
+      end
+    end
+  end
+
   private
 
   def run_cli(args, chdir:, env: {})

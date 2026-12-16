@@ -4,7 +4,7 @@ require "prism"
 
 module Rbymtnts
   module Mutators
-    # Removes Rails class-level declarations (such as validations) one at a time, whole, while
+    # Removes Rails class-level declarations (validations, callbacks) one at a time, whole, while
     # keeping what later code in the class may depend on.
     module RailsDeclarationRemoval
       include ClassDeclaration
@@ -45,10 +45,10 @@ module Rbymtnts
         end
       end
 
-      # `validate def check ... end` defines the method that other code may call, so only the
-      # registration is removed and the definition is kept. With parentheses around the arguments
-      # or a block the rest of the call is left unbalanced, so the Generator's syntax check drops
-      # the mutation.
+      # `validate def check ... end` and `before_save def normalize ... end` define the method that
+      # other code may call, so only the registration is removed and the definition is kept. With
+      # parentheses around the arguments or a block the rest of the call is left unbalanced, so the
+      # Generator's syntax check drops the mutation.
       def modifier_removal(call, argument)
         location = call.location
         [location.copy(length: argument.location.start_offset - location.start_offset), ""]

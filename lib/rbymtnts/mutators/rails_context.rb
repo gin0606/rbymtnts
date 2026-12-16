@@ -25,16 +25,23 @@ module Rbymtnts
         node.is_a?(Prism::ClassNode) && CONTROLLER_SUPERCLASSES.any? { |path| constant_path?(node.superclass, path) }
       end
 
-      # Returns the statements written directly in a model class body and directly inside the
-      # `included` blocks of a concern. The classes that include the concern are not looked up.
       def model_declaration_statements(node)
+        rails_declaration_statements(node) { |klass| rails_model_class?(klass) }
+      end
+
+      def controller_declaration_statements(node)
+        rails_declaration_statements(node) { |klass| rails_controller_class?(klass) }
+      end
+
+      # Returns the statements written directly in the body of a class the block recognizes and
+      # directly inside the `included` blocks of a concern. The classes that include the concern
+      # are not looked up.
+      def rails_declaration_statements(node)
         case node
         when Prism::ClassNode
-          rails_model_class?(node) ? extract_body_statements(node.body) : []
-        when Prism::ModuleNode
-          concern_block_calls(node).select { |call| call.name == :included }.flat_map { |call| block_statements(call) }
+          yield(node) ? extract_body_statements(node.body) : []
         else
-          []
+          concern_block_calls(node).select { |call| call.name == :included }.flat_map { |call| block_statements(call) }
         end
       end
 

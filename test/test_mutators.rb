@@ -426,7 +426,7 @@ class TestMutators < Minitest::Test
 
   def test_default_mutators_include_all_default_categories
     assert_equal(
-      %w[boolean conditional logical comparison arithmetic method_body method_call safe_navigation numeric_literal numeric_boundary string_literal superclass_removal mixin_removal declaration_removal attr_accessor statement_removal rails_validation_removal],
+      %w[boolean conditional logical comparison arithmetic method_body method_call safe_navigation numeric_literal numeric_boundary string_literal superclass_removal mixin_removal declaration_removal attr_accessor statement_removal rails_validation_removal rails_callback_removal],
       Rbymtnts::Generator.default_mutators.map(&:name)
     )
     refute_includes Rbymtnts::Generator.default_mutators.map(&:name), "alias_swap"
@@ -4766,6 +4766,422 @@ class TestMutators < Minitest::Test
       euc_mutations.map { |m| m.apply(euc_source.b) }
     )
     assert_equal ["    validates_presence_of :名前 # 検証"], euc_mutations.fetch(0).before_lines
+  end
+
+  def test_rails_callback_removal_removes_each_controller_and_model_callback_declaration_whole
+    source = <<~RUBY
+      class PostsController < ApplicationController
+        before_action :authenticate, only: [:show], if: :html?
+        after_action :log_request
+        around_action :wrap_in_transaction, except: :index
+        prepend_before_action :set_locale
+        prepend_after_action :track_view
+        prepend_around_action :measure
+        append_before_action :load_post
+        append_after_action :clear_cache
+        append_around_action :with_timezone
+        skip_before_action :verify_authenticity_token, only: :create
+        skip_after_action :log_request, raise: false
+        skip_around_action :wrap_in_transaction
+        before_action do
+          head :forbidden unless allowed?(<<~MSG)
+            denied
+          MSG
+        end
+        after_action { response.headers["X-Done"] = "1" }
+        around_action ->(controller, action) { action.call }
+        before_action(&:touch_session)
+        before_action AuthCallback.new, :second_check
+        before_action(
+          :multi_line,
+          only: :show # kept
+        )
+        before_action :pair_one; after_action :pair_two # pair
+        skip_before_action :braced_skip, { only: :index }
+      rescue NameError
+        before_action :in_rescue
+      end
+
+      class ApiController < ActionController::API
+        before_action :api_auth
+      end
+
+      class BaseController < ::ActionController::Base
+        skip_before_action :base_skip
+      end
+
+      class User < ApplicationRecord
+        before_validation :normalize_email, on: :create
+        after_validation :log_errors
+        before_save :encrypt
+        around_save :audit
+        after_save :reindex, if: :saved_change_to_name?
+        before_create :assign_token
+        around_create :wrap_create
+        after_create :welcome
+        before_update :stamp
+        around_update :wrap_update
+        after_update :notify
+        before_destroy :check_destroyable, prepend: true
+        around_destroy :wrap_destroy
+        after_destroy :cleanup
+        after_commit :publish, on: [:create, :update]
+        after_rollback :revert
+        after_create_commit :announce
+        after_update_commit :refresh
+        after_destroy_commit :purge
+        after_save_commit :sync
+        after_initialize :set_defaults, if: :new_record?
+        after_find :decrypt
+        after_touch :bump
+        before_save do
+          self.name = name.strip
+        end
+        after_commit -> { Rails.logger.info("committed") }
+        after_initialize { self.status ||= "draft" }
+        before_save CallbackObject.new
+        around_save ->(record, block) { block.call }
+        after_save :pair_three; after_save :pair_four # pair
+      rescue NameError
+        after_save :model_in_rescue
+      end
+
+      class LegacyRecord < ActiveRecord::Base
+        after_find :legacy
+      end
+
+      module Trackable
+        extend ActiveSupport::Concern
+
+        included do
+          before_action :concern_action
+          skip_before_action :concern_skip
+          after_save :concern_save
+          before_validation { self.code ||= "x" }
+        end
+      end
+
+      module Braced
+        extend ::ActiveSupport::Concern
+        included { after_commit :braced }
+      end
+    RUBY
+
+    mutations = Rbymtnts::Generator.for_mutators(%w[rails_callback_removal]).generate("app/controllers/posts_controller.rb", source)
+
+    expected = [
+      [2, "before_action :authenticate, only: [:show], if: :html?"],
+      [3, "after_action :log_request"],
+      [4, "around_action :wrap_in_transaction, except: :index"],
+      [5, "prepend_before_action :set_locale"],
+      [6, "prepend_after_action :track_view"],
+      [7, "prepend_around_action :measure"],
+      [8, "append_before_action :load_post"],
+      [9, "append_after_action :clear_cache"],
+      [10, "append_around_action :with_timezone"],
+      [11, "skip_before_action :verify_authenticity_token, only: :create"],
+      [12, "skip_after_action :log_request, raise: false"],
+      [13, "skip_around_action :wrap_in_transaction"],
+      [14, "before_action do\n    head :forbidden unless allowed?(<<~MSG)\n      denied\n    MSG\n  end"],
+      [19, "after_action { response.headers[\"X-Done\"] = \"1\" }"],
+      [20, "around_action ->(controller, action) { action.call }"],
+      [21, "before_action(&:touch_session)"],
+      [22, "before_action AuthCallback.new, :second_check"],
+      [23, "before_action(\n    :multi_line,\n    only: :show # kept\n  )"],
+      [27, "before_action :pair_one"],
+      [27, "after_action :pair_two"],
+      [28, "skip_before_action :braced_skip, { only: :index }"],
+      [30, "before_action :in_rescue"],
+      [34, "before_action :api_auth"],
+      [38, "skip_before_action :base_skip"],
+      [42, "before_validation :normalize_email, on: :create"],
+      [43, "after_validation :log_errors"],
+      [44, "before_save :encrypt"],
+      [45, "around_save :audit"],
+      [46, "after_save :reindex, if: :saved_change_to_name?"],
+      [47, "before_create :assign_token"],
+      [48, "around_create :wrap_create"],
+      [49, "after_create :welcome"],
+      [50, "before_update :stamp"],
+      [51, "around_update :wrap_update"],
+      [52, "after_update :notify"],
+      [53, "before_destroy :check_destroyable, prepend: true"],
+      [54, "around_destroy :wrap_destroy"],
+      [55, "after_destroy :cleanup"],
+      [56, "after_commit :publish, on: [:create, :update]"],
+      [57, "after_rollback :revert"],
+      [58, "after_create_commit :announce"],
+      [59, "after_update_commit :refresh"],
+      [60, "after_destroy_commit :purge"],
+      [61, "after_save_commit :sync"],
+      [62, "after_initialize :set_defaults, if: :new_record?"],
+      [63, "after_find :decrypt"],
+      [64, "after_touch :bump"],
+      [65, "before_save do\n    self.name = name.strip\n  end"],
+      [68, "after_commit -> { Rails.logger.info(\"committed\") }"],
+      [69, "after_initialize { self.status ||= \"draft\" }"],
+      [70, "before_save CallbackObject.new"],
+      [71, "around_save ->(record, block) { block.call }"],
+      [72, "after_save :pair_three"],
+      [72, "after_save :pair_four"],
+      [74, "after_save :model_in_rescue"],
+      [78, "after_find :legacy"],
+      [85, "before_action :concern_action"],
+      [86, "skip_before_action :concern_skip"],
+      [87, "after_save :concern_save"],
+      [88, "before_validation { self.code ||= \"x\" }"],
+      [94, "after_commit :braced"]
+    ]
+    assert_equal expected, mutations.map { |m| [m.start_line, m.original] }
+    # Each declaration is removed whole, once, so options such as only:/if:/on: are never removed on their own.
+    expected.each do |line, original|
+      mutation = mutations.find { |m| m.start_line == line && m.original == original }
+      assert_equal "rails_callback_removal", mutation.mutator
+      assert_equal "", mutation.replacement
+      assert_nil mutation.method_scope
+      assert_equal source.sub(original) { "" }, mutation.apply(source)
+      assert Prism.parse(mutation.apply(source), version: "current").success?
+    end
+    pair = mutations.select { |m| m.start_line == 27 }.map { |m| m.after_lines }
+    assert_equal [["  ; after_action :pair_two # pair"], ["  before_action :pair_one;  # pair"]], pair
+  end
+
+  def test_rails_callback_removal_skips_other_names_shapes_nested_dsl_and_non_rails_classes
+    source = <<~RUBY
+      class PostsController < ApplicationController
+        before_action :controller_control
+        before_save :model_callback_in_controller
+        after_commit :model_commit_in_controller
+        before_filter :removed_in_rails_5
+        skip_action_callback :removed_in_rails_5
+        set_callback :process_action, :before, :set_callback_call
+        skip_callback :process_action, :before, :skip_callback_call
+        define_callbacks :publish
+        before_publish :custom_callback
+        before_action
+        before_action only: :show
+        before_action({ only: :show })
+        skip_before_action { :ignored_block }
+        skip_before_action(&:ignored_block_argument)
+        skip_after_action only: :index
+        self.before_action :with_receiver
+        ApplicationController.before_action :other_receiver
+        before_action :modified if Rails.env.production?
+        before_action :rescued rescue nil
+        with_options only: :show do
+          before_action :in_with_options
+        end
+        x = before_action :assigned
+        def setup
+          before_action :in_def
+        end
+        class << self
+          before_action :in_singleton
+        end
+        class Nested
+          before_action :in_nested_class
+        end
+        module Helpers
+          before_action :in_nested_module
+        end
+        scope = -> { before_action :in_lambda }
+      end
+
+      class User < ApplicationRecord
+        after_save :model_control
+        before_action :controller_callback_in_model
+        skip_before_action :controller_skip_in_model
+        define_model_callbacks :publish
+        before_publish :custom_model_callback
+        after_publish :custom_model_callback
+        set_callback :save, :before, :set_callback_call
+        skip_callback :save, :before, :skip_callback_call
+        before_commit :internal_before_commit
+        before_initialize :not_a_callback
+        before_touch :not_a_callback
+        after_save
+        after_save if: :flag?
+        after_commit on: :create
+        before_save({ if: :flag? })
+        after_save :modified if Rails.env.production?
+        self.after_save :with_receiver
+        with_options if: :flag? do
+          after_save :in_with_options
+        end
+        def save_hook
+          after_save :in_def
+        end
+      end
+
+      class Job
+        def self.before_save(*) = nil
+        before_save :plain_ruby_dsl
+        before_action :plain_ruby_action
+      end
+
+      class SignupForm
+        include ActiveModel::Validations::Callbacks
+        before_validation :active_model_form
+      end
+
+      class Admin < User
+        after_save :indirect_model
+      end
+
+      class Widget < BaseRecord
+        after_save :custom_base
+      end
+
+      class AdminPostsController < Admin::BaseController
+        before_action :indirect_controller
+      end
+
+      class Prefixed < Lib::ApplicationController
+        before_action :prefixed
+      end
+
+      module Trackable
+        extend ActiveSupport::Concern
+        before_action :module_body
+        after_save :module_body
+
+        class_methods do
+          after_save :in_class_methods
+        end
+
+        included(base) do
+          before_action :included_with_argument
+        end
+
+        included do
+          before_action :concern_control
+          with_options if: :flag? do
+            after_save :in_concern_with_options
+          end
+        end
+
+        module Inner
+          included do
+            after_save :leaked_to_inner_module
+          end
+        end
+      end
+
+      module PlainIncluded
+        included do
+          before_action :not_a_concern
+        end
+      end
+
+      before_action :top_level
+      after_save :top_level
+    RUBY
+
+    mutations = Rbymtnts::Generator.for_mutators(%w[rails_callback_removal]).generate("app/controllers/posts_controller.rb", source)
+
+    # Only the control declarations written directly in the controller body, the model body and the concern's included block remain.
+    assert_equal(
+      [[2, "before_action :controller_control"], [41, "after_save :model_control"], [107, "before_action :concern_control"]],
+      mutations.map { |m| [m.start_line, m.original] }
+    )
+  end
+
+  def test_rails_callback_removal_keeps_definitions_and_skips_class_body_locals_and_heredoc_overlaps
+    source = <<~RUBY
+      class User < ApplicationRecord
+        before_save def normalize_name
+          self.name = name.strip
+        end
+        after_commit (def publish_later = nil)
+        after_save def self.class_hook = nil, if: :flag?
+        after_save :keyword_def, if: def needs_hook? = true
+        before_save :local_condition, if: (enabled = true)
+        after_save :reuses_local, if: -> { enabled }
+        after_save :lambda_local, if: -> { limit = 3; limit > 1 }
+        around_save :wrapped, &(wrapper = ->(record, block) { block.call })
+        after_save { total = 1; self.count = total }
+        bar(<<~X); after_save :single_line
+          other body
+        X
+        foo(<<~X); before_save do
+          heredoc body
+        X
+          self.name = "x"
+        end
+        after_commit :interpolated, if: -> { <<~SQL.present? }
+          SELECT 1
+        SQL
+      end
+
+      class PostsController < ApplicationController
+        before_action def authenticate
+          head :unauthorized
+        end
+        around_action :keyword_def_action, if: def html? = true
+        before_action :local_action, only: (actions = %i[show])
+        after_action :reuses_actions, only: actions
+      end
+    RUBY
+
+    mutations = Rbymtnts::Generator.for_mutators(%w[rails_callback_removal]).generate("app/models/user.rb", source)
+
+    assert_equal(
+      [
+        [2, "before_save ", ""],
+        [5, "after_commit ", ""],
+        [9, "after_save :reuses_local, if: -> { enabled }", ""],
+        # Locals that stay inside a lambda or the declaration's own block
+        [10, "after_save :lambda_local, if: -> { limit = 3; limit > 1 }", ""],
+        [12, "after_save { total = 1; self.count = total }", ""],
+        [13, "after_save :single_line", ""],
+        [27, "before_action ", ""],
+        [32, "after_action :reuses_actions, only: actions", ""]
+      ],
+      mutations.map { |m| [m.start_line, m.original, m.replacement] }
+    )
+    assert_equal ["  def normalize_name"], mutations.fetch(0).after_lines
+    assert_equal ["  (def publish_later = nil)"], mutations.fetch(1).after_lines
+    assert_equal ["  def authenticate"], mutations.fetch(6).after_lines
+    mutations.each { |m| assert Prism.parse(m.apply(source), version: "current").success?, "Expected valid Ruby:\n#{m.apply(source)}" }
+  end
+
+  def test_rails_callback_removal_preserves_bom_crlf_and_non_utf8_encodings
+    crlf_lines = [
+      "\xEF\xBB\xBFclass Posts投稿Controller < ApplicationController", "  before_action :認証, only: :show # 必須", "  after_save :保存",
+      "  around_action do |controller, action|", "    action.call # 計測", "  end", "end"
+    ]
+    crlf_source = crlf_lines.map { |line| "#{line}\r\n" }.join.b
+    crlf_mutations = Rbymtnts::Generator.for_mutators(%w[rails_callback_removal]).generate("app/controllers/crlf.rb", crlf_source)
+    assert_equal(
+      [
+        replace_once(crlf_source, "before_action :認証, only: :show #".b, " #".b),
+        replace_once(crlf_source, "around_action do |controller, action|\r\n    action.call # 計測\r\n  end".b, "".b)
+      ],
+      crlf_mutations.map { |m| m.apply(crlf_source) }
+    )
+    assert_equal ["  before_action :認証, only: :show # 必須"], crlf_mutations.fetch(0).before_lines
+    assert_equal ["   # 必須"], crlf_mutations.fetch(0).after_lines
+
+    euc_source = <<~RUBY.encode("EUC-JP")
+      # encoding: euc-jp
+      module Tracking追跡
+        extend ActiveSupport::Concern
+        included do
+          after_save :記録 # 保存後
+          skip_before_action :認証
+        end
+      end
+    RUBY
+    euc_mutations = []
+    assert_silent { euc_mutations = Rbymtnts::Generator.for_mutators(%w[rails_callback_removal]).generate("app/models/euc.rb", euc_source) }
+    assert_equal(
+      [
+        replace_once(euc_source.b, "after_save :記録 #".encode("EUC-JP").b, " #".b),
+        replace_once(euc_source.b, "    skip_before_action :認証\n".encode("EUC-JP").b, "    \n".b)
+      ],
+      euc_mutations.map { |m| m.apply(euc_source.b) }
+    )
+    assert_equal ["    after_save :記録 # 保存後"], euc_mutations.fetch(0).before_lines
   end
 
   private

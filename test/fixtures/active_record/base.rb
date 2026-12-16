@@ -1,7 +1,8 @@
 # frozen_string_literal: true
 
-# Minimal stand-in for the validation declarations of ActiveRecord::Base, so that end-to-end tests
-# can load models without depending on Rails. Only the options the tests use are supported.
+# Minimal stand-in for the validation and callback declarations of ActiveRecord::Base, so that
+# end-to-end tests can load models without depending on Rails. Only the options the tests use are
+# supported, and `save` runs the callbacks of a create followed by its commit.
 module ActiveRecord
   class StrictValidationFailed < StandardError; end
 
@@ -22,7 +23,24 @@ module ActiveRecord
   end
 
   class Base
+    CALLBACK_EVENTS = {
+      after_initialize: [:after, :initialize], before_validation: [:before, :validation],
+      before_save: [:before, :save], around_save: [:around, :save], after_save: [:after, :save],
+      after_create_commit: [:after, :create_commit]
+    }.freeze
+
     class << self
+      def callbacks(kind, event)
+        inherited = (superclass < Base) ? superclass.callbacks(kind, event) : []
+        inherited + own_callbacks.select { |callback| callback[:kind] == kind && callback[:event] == event }.map { |callback| callback[:filter] }
+      end
+
+      CALLBACK_EVENTS.each do |name, (kind, event)|
+        define_method(name) do |*filters, &block|
+          (filters + [block].compact).each { |filter| own_callbacks << {kind:, event:, filter:} }
+        end
+      end
+
       def validations
         inherited = (superclass < Base) ? superclass.validations : []
         inherited + own_validations
@@ -59,19 +77,48 @@ module ActiveRecord
 
       def own_validations = (@own_validations ||= [])
 
+      def own_callbacks = (@own_callbacks ||= [])
+
       def blank?(value) = value.nil? || value.to_s.strip.empty?
     end
 
     def initialize(**attributes)
       attributes.each { |name, value| public_send(:"#{name}=", value) }
+      run_callbacks(:initialize) {}
     end
 
     def errors = (@errors ||= Errors.new)
 
     def valid?
       errors.clear
-      self.class.validations.each { |validation| validation.call(self) }
+      run_callbacks(:validation) { self.class.validations.each { |validation| validation.call(self) } }
       errors.empty?
+    end
+
+    def persisted? = !!@persisted
+
+    def save
+      return false unless valid?
+
+      run_callbacks(:save) { @persisted = true }
+      run_callbacks(:create_commit) {}
+      true
+    end
+
+    private
+
+    def run_callbacks(event, &action)
+      self.class.callbacks(:before, event).each { |filter| invoke_callback(filter) }
+      self.class.callbacks(:around, event).reverse.inject(action) { |inner, filter| -> { invoke_callback(filter, inner) } }.call
+      self.class.callbacks(:after, event).each { |filter| invoke_callback(filter) }
+    end
+
+    def invoke_callback(filter, inner = nil)
+      if filter.is_a?(Symbol)
+        inner ? send(filter, &inner) : send(filter)
+      else
+        inner ? filter.call(self, inner) : instance_exec(self, &filter)
+      end
     end
   end
 end
