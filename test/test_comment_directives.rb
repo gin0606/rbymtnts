@@ -339,6 +339,42 @@ class TestCommentDirectives < Minitest::Test
     assert_equal 7, ignored_count
   end
 
+  def test_directives_ignore_collection_mutators_inline_next_line_block_and_per_element
+    source = <<~RUBY
+      class Catalog
+        CODES = [1, 2] # rbymtnts:disable array_element_removal -- order is fixed
+        # rbymtnts:disable-next-line collection_empty
+        NAMES = {a: 1, b: 2}
+        # rbymtnts:disable hash_element_removal, collection_empty
+        LIMITS = {min: 1, max: 2}
+        # rbymtnts:enable hash_element_removal, collection_empty
+        TAGS = [
+          :new, # rbymtnts:disable array_element_removal
+          :old
+        ]
+      end
+    RUBY
+
+    directives = Rbymtnts::CommentDirectives.parse(source, file_path: "lib/catalog.rb")
+    generator = Rbymtnts::Generator.for_mutators(%w[array_element_removal hash_element_removal collection_empty])
+    active, ignored_count = generator.generate_filtered("lib/catalog.rb", source) { |m| directives.ignored?(m) }
+
+    # Element removals change only their element's line, so a directive there selects that element alone;
+    # emptying a multi-line literal is ignored by a directive on its first or last line
+    assert_equal(
+      [
+        [2, "collection_empty", "[1, 2]"],
+        [4, "hash_element_removal", "a: 1, "],
+        [4, "hash_element_removal", ", b: 2"],
+        [10, "array_element_removal", ":old"],
+        [8, "collection_empty", "[\n    :new, # rbymtnts:disable array_element_removal\n    :old\n  ]"]
+      ],
+      active.map { |m| [m.start_line, m.mutator, m.original] }
+    )
+    # Ignored: inline(2) + next-line(1) + block(hash 2 + empty 1) + per-element(1) = 7
+    assert_equal 7, ignored_count
+  end
+
   def test_directives_ignore_string_interpolation_and_heredoc_inline_next_line_and_block
     source = <<~RUBY
       def render(name)

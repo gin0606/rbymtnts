@@ -535,11 +535,25 @@ module Rbymtnts
         String text,
         ?wrap: bool
       ) -> [Prism::Location, String]
+      def removal_with_following_comma: (
+        Prism::Location location,
+        list list,
+        Prism::Location item,
+        Integer following
+      ) -> [Prism::Location, String]?
+      def last_removal_in_parentheses: (
+        Prism::Location location,
+        list list,
+        Prism::Location? previous,
+        Prism::Location item,
+        Prism::Location closing
+      ) -> [Prism::Location, String]?
       def separator_comma: (Prism::Location location, Integer from, Integer to) -> Integer?
       def heredoc_free?: (Prism::Node argument) -> bool
       def heredoc_opened_before?: (Prism::Location location, Integer offset) -> bool
       def declares_local?: (Prism::Node argument) -> bool
       def implicit_parameter_reads: (Prism::Node argument) -> Array[Symbol]
+      def implicit_reads_shared: (Array[Array[Symbol]] reads) -> Array[bool]
       def scope_nodes: (Prism::Node root) -> Array[Prism::Node]
       def slice: (Prism::Location location, Integer start_offset, Integer end_offset) -> String
       def span: (Prism::Location location, Integer start_offset, Integer end_offset) -> Prism::Location
@@ -560,19 +574,6 @@ module Rbymtnts
 
       def removable?: (Prism::Node item) -> bool
       def removal: (Prism::Node node, ArgumentList::list list, Integer index) -> [Prism::Location, String]?
-      def removal_with_following_comma: (
-        Prism::Location location,
-        ArgumentList::list list,
-        Prism::Location item,
-        Integer following
-      ) -> [Prism::Location, String]?
-      def last_removal_in_parentheses: (
-        Prism::Location location,
-        ArgumentList::list list,
-        Prism::Location? previous,
-        Prism::Location item,
-        Prism::Location closing
-      ) -> [Prism::Location, String]?
       def removal_with_preceding_comma: (
         Prism::Location location,
         ArgumentList::list list,
@@ -596,6 +597,57 @@ module Rbymtnts
 
       def swappable?: (Prism::Node item) -> bool
       def swap: (Prism::Location location, ArgumentList::list list, Integer first_index, Integer second_index) -> [Prism::Location, String]?
+    end
+
+    module CollectionLiteral
+      include ArgumentList
+
+      @pattern_literals: Set[Prism::Node]?
+
+      private
+
+      def collection_parts: (Prism::Node node) -> [Array[Prism::Node], Prism::Location, Prism::Location]?
+      def element_removals: (Prism::Node node, singleton(Prism::ArrayNode) | singleton(Prism::HashNode) kind) -> Array[[Prism::Location, String]]
+      def emptying: (Prism::Node node) -> Array[[Prism::Location, String]]
+      def gap_without_comma: (Prism::Location location, Integer from, Integer to) -> String
+      def record_pattern_literals: (Prism::ProgramNode program) -> Set[Prism::Node]
+      def pattern_children: (Prism::Node node, bool in_pattern) -> Array[[Prism::Node, bool]]
+      def pattern_child?: (Prism::Node node, Prism::Node child, bool in_pattern) -> bool
+      def removable?: (Prism::Node node) -> bool
+      def comma_removal: (
+        Prism::Location location,
+        Array[Prism::Node] elements,
+        Integer index,
+        Prism::Location closing
+      ) -> [Prism::Location, String]?
+      def word_removal: (Prism::Location location, Array[Prism::Node] elements, Integer index) -> [Prism::Location, String]
+    end
+
+    class ArrayElementRemoval
+      include CollectionLiteral
+
+      NAME: String
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+    end
+
+    class HashElementRemoval
+      include CollectionLiteral
+
+      NAME: String
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+    end
+
+    class CollectionEmpty
+      include CollectionLiteral
+
+      NAME: String
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
     end
   end
 

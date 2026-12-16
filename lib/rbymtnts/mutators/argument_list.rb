@@ -5,7 +5,8 @@ require "prism"
 module Rbymtnts
   module Mutators
     # Reads the comma-separated arguments of a method call, explicit `super` or `yield`, and
-    # rewrites part of them while keeping the rest of the call.
+    # rewrites part of them while keeping the rest of the call. The removal and separator helpers
+    # also serve the elements of array and hash literals, which are always delimited.
     module ArgumentList
       include HeredocGuard
 
@@ -68,6 +69,30 @@ module Rbymtnts
         [span(location, start_offset, end_offset), text]
       end
 
+      # Removes the item with the comma after it, keeping a line break and comments that follow.
+      def removal_with_following_comma(location, list, item, following)
+        comma = separator_comma(location, item.end_offset, following)
+        return nil unless comma
+
+        end_offset = comma + 1 + slice(location, comma + 1, following).b[SPACES].to_s.bytesize
+        rewrite(location, list, item.start_offset, end_offset, "")
+      end
+
+      # Removes the last item of a delimited list. On the line of the previous item, the comma before the
+      # item goes with it (`foo(a, b)` -> `foo(a)`). Otherwise only the item and a trailing comma after it
+      # go (`foo(a)` -> `foo()`), and the comma before it stays as a trailing comma, so that only the
+      # item's line changes.
+      def last_removal_in_parentheses(location, list, previous, item, closing)
+        if previous && !slice(location, previous.end_offset, item.start_offset).include?("\n")
+          return rewrite(location, list, previous.end_offset, item.end_offset, "")
+        end
+
+        comma = separator_comma(location, item.end_offset, closing.start_offset)
+        return nil if comma.nil?
+
+        rewrite(location, list, item.start_offset, (comma < closing.start_offset) ? comma + 1 : item.end_offset, "")
+      end
+
       # Returns the offset of the comma that is the first thing besides blanks and comments between
       # from and to, to when there is nothing else, or nil when something else comes first. A heredoc
       # opened on from's line before from has its body below that line, whose text may look like a
@@ -127,6 +152,14 @@ module Rbymtnts
             node.name if NUMBERED_PARAMETER.match?(node.name.to_s)
           end
         end
+      end
+
+      # For each item, given the implicit_parameter_reads of each, whether another item also reads every
+      # implicit parameter it reads. Otherwise removing the item would change the enclosing block's
+      # parameters. Counting the readers once keeps this linear in the number of items.
+      def implicit_reads_shared(reads)
+        readers = reads.flat_map(&:uniq).tally
+        reads.map { |own| own.all? { |read| readers.fetch(read) > 1 } }
       end
 
       # The nodes of root evaluated in the call's scope. Blocks and lambdas are skipped: `it`, `_1` and

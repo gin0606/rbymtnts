@@ -22,13 +22,10 @@ module Rbymtnts
         return [] unless list
 
         items = list.fetch(0)
-        reads = items.map { |item| implicit_parameter_reads(item) }
+        shared = implicit_reads_shared(items.map { |item| implicit_parameter_reads(item) })
         mutations = [] #: Array[[Prism::Location, String]]
         items.each_index do |index|
-          # The enclosing block's parameters would change if no other argument read the implicit
-          # parameters (`_1`..`_9`, `it`) that this one reads.
-          others = reads.reject.with_index { |_, other| other == index }.flatten
-          next unless removable?(items.fetch(index)) && (reads.fetch(index) - others).empty?
+          next unless removable?(items.fetch(index)) && shared.fetch(index)
 
           mutation = removal(node, list, index)
           mutations << mutation if mutation
@@ -65,29 +62,6 @@ module Rbymtnts
           # that passes the method's own arguments.
           rewrite(location, list, item.start_offset, item.end_offset, "")
         end
-      end
-
-      # Removes the argument with the comma after it, keeping a line break and comments that follow.
-      def removal_with_following_comma(location, list, item, following)
-        comma = separator_comma(location, item.end_offset, following)
-        return nil unless comma
-
-        end_offset = comma + 1 + slice(location, comma + 1, following).b[SPACES].to_s.bytesize
-        rewrite(location, list, item.start_offset, end_offset, "")
-      end
-
-      # On the line of the previous argument, the comma before the argument goes with it (`foo(a, b)` ->
-      # `foo(a)`). Otherwise only the argument and a trailing comma after it go (`foo(a)` -> `foo()`),
-      # and the comma before it stays as a trailing comma, so that only the argument's line changes.
-      def last_removal_in_parentheses(location, list, previous, item, closing)
-        if previous && !slice(location, previous.end_offset, item.start_offset).include?("\n")
-          return rewrite(location, list, previous.end_offset, item.end_offset, "")
-        end
-
-        comma = separator_comma(location, item.end_offset, closing.start_offset)
-        return nil if comma.nil?
-
-        rewrite(location, list, item.start_offset, (comma < closing.start_offset) ? comma + 1 : item.end_offset, "")
       end
 
       # An argument that ends without its operand or value, left last without parentheses, would take

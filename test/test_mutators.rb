@@ -426,7 +426,7 @@ class TestMutators < Minitest::Test
 
   def test_default_mutators_include_all_default_categories
     assert_equal(
-      %w[boolean conditional logical comparison arithmetic method_body method_call safe_navigation numeric_literal numeric_boundary string_literal string_interpolation heredoc superclass_removal mixin_removal declaration_removal attr_accessor statement_removal rails_validation_removal rails_callback_removal rails_scope_removal],
+      %w[boolean conditional logical comparison arithmetic method_body method_call safe_navigation numeric_literal numeric_boundary string_literal string_interpolation heredoc array_element_removal hash_element_removal collection_empty superclass_removal mixin_removal declaration_removal attr_accessor statement_removal rails_validation_removal rails_callback_removal rails_scope_removal],
       Rbymtnts::Generator.default_mutators.map(&:name)
     )
     refute_includes Rbymtnts::Generator.default_mutators.map(&:name), "alias_swap"
@@ -6606,6 +6606,7 @@ class TestMutators < Minitest::Test
         [b].each { assigned(s = _1, a) }
         each_user { notify(it.email, it.name) }
         each_pair { triple(_1, _2.upcase, _2) }
+        each_pair { mixed(_1 + _2, _1) }
         defined_after((y = a; def helper; end), b)
         y
         [b].each { listed([_1, def helper; end], a) }
@@ -6640,6 +6641,8 @@ class TestMutators < Minitest::Test
         ["notify(it.email, it.name)", "notify(it.email)"],
         ["triple(_1, _2.upcase, _2)", "triple(_1, _2)"],
         ["triple(_1, _2.upcase, _2)", "triple(_1, _2.upcase)"],
+        # An argument reading `_2` that no other argument reads stays, though another reads its `_1`
+        ["mixed(_1 + _2, _1)", "mixed(_1 + _2)"],
         # A method or class definition in the same argument does not hide a local or `_1`
         ["defined_after((y = a; def helper; end), b)", "defined_after((y = a; def helper; end))"],
         ["listed([_1, def helper; end], a)", "listed([_1, def helper; end])"],
@@ -6667,6 +6670,7 @@ class TestMutators < Minitest::Test
         ["triple(_1, _2.upcase, _2)", "triple(_2.upcase, _1, _2)"],
         ["triple(_1, _2.upcase, _2)", "triple(_2, _2.upcase, _1)"],
         ["triple(_1, _2.upcase, _2)", "triple(_1, _2, _2.upcase)"],
+        ["mixed(_1 + _2, _1)", "mixed(_1, _1 + _2)"],
         ["listed([_1, def helper; end], a)", "listed(a, [_1, def helper; end])"],
         ["def helper; local = 1; end, class Inner; local = 2; end", "class Inner; local = 2; end, def helper; local = 1; end"],
         ["module Mixin; local = 3; end, class << self; local = 4; end", "class << self; local = 4; end, module Mixin; local = 3; end"]
@@ -6827,6 +6831,431 @@ class TestMutators < Minitest::Test
       ],
       generator.generate("lib/sjis.rb", sjis_source).map { |m| m.apply(sjis_source.b) }
     )
+  end
+
+  COLLECTION_MUTATORS = %w[array_element_removal hash_element_removal collection_empty].freeze
+
+  def test_collection_mutators_are_default_and_each_keeps_its_role_when_selected_alone
+    assert_equal COLLECTION_MUTATORS, Rbymtnts::Generator.default_mutators.map(&:name) & COLLECTION_MUTATORS
+
+    source = "def call(a, b) = [[a, b], {k: a, j: b}, [a], {k: b}]\n"
+    removals = [
+      ["array_element_removal", "[[a, b], {k: a, j: b}, [a], {k: b}]", "[{k: a, j: b}, [a], {k: b}]"],
+      ["array_element_removal", "[[a, b], {k: a, j: b}, [a], {k: b}]", "[[a, b], [a], {k: b}]"],
+      ["array_element_removal", "[[a, b], {k: a, j: b}, [a], {k: b}]", "[[a, b], {k: a, j: b}, {k: b}]"],
+      ["array_element_removal", "[[a, b], {k: a, j: b}, [a], {k: b}]", "[[a, b], {k: a, j: b}, [a]]"],
+      ["array_element_removal", "[a, b]", "[b]"],
+      ["array_element_removal", "[a, b]", "[a]"]
+    ]
+    hash_removals = [
+      ["hash_element_removal", "{k: a, j: b}", "{j: b}"],
+      ["hash_element_removal", "{k: a, j: b}", "{k: a}"]
+    ]
+    empties = [
+      ["collection_empty", "[[a, b], {k: a, j: b}, [a], {k: b}]", "[]"],
+      ["collection_empty", "[a, b]", "[]"],
+      ["collection_empty", "{k: a, j: b}", "{}"],
+      ["collection_empty", "[a]", "[]"],
+      ["collection_empty", "{k: b}", "{}"]
+    ]
+    expand = lambda do |expected|
+      expected.map { |mutator, from, to| [mutator, replace_once(source, from, to)] }.sort
+    end
+    generate = lambda do |names|
+      Rbymtnts::Generator.for_mutators(names).generate("lib/a.rb", source).map { |m| [m.mutator, m.apply(source)] }.sort
+    end
+
+    # Element removal needs two or more elements and never empties a literal; collection_empty only empties,
+    # including single-element literals. Each produces the same mutations alone, with the others, or by default.
+    assert_equal expand.call(removals), generate.call(%w[array_element_removal])
+    assert_equal expand.call(hash_removals), generate.call(%w[hash_element_removal])
+    assert_equal expand.call(empties), generate.call(%w[collection_empty])
+    assert_equal expand.call(removals + hash_removals), generate.call(%w[array_element_removal hash_element_removal])
+    assert_equal expand.call(removals + empties), generate.call(%w[array_element_removal collection_empty])
+    assert_equal expand.call(removals + hash_removals + empties), generate.call(COLLECTION_MUTATORS)
+    assert_equal expand.call(removals + hash_removals + empties),
+      Rbymtnts::Generator.new.generate("lib/a.rb", source).select { |m| COLLECTION_MUTATORS.include?(m.mutator) }.map { |m| [m.mutator, m.apply(source)] }.sort
+
+    # A literal node can also be mutated on its own, without the rest of its file
+    array = Prism.parse("[1, 2]").value.statements.body.first
+    assert_equal [["1, ", ""], [", 2", ""]], Rbymtnts::Mutators::ArrayElementRemoval.new.mutate(array).map { |location, text| [location.slice, text] }
+    assert_equal [["[1, 2]", "[]"]], Rbymtnts::Mutators::CollectionEmpty.new.mutate(array).map { |location, text| [location.slice, text] }
+  end
+
+  def test_collection_mutators_remove_one_element_or_empty_the_literal_keeping_its_type
+    cases = {
+      "[1, 2, 3]" => [[[2, 3], [1, 3], [1, 2]], [], [[]]],
+      "%w[a b]" => [[["b"], ["a"]], [], [[]]],
+      "%W[a\#{1} b]" => [[["b"], ["a1"]], [], [[]]],
+      "%i[a b]" => [[[:b], [:a]], [], [[]]],
+      "%I[a\#{1} b]" => [[[:b], [:a1]], [], [[]]],
+      "%w(a b)" => [[["b"], ["a"]], [], [[]]],
+      "[[1, 2], [3]]" => [[[[3]], [[1, 2]], [[2], [3]], [[1], [3]]], [], [[], [[], [3]], [[1, 2], []]]],
+      "[*[1, 2], 3]" => [[[3], [1, 2], [2, 3], [1, 3]], [], [[], [3]]],
+      "[1, k: 2]" => [[[{k: 2}], [1]], [], [[]]],
+      "{a: 1, \"b\" => 2, **{c: 3}}" => [[], [{"b" => 2, :c => 3}, {a: 1, c: 3}, {:a => 1, "b" => 2}], [{}, {:a => 1, "b" => 2}]],
+      "{a: [1, 2], b: {c: 3, d: 4}}" => [
+        [{a: [2], b: {c: 3, d: 4}}, {a: [1], b: {c: 3, d: 4}}],
+        [{b: {c: 3, d: 4}}, {a: [1, 2]}, {a: [1, 2], b: {d: 4}}, {a: [1, 2], b: {c: 3}}],
+        [{}, {a: [], b: {c: 3, d: 4}}, {a: [1, 2], b: {}}]
+      ],
+      "[1]" => [[], [], [[]]],
+      "%w[a]" => [[], [], [[]]],
+      "{a: 1}" => [[], [], [{}]]
+    }
+    cases.each do |code, expected|
+      source = "VALUE = #{code}\n"
+      actual = COLLECTION_MUTATORS.map do |name|
+        Rbymtnts::Generator.for_mutators([name]).generate("lib/value.rb", source).map do |mutation|
+          value = eval(mutation.apply(source).delete_prefix("VALUE = "), binding, __FILE__, __LINE__) # standard:disable Security/Eval
+          # The result keeps the literal's type, also when emptied
+          assert_instance_of eval(code, binding, __FILE__, __LINE__).class, value, "#{name} on #{code}" # standard:disable Security/Eval
+          value
+        end
+      end
+      assert_equal expected, actual, code
+    end
+  end
+
+  def test_collection_mutators_cover_constants_arguments_nested_literals_splats_and_pinned_values
+    source = <<~RUBY
+      class Config
+        PORTS = [80, 443].freeze
+        HEADERS = {"Accept" => "json", "Host" => HOST}
+        def call(a, r, o, v, ids = [1, 2])
+          use([a, r], {k: a, j: r})
+          use [a, *r], k: {**o, j: a}
+          case v
+          in ^([a, r]) then a
+          end
+        end
+      end
+    RUBY
+
+    mutations = Rbymtnts::Generator.for_mutators(COLLECTION_MUTATORS).generate("lib/config.rb", source)
+    assert_equal(
+      [
+        [2, "array_element_removal", "  PORTS = [443].freeze"],
+        [2, "array_element_removal", "  PORTS = [80].freeze"],
+        [2, "collection_empty", "  PORTS = [].freeze"],
+        [3, "hash_element_removal", "  HEADERS = {\"Host\" => HOST}"],
+        [3, "hash_element_removal", "  HEADERS = {\"Accept\" => \"json\"}"],
+        [3, "collection_empty", "  HEADERS = {}"],
+        [4, "array_element_removal", "  def call(a, r, o, v, ids = [2])"],
+        [4, "array_element_removal", "  def call(a, r, o, v, ids = [1])"],
+        [4, "collection_empty", "  def call(a, r, o, v, ids = [])"],
+        [5, "array_element_removal", "    use([r], {k: a, j: r})"],
+        [5, "array_element_removal", "    use([a], {k: a, j: r})"],
+        [5, "collection_empty", "    use([], {k: a, j: r})"],
+        [5, "hash_element_removal", "    use([a, r], {j: r})"],
+        [5, "hash_element_removal", "    use([a, r], {k: a})"],
+        [5, "collection_empty", "    use([a, r], {})"],
+        [6, "array_element_removal", "    use [*r], k: {**o, j: a}"],
+        [6, "array_element_removal", "    use [a], k: {**o, j: a}"],
+        [6, "collection_empty", "    use [], k: {**o, j: a}"],
+        [6, "hash_element_removal", "    use [a, *r], k: {j: a}"],
+        [6, "hash_element_removal", "    use [a, *r], k: {**o}"],
+        [6, "collection_empty", "    use [a, *r], k: {}"],
+        # A pinned expression is a value, unlike the pattern around it
+        [8, "array_element_removal", "    in ^([r]) then a"],
+        [8, "array_element_removal", "    in ^([a]) then a"],
+        [8, "collection_empty", "    in ^([]) then a"]
+      ],
+      mutations.map { |m| [m.start_line, m.mutator, m.after_lines.join("\n")] }
+    )
+  end
+
+  def test_collection_mutators_exclude_empty_literals_keyword_arguments_implicit_hashes_patterns_and_bracketless_arrays
+    source = <<~RUBY
+      def call(a, b, v)
+        nothing = [], {}, %w[], %i[]
+        keywords(k: a, j: b)
+        keywords k: a, j: b
+        pair = a, b
+        first, second = a, *b
+        rest = *b
+        case v
+        in [1, 2] then a
+        in [*, 3, *] then a
+        in {k: 1, j: 2} then b
+        in Point[x, y] then x
+        in %w[a b] | [%i[c d], *] then a
+        in {k: %W[e f]} then b
+        end
+        v => %i[g h]
+        a if v in %w[i j]
+        v => {k:, j:}
+        [k, j]
+      end
+    RUBY
+
+    mutations = Rbymtnts::Generator.for_mutators(COLLECTION_MUTATORS).generate("lib/a.rb", source)
+    # Word arrays written in a pattern are value patterns and stay too. Only the bracketed array at the
+    # end is mutated, whose elements are local variables defined by the pattern
+    assert_equal [[19, "array_element_removal", "k, "], [19, "array_element_removal", ", j"], [19, "collection_empty", "[k, j]"]],
+      mutations.map { |m| [m.start_line, m.mutator, m.original] }
+
+    # Code that a pattern evaluates as a value is mutated: pinned expressions, guard conditions, lambda
+    # bodies and interpolations, as well as the bodies of `in` clauses, the values matched with `=>` and
+    # `in`, and the bodies of `if` and `unless` outside patterns
+    values = <<~'RUBY'
+      case v
+      in ^([1]) if [2].include?(v) then [3]
+      in %w[a] | (%i[b] | [%W[c], *]) unless {k: 4}.empty? then v
+      in ->(y) { [5].include?(y) } | "#{[6].join}" then v
+      in {k: %w[d] => z} then z
+      end
+      [7] => [x]
+      {k: 8} in {k:}
+      use [9] if c
+      use({k: 10}) unless c
+      [11] if c
+    RUBY
+    assert_equal(
+      [
+        [2, "[2]"], [2, "[1]"], [2, "[3]"], [3, "{k: 4}"], [4, "[5]"], [4, "[6]"],
+        [7, "[7]"], [8, "{k: 8}"], [9, "[9]"], [10, "{k: 10}"], [11, "[11]"]
+      ],
+      Rbymtnts::Generator.for_mutators(COLLECTION_MUTATORS).generate("lib/a.rb", values).map { |m| [m.start_line, m.original] }
+    )
+
+    # Word arrays in find patterns, in patterns with an `if` guard and at the ends of range patterns are
+    # part of the pattern too
+    patterns = <<~RUBY
+      case v
+      in [*, %w[a b], *] then 1
+      in %i[c d] if [12, 13].any? then 2
+      in %w[e]..%w[f] then 3
+      in ..%w[g h] then 4
+      end
+      v in (%w[i j]..)
+    RUBY
+    assert_equal(
+      [[3, "12, "], [3, ", 13"], [3, "[12, 13]"]],
+      Rbymtnts::Generator.for_mutators(COLLECTION_MUTATORS).generate("lib/a.rb", patterns).map { |m| [m.start_line, m.original] }
+    )
+
+    # The literals of patterns are found anew in each file a generator reads
+    generator = Rbymtnts::Generator.for_mutators(COLLECTION_MUTATORS)
+    assert_equal ["[1]"], generator.generate("lib/a.rb", "X = [1]\n").map(&:original)
+    assert_empty generator.generate("lib/b.rb", "v => %w[a b]\n")
+    assert_equal ["%w[a b]"], generator.generate("lib/c.rb", "X = %w[a b]\n").select { |m| m.mutator == "collection_empty" }.map(&:original)
+
+    # An implicit hash in an array is one element of it: it is emptied with the array, not by itself
+    implicit = Rbymtnts::Generator.for_mutators(COLLECTION_MUTATORS).generate("lib/a.rb", "use [k: 1, j: 2]\n")
+    assert_equal [["collection_empty", "[k: 1, j: 2]", "[]"]], implicit.map { |m| [m.mutator, m.original, m.replacement] }
+  end
+
+  def test_collection_mutators_keep_trailing_commas_comments_separators_and_other_lines
+    source = <<~RUBY
+      LIST = [
+        1, # one, first
+        2,
+        3 # three
+      ]
+      TRAILING = [1, 2,]
+      PAIRS = {
+        a: 1,
+        b: 2, # two
+      }
+      WORDS = %w[
+        alpha\tbeta
+        gamma
+      ]
+      TIGHT = [1,2]
+      LINES = %i[
+        one
+        two
+      ]
+      SPACED = [1\t,
+        2]
+      DOC = [1, 2
+      =begin
+      note
+      =end
+      ]
+      NESTED = {
+        a: 1,
+        b: {
+          c: 2,
+        }, # b
+      }
+    RUBY
+
+    mutations = Rbymtnts::Generator.for_mutators(COLLECTION_MUTATORS).generate("lib/a.rb", source)
+    assert_equal(
+      [
+        ["array_element_removal", 2, 2, "1, ", "  # one, first"],
+        ["array_element_removal", 3, 3, "2,", "  "],
+        # The last element on a line of its own goes alone; the comma before it stays as a trailing comma
+        ["array_element_removal", 4, 4, "3", "   # three"],
+        # Emptying keeps the line breaks and comments between the elements, so later lines stay where they are
+        ["collection_empty", 1, 5, "[\n  1, # one, first\n  2,\n  3 # three\n]", "LIST = [\n   # one, first\n  \n   # three\n]"],
+        ["array_element_removal", 6, 6, "1, ", "TRAILING = [2,]"],
+        ["array_element_removal", 6, 6, ", 2", "TRAILING = [1,]"],
+        ["collection_empty", 6, 6, "[1, 2,]", "TRAILING = []"],
+        ["hash_element_removal", 8, 8, "a: 1,", "  "],
+        ["hash_element_removal", 9, 9, "b: 2,", "   # two"],
+        ["collection_empty", 7, 10, "{\n  a: 1,\n  b: 2, # two\n}", "PAIRS = {\n  \n   # two\n}"],
+        # Word arrays: the whitespace before the next element on the line goes with an element, or after the previous one
+        ["array_element_removal", 12, 12, "alpha\t", "  beta"],
+        ["array_element_removal", 12, 12, "\tbeta", "  alpha"],
+        ["array_element_removal", 13, 13, "gamma", "  "],
+        ["collection_empty", 11, 14, "%w[\n  alpha\tbeta\n  gamma\n]", "WORDS = %w[\n  \n  \n]"],
+        ["array_element_removal", 15, 15, "1,", "TIGHT = [2]"],
+        ["array_element_removal", 15, 15, ",2", "TIGHT = [1]"],
+        ["collection_empty", 15, 15, "[1,2]", "TIGHT = []"],
+        ["array_element_removal", 17, 17, "one", "  "],
+        ["array_element_removal", 18, 18, "two", "  "],
+        ["collection_empty", 16, 19, "%i[\n  one\n  two\n]", "LINES = %i[\n  \n  \n]"],
+        ["array_element_removal", 20, 20, "1\t,", "SPACED = ["],
+        ["array_element_removal", 21, 21, "2", "  ]"],
+        # The blanks before a comma stay with the line break after it
+        ["collection_empty", 20, 21, "[1\t,\n  2]", "SPACED = [\t\n  ]"],
+        ["array_element_removal", 22, 22, "1, ", "DOC = [2"],
+        ["array_element_removal", 22, 22, ", 2", "DOC = [1"],
+        # An embedded document before the closing stays
+        ["collection_empty", 22, 26, "[1, 2\n=begin\nnote\n=end\n]", "DOC = [\n=begin\nnote\n=end\n]"],
+        ["hash_element_removal", 28, 28, "a: 1,", "  "],
+        ["hash_element_removal", 29, 31, "b: {\n    c: 2,\n  },", "   # b"],
+        # The line breaks within an element stay too, where they were
+        ["collection_empty", 27, 32, "{\n  a: 1,\n  b: {\n    c: 2,\n  }, # b\n}", "NESTED = {\n  \n  \n\n # b\n}"],
+        ["collection_empty", 29, 31, "{\n    c: 2,\n  }", "  b: {\n    \n  }, # b"]
+      ],
+      mutations.map { |m| [m.mutator, m.start_line, m.end_line, m.original, m.after_lines.join("\n")] }
+    )
+    # Nothing else changes, and each result still parses
+    mutations.each do |mutation|
+      mutated = mutation.apply(source)
+      assert_equal source.byteslice(0, mutation.start_offset), mutated.byteslice(0, mutation.start_offset)
+      assert_equal source.byteslice(mutation.end_offset..), mutated.byteslice((mutation.start_offset + mutation.replacement_bytes.bytesize)..)
+      assert Prism.parse_success?(mutated), mutated
+    end
+  end
+
+  def test_collection_mutators_skip_heredocs_local_definitions_and_implicit_block_parameters
+    source = <<~RUBY
+      def call(a, items)
+        texts = [<<~A, a]
+          body
+        A
+        nested = [<<~B, [a,
+          body
+        B
+          a]]
+        pairs = {k: <<~C, j: a}
+          body
+        C
+        local = [(x = a), x]
+        marks = [a,
+          "<<b"
+        ]
+        items.map { [_1, a] }
+        items.map { [_1, _2] }
+        items.map { [it] }
+        items.map { [it.id, it.name] }
+        [items.map { _1 }, a]
+        items.map { [_1 * _1, a] }
+        items.map { [_1 + _2, _1] }
+        items.map { [_1 * _1, _1] }
+      end
+    RUBY
+
+    mutations = Rbymtnts::Generator.for_mutators(COLLECTION_MUTATORS).generate("lib/a.rb", source)
+    assert_equal(
+      [
+        # The heredoc stays, and the literal holding it is not emptied, since its body lies below the line
+        [2, "array_element_removal", ", a"],
+        # The inner array spans the heredoc body opened before it on its first line, so it is not emptied
+        [5, "array_element_removal", "a,"],
+        [8, "array_element_removal", "a"],
+        [9, "hash_element_removal", ", j: a"],
+        # A local variable defined in the literal stays, since later reads of it would become method calls
+        [12, "array_element_removal", ", x"],
+        # `<<b` may open a heredoc whose body would lie below its line, so the comma-less gap after it is
+        # not removed with the last element. The literal holds no heredoc, so it is still emptied
+        [13, "array_element_removal", "a,"],
+        [13, "collection_empty", "[a,\n    \"<<b\"\n  ]"],
+        # An implicit block parameter no other element reads stays, since the block's parameters would change
+        [16, "array_element_removal", ", a"],
+        # Before Ruby 3.4, `it` is a method call rather than a block parameter
+        *([[18, "collection_empty", "[it]"]] if RUBY_VERSION < "3.4"),
+        [19, "array_element_removal", "it.id, "],
+        [19, "array_element_removal", ", it.name"],
+        *([[19, "collection_empty", "[it.id, it.name]"]] if RUBY_VERSION < "3.4"),
+        # Inside the block's own scope, `_1` belongs to that block
+        [20, "array_element_removal", "items.map { _1 }, "],
+        [20, "array_element_removal", ", a"],
+        [20, "collection_empty", "[items.map { _1 }, a]"],
+        # Reading a parameter twice does not make the element share it
+        [21, "array_element_removal", ", a"],
+        # The first element reads `_2`, which no other element reads; `_1` is read by both
+        [22, "array_element_removal", ", _1"],
+        [23, "array_element_removal", "_1 * _1, "],
+        [23, "array_element_removal", ", _1"]
+      ],
+      mutations.map { |m| [m.start_line, m.mutator, m.original] }
+    )
+  end
+
+  def test_collection_mutators_share_identical_results_with_visibility_removal
+    source = "class A\n  private %i[a b]\n  def a; end\n  def b; end\nend\n"
+    removals = ["  private %i[b]", "  private %i[a]"]
+    with_visibility = Rbymtnts::Generator.for_mutators(%w[array_element_removal collection_empty visibility_removal]).generate("lib/a.rb", source)
+    # visibility_removal runs on the call before the array, so the identical removals are attributed to it once
+    assert_equal(
+      [["visibility_removal", removals[0]], ["visibility_removal", removals[1]], ["collection_empty", "  private %i[]"]],
+      with_visibility.map { |m| [m.mutator, m.after_lines.join] }
+    )
+    without = Rbymtnts::Generator.for_mutators(%w[array_element_removal collection_empty]).generate("lib/a.rb", source)
+    assert_equal(
+      [["array_element_removal", removals[0]], ["array_element_removal", removals[1]], ["collection_empty", "  private %i[]"]],
+      without.map { |m| [m.mutator, m.after_lines.join] }
+    )
+  end
+
+  def test_collection_mutators_preserve_bom_crlf_comments_and_non_utf8_encodings
+    crlf_source = "\xEF\xBB\xBF名前 = [\r\n  \"太郎\", # 一\r\n  \"花子\"\r\n]\r\n".b
+    mutations = Rbymtnts::Generator.for_mutators(COLLECTION_MUTATORS).generate("lib/crlf.rb", crlf_source)
+    assert_equal(
+      [
+        replace_once(crlf_source, "  \"太郎\", # 一\r\n".b, "  # 一\r\n".b),
+        replace_once(crlf_source, "  \"花子\"\r\n".b, "  \r\n".b),
+        replace_once(crlf_source, "[\r\n  \"太郎\", # 一\r\n  \"花子\"\r\n]".b, "[\r\n   # 一\r\n  \r\n]".b)
+      ],
+      mutations.map { |m| m.apply(crlf_source) }
+    )
+    assert_equal ["  \"太郎\", # 一"], mutations.fetch(0).before_lines
+    assert_equal ["  # 一"], mutations.fetch(0).after_lines
+    # The line breaks within an element keep their carriage returns
+    nested_source = "x = [{\r\n  a: 1\r\n}, # a\r\n  2]\r\n"
+    emptied = Rbymtnts::Generator.for_mutators(["collection_empty"]).generate("lib/crlf.rb", nested_source)
+    assert_equal ["x = [\r\n\r\n # a\r\n  ]\r\n", "x = [{\r\n  \r\n}, # a\r\n  2]\r\n"], emptied.map { |m| m.apply(nested_source) }
+    same_line_source = "x = [{\r\n  a: 1\r\n}, 2]\r\n"
+    emptied = Rbymtnts::Generator.for_mutators(["collection_empty"]).generate("lib/crlf.rb", same_line_source)
+    assert_equal ["x = [\r\n\r\n]\r\n", "x = [{\r\n  \r\n}, 2]\r\n"], emptied.map { |m| m.apply(same_line_source) }
+
+    euc_source = <<~RUBY.encode("EUC-JP")
+      # encoding: euc-jp
+      表 = {名前: "山田", 年齢: 3} # 表
+      語 = %w[山田 太郎]
+    RUBY
+    euc_mutations = []
+    assert_silent { euc_mutations = Rbymtnts::Generator.for_mutators(COLLECTION_MUTATORS).generate("lib/euc.rb", euc_source) }
+    euc = ->(text) { text.encode("EUC-JP").b }
+    assert_equal(
+      [
+        replace_once(euc_source.b, euc.call("{名前: \"山田\", 年齢: 3}"), euc.call("{年齢: 3}")),
+        replace_once(euc_source.b, euc.call("{名前: \"山田\", 年齢: 3}"), euc.call("{名前: \"山田\"}")),
+        replace_once(euc_source.b, euc.call("{名前: \"山田\", 年齢: 3}"), euc.call("{}")),
+        replace_once(euc_source.b, euc.call("%w[山田 太郎]"), euc.call("%w[太郎]")),
+        replace_once(euc_source.b, euc.call("%w[山田 太郎]"), euc.call("%w[山田]")),
+        replace_once(euc_source.b, euc.call("%w[山田 太郎]"), euc.call("%w[]"))
+      ],
+      euc_mutations.map { |m| m.apply(euc_source.b) }
+    )
+    assert_equal ["表 = {年齢: 3} # 表"], euc_mutations.fetch(0).after_lines
+    assert_equal "山田 ", euc_mutations.fetch(3).original
   end
 
   private

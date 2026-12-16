@@ -1761,7 +1761,8 @@ class TestE2ECLI < Minitest::Test
       test_cmd = "#{RbConfig.ruby} -Ilib:test test/collection_helper_test.rb"
 
       # 1. Default config: method_call mutates OPTIONS.map(&:last) -> each and select -> reject;
-      #    neither alias_swap nor cardinality_swap is emitted or counted in ignored.
+      #    neither alias_swap nor cardinality_swap is emitted or counted in ignored. The ignored count
+      #    includes the 9 candidates of the disabled array mutators on OPTIONS.
       write_file(dir, ".rbymtnts.yml", <<~YAML)
         test_command: "#{test_cmd}"
         disabled_mutators:
@@ -1769,6 +1770,8 @@ class TestE2ECLI < Minitest::Test
           - comparison
           - numeric_boundary
           - string_literal
+          - array_element_removal
+          - collection_empty
       YAML
       def_list_out, def_list_err, def_list_status = run_cli(["--list"], chdir: dir)
       assert_equal 0, def_list_status.exitstatus, "stderr: #{def_list_err}"
@@ -1776,11 +1779,11 @@ class TestE2ECLI < Minitest::Test
       assert_includes def_list_out, "lib/collection_helper.rb:15 [method_call] select -> reject"
       refute_includes def_list_out, "[alias_swap]"
       refute_includes def_list_out, "[cardinality_swap]"
-      assert_includes def_list_out, "Total: 2 mutations (ignored: 10)"
+      assert_includes def_list_out, "Total: 2 mutations (ignored: 19)"
 
       def_run_out, def_run_err, def_run_status = run_cli([], chdir: dir)
       assert_equal 0, def_run_status.exitstatus, "stderr: #{def_run_err}\nstdout: #{def_run_out}"
-      assert_includes def_run_out, "Summary: total=2 killed=2 survived=0 timeout=0 ignored=10 score=100.00%"
+      assert_includes def_run_out, "Summary: total=2 killed=2 survived=0 timeout=0 ignored=19 score=100.00%"
 
       # 2. enabled_mutators: [alias_swap] emits alias_swap (map -> collect, select -> filter), not cardinality_swap
       write_file(dir, ".rbymtnts.yml", <<~YAML)
@@ -1792,6 +1795,8 @@ class TestE2ECLI < Minitest::Test
           - comparison
           - numeric_boundary
           - string_literal
+          - array_element_removal
+          - collection_empty
       YAML
       alias_list_out, alias_list_err, alias_list_status = run_cli(["--list"], chdir: dir)
       assert_equal 0, alias_list_status.exitstatus, "stderr: #{alias_list_err}"
@@ -1800,7 +1805,7 @@ class TestE2ECLI < Minitest::Test
       assert_includes alias_list_out, "lib/collection_helper.rb:15 [method_call] select -> reject"
       assert_includes alias_list_out, "lib/collection_helper.rb:15 [alias_swap] select -> filter"
       refute_includes alias_list_out, "[cardinality_swap]"
-      assert_includes alias_list_out, "Total: 4 mutations (ignored: 10)"
+      assert_includes alias_list_out, "Total: 4 mutations (ignored: 19)"
 
       # 3. enabled_mutators: [cardinality_swap] emits count -> size and count -> length, not alias_swap
       write_file(dir, ".rbymtnts.yml", <<~YAML)
@@ -1812,17 +1817,19 @@ class TestE2ECLI < Minitest::Test
           - comparison
           - numeric_boundary
           - string_literal
+          - array_element_removal
+          - collection_empty
       YAML
       card_list_out, card_list_err, card_list_status = run_cli(["--list"], chdir: dir)
       assert_equal 0, card_list_status.exitstatus, "stderr: #{card_list_err}"
       assert_includes card_list_out, "lib/collection_helper.rb:19 [cardinality_swap] count -> size"
       assert_includes card_list_out, "lib/collection_helper.rb:19 [cardinality_swap] count -> length"
       refute_includes card_list_out, "[alias_swap]"
-      assert_includes card_list_out, "Total: 4 mutations (ignored: 10)"
+      assert_includes card_list_out, "Total: 4 mutations (ignored: 19)"
 
       card_run_out, card_run_err, card_run_status = run_cli([], chdir: dir)
       assert_equal 0, card_run_status.exitstatus, "stderr: #{card_run_err}\nstdout: #{card_run_out}"
-      assert_includes card_run_out, "Summary: total=4 killed=4 survived=0 timeout=0 ignored=10 score=100.00%"
+      assert_includes card_run_out, "Summary: total=4 killed=4 survived=0 timeout=0 ignored=19 score=100.00%"
 
       # 4. enabled_mutators: [alias_swap, cardinality_swap] enables both; overlap config fails with exit 2
       write_file(dir, ".rbymtnts.yml", <<~YAML)
@@ -1835,13 +1842,15 @@ class TestE2ECLI < Minitest::Test
           - comparison
           - numeric_boundary
           - string_literal
+          - array_element_removal
+          - collection_empty
       YAML
       both_list_out, both_list_err, both_list_status = run_cli(["--list"], chdir: dir)
       assert_equal 0, both_list_status.exitstatus, "stderr: #{both_list_err}"
       assert_includes both_list_out, "[method_call]"
       assert_includes both_list_out, "[alias_swap]"
       assert_includes both_list_out, "[cardinality_swap]"
-      assert_includes both_list_out, "Total: 6 mutations (ignored: 10)"
+      assert_includes both_list_out, "Total: 6 mutations (ignored: 19)"
 
       write_file(dir, ".rbymtnts.yml", <<~YAML)
         test_command: "#{test_cmd}"
@@ -3139,6 +3148,178 @@ class TestE2ECLI < Minitest::Test
     end
   end
 
+  def test_collection_mutators_config_directives_diff_mode_and_output_formats
+    with_clean_git_env do
+      Dir.mktmpdir do |dir|
+        init_git_repo(dir)
+
+        catalog_source = <<~RUBY
+          class Catalog
+            def self.codes
+              [:a, :b]
+            end
+
+            def self.limits
+              {min: :low, max: :high}
+            end
+
+            def self.tags
+              %w[new]
+            end
+          end
+        RUBY
+        write_file(dir, "lib/catalog.rb", catalog_source)
+        write_file(dir, "test/catalog_test.rb", <<~RUBY)
+          require "minitest/autorun"
+          require "catalog"
+
+          class CatalogTest < Minitest::Test
+            def test_catalog
+              assert_equal [:a, :b], Catalog.codes
+              assert_equal({min: :low, max: :high}, Catalog.limits)
+              assert_kind_of Array, Catalog.tags
+            end
+          end
+        RUBY
+        test_cmd = "#{RbConfig.ruby} -Ilib:test test/catalog_test.rb"
+        write_file(dir, ".rbymtnts.yml", <<~YAML)
+          test_command: "#{test_cmd}"
+          disabled_mutators:
+            - method_body
+        YAML
+        run_git!(dir, "add", ".")
+        run_git!(dir, "commit", "-m", "initial")
+
+        # 1. Default config: elements of the two-element literals are removed one at a time, and every literal is emptied
+        def_out, def_err, def_status = run_cli(["--list"], chdir: dir)
+        assert_equal 0, def_status.exitstatus, "stderr: #{def_err}"
+        assert_equal "", def_err
+        assert_equal <<~TEXT, def_out
+          lib/catalog.rb:3 [array_element_removal] :a, -> 
+          lib/catalog.rb:3 [array_element_removal] , :b -> 
+          lib/catalog.rb:3 [collection_empty] [:a, :b] -> []
+          lib/catalog.rb:7 [hash_element_removal] min: :low, -> 
+          lib/catalog.rb:7 [hash_element_removal] , max: :high -> 
+          lib/catalog.rb:7 [collection_empty] {min: :low, max: :high} -> {}
+          lib/catalog.rb:11 [collection_empty] %w[new] -> %w[]
+          Total: 7 mutations (ignored: 3)
+        TEXT
+
+        # Run (text): only the emptied tags, whose content no test checks, survive
+        run_out, run_err, run_status = run_cli([], chdir: dir)
+        assert_equal 1, run_status.exitstatus, "stderr: #{run_err}\nstdout: #{run_out}"
+        assert_progress_only_stderr(run_err, expected_total: 7, workers: 1)
+        assert_includes run_out, "SURVIVED [collection_empty] lib/catalog.rb:11\n  -    %w[new]\n  +    %w[]\n"
+        assert_includes run_out, "Summary: total=7 killed=6 survived=1 timeout=0 ignored=3 score=85.71%"
+
+        # 2. disabled_mutators drops all three and counts their candidates as ignored: method_body(3) + 2 + 2 + 3
+        write_file(dir, ".rbymtnts.yml", <<~YAML)
+          test_command: "#{test_cmd}"
+          disabled_mutators:
+            - method_body
+            - array_element_removal
+            - hash_element_removal
+            - collection_empty
+        YAML
+        dis_out, dis_err, dis_status = run_cli(["--list"], chdir: dir)
+        assert_equal 0, dis_status.exitstatus, "stderr: #{dis_err}"
+        assert_equal "Total: 0 mutations (ignored: 10)\n", dis_out
+
+        # 3. enabled_mutators and ignore rules for one mutator each: JSON list and run
+        write_file(dir, ".rbymtnts.yml", <<~YAML)
+          test_command: "#{test_cmd}"
+          enabled_mutators:
+            - array_element_removal
+            - hash_element_removal
+            - collection_empty
+          disabled_mutators:
+            - method_body
+          ignore:
+            - method: Catalog.tags
+              mutators:
+                - collection_empty
+            - path: lib/catalog.rb
+              method: Catalog.limits
+              mutators:
+                - hash_element_removal
+        YAML
+        json_out, json_err, json_status = run_cli(["--list", "--format", "json"], chdir: dir)
+        assert_equal 0, json_status.exitstatus, "stderr: #{json_err}"
+        list_json = JSON.parse(json_out)
+        assert_equal(
+          [
+            ["array_element_removal", 3, "Catalog.codes", ":a, ", "", ["    [:b]"]],
+            ["array_element_removal", 3, "Catalog.codes", ", :b", "", ["    [:a]"]],
+            ["collection_empty", 3, "Catalog.codes", "[:a, :b]", "[]", ["    []"]],
+            ["collection_empty", 7, "Catalog.limits", "{min: :low, max: :high}", "{}", ["    {}"]]
+          ],
+          list_json["mutations"].map { |m| [m["mutator"], m["start_line"], m["method_scope"], m["original"], m["replacement"], m["after_lines"]] }
+        )
+        assert_equal 6, list_json["ignored"]
+
+        run_json_out, run_json_err, run_json_status = run_cli(["--format", "json"], chdir: dir)
+        assert_equal 0, run_json_status.exitstatus, "stderr: #{run_json_err}\nstdout: #{run_json_out}"
+        run_json = JSON.parse(run_json_out)
+        assert_equal ["killed"] * 4, run_json["mutations"].map { |m| m["status"] }
+        assert_equal 6, run_json.dig("summary", "ignored")
+
+        # 4. Branch change with directives, and an uncommitted element added to the tags
+        write_file(dir, ".rbymtnts.yml", <<~YAML)
+          test_command: "#{test_cmd}"
+          disabled_mutators:
+            - method_body
+        YAML
+        run_git!(dir, "checkout", "-b", "feature")
+        branch_source = catalog_source.sub(/^end\n\z/, <<~RUBY)
+
+            def self.sizes
+              [:s, :m] # rbymtnts:disable array_element_removal -- the order is checked by the caller
+            end
+
+            # rbymtnts:disable collection_empty
+            def self.units
+              {kg: :mass, m: :length}
+            end
+            # rbymtnts:enable collection_empty
+          end
+        RUBY
+        write_file(dir, "lib/catalog.rb", branch_source)
+        run_git!(dir, "add", ".")
+        run_git!(dir, "commit", "-m", "add branch lines")
+
+        write_file(dir, "lib/catalog.rb", branch_source.sub("%w[new]", "%w[new old]"))
+
+        # --uncommitted --list extracts only line 11 (method_body of tags is disabled, so counted as ignored)
+        unc_out, unc_err, unc_status = run_cli(["--uncommitted", "--list"], chdir: dir)
+        assert_equal 0, unc_status.exitstatus, "stderr: #{unc_err}"
+        assert_equal <<~TEXT, unc_out
+          lib/catalog.rb:11 [array_element_removal] new -> 
+          lib/catalog.rb:11 [array_element_removal] old -> 
+          lib/catalog.rb:11 [collection_empty] %w[new old] -> %w[]
+          Total: 3 mutations (ignored: 1)
+        TEXT
+
+        # --base main --format json runs the branch and uncommitted lines; directive-disabled mutations are ignored
+        base_out, base_err, base_status = run_cli(["--base", "main", "--format", "json"], chdir: dir)
+        assert_equal 1, base_status.exitstatus, "stderr: #{base_err}\nstdout: #{base_out}"
+        parsed = JSON.parse(base_out)
+        assert_equal(
+          [
+            ["array_element_removal", 11, "new ", "survived"],
+            ["array_element_removal", 11, " old", "survived"],
+            ["collection_empty", 11, "%w[new old]", "survived"],
+            ["collection_empty", 15, "[:s, :m]", "survived"],
+            ["hash_element_removal", 20, "kg: :mass, ", "survived"],
+            ["hash_element_removal", 20, ", m: :length", "survived"]
+          ],
+          parsed["mutations"].map { |m| [m["mutator"], m["start_line"], m["original"], m["status"]] }
+        )
+        # Ignored: inline directive(2) + block directive(1) + disabled method_body on changed methods(3) = 6
+        assert_equal 6, parsed.dig("summary", "ignored")
+      end
+    end
+  end
+
   def test_string_interpolation_and_heredoc_config_directives_diff_mode_and_output_formats
     with_clean_git_env do
       Dir.mktmpdir do |dir|
@@ -3348,16 +3529,19 @@ class TestE2ECLI < Minitest::Test
           disabled_mutators:
             - method_body
             - string_literal
+            - array_element_removal
+            - collection_empty
         YAML
         run_git!(dir, "add", ".")
         run_git!(dir, "commit", "-m", "initial")
 
         # 1. Default config: neither argument mutator is generated nor counted in ignored
-        # (ignored: method_body for the 3 defs + string_literal for "none", "Welcome" and "Hi")
+        # (ignored: method_body for the 3 defs + string_literal for "none", "Welcome" and "Hi"
+        # + array_element_removal(3) and collection_empty(1) for the returned array)
         def_out, def_err, def_status = run_cli(["--list"], chdir: dir)
         assert_equal 0, def_status.exitstatus, "stderr: #{def_err}"
         refute_includes def_out, "[argument_"
-        assert_includes def_out, "Total: 0 mutations (ignored: 6)"
+        assert_includes def_out, "Total: 0 mutations (ignored: 10)"
 
         # 2. enabled_mutators + path ignore rule for one of them: text and JSON list
         write_file(dir, ".rbymtnts.yml", <<~YAML)
@@ -3368,6 +3552,8 @@ class TestE2ECLI < Minitest::Test
           disabled_mutators:
             - method_body
             - string_literal
+            - array_element_removal
+            - collection_empty
           ignore:
             - path: lib/legacy
               mutators:
@@ -3380,8 +3566,8 @@ class TestE2ECLI < Minitest::Test
         assert_includes list_out, "lib/mailer.rb:5 [argument_swap] name, \"Welcome\" -> \"Welcome\", name"
         assert_includes list_out, "lib/legacy/notice.rb:2 [argument_removal] to, -> "
         refute_includes list_out, "lib/legacy/notice.rb:2 [argument_swap]"
-        # Ignored: the 6 default candidates + argument_swap in lib/legacy(1) = 7
-        assert_includes list_out, "Total: 6 mutations (ignored: 7)"
+        # Ignored: the 10 default candidates + argument_swap in lib/legacy(1) = 11
+        assert_includes list_out, "Total: 6 mutations (ignored: 11)"
 
         json_out, json_err, json_status = run_cli(["--list", "--format", "json"], chdir: dir)
         assert_equal 0, json_status.exitstatus, "stderr: #{json_err}"
@@ -3397,7 +3583,7 @@ class TestE2ECLI < Minitest::Test
           ].sort,
           list_json["mutations"].map { |m| [m["start_line"], m["mutator"], m["method_scope"], m["after_lines"]] }.sort
         )
-        assert_equal 7, list_json["ignored"]
+        assert_equal 11, list_json["ignored"]
 
         # 3. Run (text): the tests check the recipient and subject of welcome, so dropping its body survives
         run_out, run_err, run_status = run_cli([], chdir: dir)
@@ -3405,7 +3591,7 @@ class TestE2ECLI < Minitest::Test
         assert_progress_only_stderr(run_err, expected_total: 6, workers: 1)
         assert_includes run_out, "SURVIVED [argument_removal] lib/mailer.rb:5"
         assert_includes run_out, "    compose(name, \"Welcome\")"
-        assert_includes run_out, "Summary: total=6 killed=5 survived=1 timeout=0 ignored=7 score=83.33%"
+        assert_includes run_out, "Summary: total=6 killed=5 survived=1 timeout=0 ignored=11 score=83.33%"
 
         # 4. Branch change with an inline directive, and an uncommitted change
         run_git!(dir, "checkout", "-b", "feature")

@@ -561,6 +561,7 @@ class TestE2EMutationComparison < Minitest::Test
           - alias_swap
         disabled_mutators:
           - method_body
+          - collection_empty
       YAML
 
       eq_report = compare_cli_with_manual(
@@ -637,6 +638,8 @@ class TestE2EMutationComparison < Minitest::Test
         disabled_mutators:
           - method_body
           - string_literal
+          - array_element_removal
+          - collection_empty
       YAML
 
       killed_report = compare_cli_with_manual(
@@ -663,6 +666,8 @@ class TestE2EMutationComparison < Minitest::Test
         disabled_mutators:
           - method_body
           - string_literal
+          - array_element_removal
+          - collection_empty
       YAML
 
       alias_report = compare_cli_with_manual(
@@ -953,6 +958,9 @@ class TestE2EMutationComparison < Minitest::Test
           - numeric_boundary
           - string_interpolation
           - heredoc
+          - array_element_removal
+          - hash_element_removal
+          - collection_empty
       YAML
 
       killed_report = compare_cli_with_manual(
@@ -1537,7 +1545,7 @@ class TestE2EMutationComparison < Minitest::Test
       cmp_lte = mut.call("comparison", "x < 10", "x <= 10", "cmp < -> <=")
       cmp_gt = mut.call("comparison", "x < 10", "x > 10", "cmp < -> >")
 
-      base_disabled = "disabled_mutators:\n  - method_body\n  - arithmetic\n"
+      base_disabled = "disabled_mutators:\n  - method_body\n  - arithmetic\n  - collection_empty\n"
       both_expected = [
         bnd_start_neg, bnd_start_pos,
         lit_step_zero, bnd_step_two,
@@ -2213,6 +2221,119 @@ class TestE2EMutationComparison < Minitest::Test
       ]
       # Only string_interpolation and heredoc are active, so the comparison covers exactly their mutations
       config_yaml = "disabled_mutators:\n" + (Rbymtnts::Mutators::DEFAULT_NAMES - %w[string_interpolation heredoc]).map { |name| "  - #{name}\n" }.join
+      ruby = "#{RbConfig.ruby} -Ilib"
+
+      detecting_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: expected,
+        test_command: "#{ruby} checks/detecting.rb",
+        config_yaml: config_yaml
+      )
+      expected.each { |m| assert_equal "killed", detecting_report.status_for(m), "Unexpected status for #{m.label}" }
+      assert_equal 0, detecting_report.cli_exit_status
+
+      type_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: expected,
+        test_command: "#{ruby} checks/type_only.rb",
+        config_yaml: config_yaml
+      )
+      expected.each { |m| assert_equal "survived", type_report.status_for(m), "Unexpected status for #{m.label}" }
+      assert_equal 1, type_report.cli_exit_status
+    end
+  end
+
+  def test_collection_mutators_match_manual_execution_for_value_checks_and_type_only_checks
+    original_source = <<~RUBY
+      # frozen_string_literal: true
+
+      class Menu
+        SIZES = %i[small large].freeze
+        DEFAULTS = {size: :small, extras: [], cup: :paper}.freeze
+
+        def initialize(extras)
+          @extras = extras
+        end
+
+        def items
+          [
+            "tea", # hot
+            "juice",
+          ]
+        end
+
+        def order(size)
+          {**DEFAULTS, size: size, extras: [*@extras, "ice"]}
+        end
+
+        def tags
+          %w[cold]
+        end
+      end
+    RUBY
+
+    requires = <<~RUBY
+      require "menu"
+      menu = Menu.new(["lemon"])
+    RUBY
+
+    # Checks every value
+    detecting_check = requires + <<~RUBY
+      abort("sizes") unless Menu::SIZES == [:small, :large]
+      abort("defaults") unless Menu::DEFAULTS == {size: :small, extras: [], cup: :paper}
+      abort("items") unless menu.items == ["tea", "juice"]
+      abort("order") unless menu.order(:large) == {size: :large, extras: ["lemon", "ice"], cup: :paper}
+      abort("tags") unless menu.tags == ["cold"]
+    RUBY
+
+    # Checks only the types, so no missing element or emptied literal is noticed.
+    # Appending also checks that an emptied literal is a new, unfrozen one like the original.
+    type_check = requires + <<~RUBY
+      abort("types") unless [Menu::SIZES, menu.items, menu.tags].all?(Array) && [Menu::DEFAULTS, menu.order(:large)].all?(Hash)
+      menu.items << "water"
+      menu.order(:large)[:note] = "x"
+    RUBY
+
+    with_inline_project(
+      "lib/menu.rb" => original_source,
+      "checks/detecting.rb" => detecting_check,
+      "checks/type_only.rb" => type_check
+    ) do |project_dir|
+      mut = lambda do |mutator, from, to, label|
+        assert_equal 1, original_source.scan(from).size, "Ambiguous fragment for #{label}"
+        expected_mutation(
+          file_path: "lib/menu.rb",
+          mutator: mutator,
+          expected_source: original_source.sub(from) { to },
+          label: label
+        )
+      end
+      defaults = "{size: :small, extras: [], cup: :paper}"
+      items = "[\n      \"tea\", # hot\n      \"juice\",\n    ]"
+      order = "{**DEFAULTS, size: size, extras: [*@extras, \"ice\"]}"
+
+      expected = [
+        mut.call("array_element_removal", "%i[small large]", "%i[large]", "first symbol removed"),
+        mut.call("array_element_removal", "%i[small large]", "%i[small]", "last symbol removed"),
+        mut.call("collection_empty", "%i[small large]", "%i[]", "symbol array emptied"),
+        mut.call("hash_element_removal", defaults, "{extras: [], cup: :paper}", "first pair removed"),
+        mut.call("hash_element_removal", defaults, "{size: :small, cup: :paper}", "middle pair removed"),
+        mut.call("hash_element_removal", defaults, "{size: :small, extras: []}", "last pair removed"),
+        mut.call("collection_empty", defaults, "{}", "constant hash emptied"),
+        mut.call("array_element_removal", "      \"tea\", # hot\n", "      # hot\n", "element before a comment removed"),
+        mut.call("array_element_removal", "      \"juice\",\n", "      \n", "last element with a trailing comma removed"),
+        mut.call("collection_empty", items, "[\n       # hot\n      \n    ]", "multi-line array emptied, keeping its lines and comment"),
+        mut.call("hash_element_removal", order, "{size: size, extras: [*@extras, \"ice\"]}", "double splat removed"),
+        mut.call("hash_element_removal", order, "{**DEFAULTS, extras: [*@extras, \"ice\"]}", "pair after a double splat removed"),
+        mut.call("hash_element_removal", order, "{**DEFAULTS, size: size}", "pair holding an array removed"),
+        mut.call("collection_empty", order, "{}", "hash with a double splat emptied"),
+        mut.call("array_element_removal", "[*@extras, \"ice\"]", "[\"ice\"]", "splat removed"),
+        mut.call("array_element_removal", "[*@extras, \"ice\"]", "[*@extras]", "element after a splat removed"),
+        mut.call("collection_empty", "[*@extras, \"ice\"]", "[]", "nested array emptied"),
+        mut.call("collection_empty", "%w[cold]", "%w[]", "single-word array emptied")
+      ]
+      # Only the collection mutators are active, so the comparison covers exactly their mutations
+      config_yaml = "disabled_mutators:\n" + (Rbymtnts::Mutators::DEFAULT_NAMES - %w[array_element_removal hash_element_removal collection_empty]).map { |name| "  - #{name}\n" }.join
       ruby = "#{RbConfig.ruby} -Ilib"
 
       detecting_report = compare_cli_with_manual(

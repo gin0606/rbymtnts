@@ -567,7 +567,7 @@ class TestConfig < Minitest::Test
   end
 
   def test_loads_disabled_mutators_and_ignore_rules_and_matches_and_conditions
-    expected_default_mutators = %w[boolean conditional logical comparison arithmetic method_body method_call safe_navigation numeric_literal numeric_boundary string_literal string_interpolation heredoc superclass_removal mixin_removal declaration_removal attr_accessor statement_removal rails_validation_removal rails_callback_removal rails_scope_removal]
+    expected_default_mutators = %w[boolean conditional logical comparison arithmetic method_body method_call safe_navigation numeric_literal numeric_boundary string_literal string_interpolation heredoc array_element_removal hash_element_removal collection_empty superclass_removal mixin_removal declaration_removal attr_accessor statement_removal rails_validation_removal rails_callback_removal rails_scope_removal]
     expected_optional_mutators = %w[alias_swap cardinality_swap visibility_removal rails_persistence argument_removal argument_swap]
     expected_known_mutators = expected_default_mutators + expected_optional_mutators
     assert_equal expected_default_mutators, Rbymtnts::Mutators::DEFAULT_NAMES
@@ -1289,6 +1289,66 @@ class TestConfig < Minitest::Test
       YAML
       err = assert_raises(Rbymtnts::ConfigError) { Rbymtnts::Config.load(root: dir) }
       assert_match(/cannot be in both enabled_mutators and disabled_mutators: rails_callback_removal/, err.message)
+    end
+  end
+
+  def test_collection_mutators_config_enable_disable_ignore_and_conflict
+    names = %w[array_element_removal hash_element_removal collection_empty]
+    Dir.mktmpdir do |dir|
+      default_config = Rbymtnts::Config.load(root: dir, list: true)
+      names.each { |name| assert_includes default_config.generator_mutators, name }
+
+      # Listing default mutators in enabled_mutators changes nothing, and an ignore rule names exactly one of them
+      names.each do |name|
+        File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+          test_command: ruby -e true
+          enabled_mutators:
+            - #{name}
+          ignore:
+            - path: lib/legacy
+              mutators:
+                - #{name}
+            - method: Catalog#codes
+              mutators:
+                - #{name}
+        YAML
+        enabled_config = Rbymtnts::Config.load(root: dir)
+        assert_equal Rbymtnts::Mutators::DEFAULT_NAMES, enabled_config.generator_mutators
+        assert enabled_config.ignored?(build_mutation(file_path: "lib/legacy/catalog.rb", mutator: name, method_scope: nil))
+        assert enabled_config.ignored?(build_mutation(file_path: "lib/catalog.rb", mutator: name, method_scope: "Catalog#codes"))
+        refute enabled_config.ignored?(build_mutation(file_path: "lib/catalog.rb", mutator: name, method_scope: "Catalog#names"))
+        (names - [name]).each do |other|
+          refute enabled_config.ignored?(build_mutation(file_path: "lib/legacy/catalog.rb", mutator: other, method_scope: nil))
+          refute enabled_config.ignored?(build_mutation(file_path: "lib/catalog.rb", mutator: other, method_scope: "Catalog#codes"))
+        end
+      end
+
+      # Disabling one leaves the other two selected
+      names.each do |name|
+        File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+          test_command: ruby -e true
+          disabled_mutators:
+            - #{name}
+        YAML
+        disabled_config = Rbymtnts::Config.load(root: dir)
+        assert_equal [name], disabled_config.disabled_mutators
+        assert disabled_config.ignored?(build_mutation(file_path: "lib/catalog.rb", mutator: name, method_scope: nil))
+        (names - [name]).each do |other|
+          refute disabled_config.ignored?(build_mutation(file_path: "lib/catalog.rb", mutator: other, method_scope: nil))
+        end
+      end
+
+      names.each do |name|
+        File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+          test_command: ruby -e true
+          enabled_mutators:
+            - #{name}
+          disabled_mutators:
+            - #{name}
+        YAML
+        err = assert_raises(Rbymtnts::ConfigError) { Rbymtnts::Config.load(root: dir) }
+        assert_match(/cannot be in both enabled_mutators and disabled_mutators: #{name}/, err.message)
+      end
     end
   end
 
