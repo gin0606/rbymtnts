@@ -376,6 +376,40 @@ class TestCommentDirectives < Minitest::Test
     assert_equal 6, ignored_count
   end
 
+  def test_directives_ignore_rescue_body_inline_next_line_block_and_per_body
+    source = <<~RUBY
+      def load(path)
+        read(path)
+      rescue KeyError
+        :missing # rbymtnts:disable rescue_body -- callers check for a missing key
+      rescue TypeError
+        # rbymtnts:disable-next-line rescue_body
+        :wrong
+      rescue IOError
+        # rbymtnts:disable rescue_body
+        :io
+        # rbymtnts:enable rescue_body
+      rescue ArgumentError
+        log
+        :bad
+      rescue RangeError
+        log
+        :far # rbymtnts:disable rescue_body
+      end
+
+      def parse(s) = Integer(s) rescue 0 # rbymtnts:disable rescue_body
+      def size = count rescue -1
+    RUBY
+
+    directives = Rbymtnts::CommentDirectives.parse(source, file_path: "lib/load.rb")
+    generator = Rbymtnts::Generator.for_mutators(["rescue_body"])
+    active, ignored_count = generator.generate_filtered("lib/load.rb", source) { |m| directives.ignored?(m) }
+
+    assert_equal [[13, "log\n  :bad"], [21, "-1"]], active.map { |m| [m.start_line, m.original] }
+    # Ignored: inline(1) + next-line(1) + block(1) + inline on the last line of a body(1) + modifier(1) = 5
+    assert_equal 5, ignored_count
+  end
+
   def test_directives_ignore_collection_mutators_inline_next_line_block_and_per_element
     source = <<~RUBY
       class Catalog

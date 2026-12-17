@@ -426,7 +426,7 @@ class TestMutators < Minitest::Test
 
   def test_default_mutators_include_all_default_categories
     assert_equal(
-      %w[boolean conditional case_branch logical comparison arithmetic method_body method_call safe_navigation numeric_literal numeric_boundary string_literal string_interpolation heredoc array_element_removal hash_element_removal collection_empty superclass_removal mixin_removal declaration_removal attr_accessor statement_removal rails_validation_removal rails_callback_removal rails_scope_removal],
+      %w[boolean conditional case_branch rescue_body logical comparison arithmetic method_body method_call safe_navigation numeric_literal numeric_boundary string_literal string_interpolation heredoc array_element_removal hash_element_removal collection_empty superclass_removal mixin_removal declaration_removal attr_accessor statement_removal rails_validation_removal rails_callback_removal rails_scope_removal],
       Rbymtnts::Generator.default_mutators.map(&:name)
     )
     refute_includes Rbymtnts::Generator.default_mutators.map(&:name), "alias_swap"
@@ -7680,6 +7680,565 @@ class TestMutators < Minitest::Test
     )
     assert_equal " # 少\n         ", euc_mutations.fetch(0).replacement
     assert_equal ["       when \"一\" # 少"], euc_mutations.fetch(2).after_lines
+  end
+
+  def test_rescue_body_is_default_and_mutates_only_rescue_bodies
+    assert_includes Rbymtnts::Generator.default_mutators.map(&:name), "rescue_body"
+
+    source = <<~RUBY
+      class Store
+        def fetch(key)
+          @data.fetch(key)
+        rescue KeyError => e
+          log(e)
+          default
+        rescue TypeError then raise
+        end
+
+        def parse(text) = Integer(text) rescue 0
+      end
+    RUBY
+    solo = Rbymtnts::Generator.for_mutators(["rescue_body"]).generate("lib/store.rb", source)
+    assert_equal(
+      [
+        replace_once(source, "    log(e)\n    default\n", "    nil\n    \n"),
+        replace_once(source, "then raise", "then nil"),
+        replace_once(source, "rescue 0", "rescue nil")
+      ],
+      solo.map { |m| m.apply(source) }
+    )
+    assert_equal ["Store#fetch", "Store#fetch", "Store#parse"], solo.map(&:method_scope)
+    # No other default mutator gives the same results (statement_removal removes `log(e)` alone, and
+    # method_body the whole method), so none of them is deduplicated away by default
+    assert_equal(
+      solo.map { |m| m.apply(source) },
+      Rbymtnts::Generator.new.generate("lib/store.rb", source).select { |m| m.mutator == "rescue_body" }.map { |m| m.apply(source) }
+    )
+
+    # The bodies are mutated from the node that starts their scope of local variables, once each
+    mutator = Rbymtnts::Mutators::RescueBody.new
+    program = Prism.parse("begin\n  a\nrescue\n  b\nend\n").value
+    assert_equal [["b", "nil"]], mutator.mutate(program).map { |location, text| [location.slice, text] }
+    assert_equal [], mutator.mutate(program.statements.body.first)
+    # Code without rescue is left alone, ensure included
+    ["begin\n  a\nensure\n  b\nend\n", "def f\n  a\nensure\n  b\nend\n", "if a then b else c end\n", "case a\nwhen 1 then b\nend\n"].each do |code|
+      assert_equal [], Rbymtnts::Generator.for_mutators(["rescue_body"]).generate("lib/a.rb", code), code
+    end
+  end
+
+  def test_rescue_body_turns_each_clause_into_nil_and_keeps_the_caught_exceptions_else_and_ensure
+    source = <<~RUBY
+      ->(input, log) {
+        begin
+          log << :try
+          raise KeyError if input == :key
+          raise IOError if input == :io
+          raise ArgumentError if input == :arg
+          :ok
+        rescue KeyError, IndexError => e
+          log << e.class
+          :missing
+        rescue IOError
+          raise
+        rescue ArgumentError
+          retry if log.count(:try) < 2
+          :gave_up
+        else
+          log << :else
+          :done
+        ensure
+          log << :ensure
+        end
+      }
+    RUBY
+    # The value or the exception, and what was done on the way, for a run without an exception and one
+    # with each exception
+    run = lambda do |code|
+      callable = eval(code, binding, __FILE__, __LINE__) # standard:disable Security/Eval
+      %i[none key io arg].map do |input|
+        log = []
+        result = begin
+          callable.call(input, log)
+        rescue => e
+          [:raised, e.class]
+        end
+        [result, log]
+      end
+    end
+    assert_equal(
+      [
+        [:done, %i[try else ensure]],
+        [:missing, [:try, KeyError, :ensure]],
+        [[:raised, IOError], %i[try ensure]],
+        [:gave_up, %i[try try ensure]]
+      ],
+      run.call(source)
+    )
+
+    mutations = Rbymtnts::Generator.for_mutators(["rescue_body"]).generate("lib/fetch.rb", source)
+    expected = [
+      # The exception is still caught, so it gives nil instead of the fallback, and ensure still runs
+      ["    log << e.class\n    :missing\n", "    nil\n    \n", [nil, %i[try ensure]], 1],
+      # It is no longer raised again
+      ["    raise\n  rescue ArgumentError", "    nil\n  rescue ArgumentError", [nil, %i[try ensure]], 2],
+      # Nor retried
+      ["    retry if log.count(:try) < 2\n    :gave_up\n", "    nil\n    \n", [nil, %i[try ensure]], 3]
+    ]
+    assert_equal expected.map { |from, to, _, _| replace_once(source, from, to) }, mutations.map { |m| m.apply(source) }
+    original = run.call(source)
+    expected.zip(mutations).each do |(_, _, changed, index), mutation|
+      results = run.call(mutation.apply(source))
+      # Only the run with the exception that clause catches changes; the run without an exception still
+      # goes through else
+      assert_equal original.each_with_index.map { |result, i| (i == index) ? changed : result }, results, mutation.original
+      assert_equal source.count("\n"), mutation.apply(source).count("\n")
+    end
+  end
+
+  def test_rescue_body_mutates_bodies_of_methods_blocks_lambdas_classes_modules_and_rescue_modifiers
+    # Everything after `rescue` up to `end` is its body, so the rescue clauses of a class or module body come last
+    source = <<~RUBY
+      module Feed
+        class << self
+          setup
+        rescue NameError; retry
+        end
+
+        class Reader
+          def each(items)
+            items.each do |item|
+              yield parse(item)
+            rescue ParseError
+              next
+            end
+            handler = -> do
+              run
+            rescue StandardError => e
+              return e
+            end
+            begin
+              handler.call
+            rescue Timeout::Error
+              begin
+                reconnect
+              rescue IOError
+                close
+              end
+            end
+          end
+
+          def size = count rescue -1
+
+          def first
+            value = items.first rescue default_item
+            value.name rescue value.to_s rescue ""
+          end
+
+          read_config
+        rescue Errno::ENOENT => e
+          raise ConfigError, e.message
+        end
+
+        load_plugins
+      rescue LoadError then warn("no plugins")
+      end
+    RUBY
+    mutations = Rbymtnts::Generator.for_mutators(["rescue_body"]).generate("lib/feed.rb", source)
+    assert_equal(
+      [
+        [43, nil, "warn(\"no plugins\")"],
+        [4, nil, "retry"],
+        [39, nil, "raise ConfigError, e.message"],
+        # The bodies in a method come before those in its blocks and lambdas, and an outer body holding
+        # another rescue clause before that clause's body
+        [22, "Feed::Reader#each", "begin\n          reconnect\n        rescue IOError\n          close\n        end"],
+        [25, "Feed::Reader#each", "close"],
+        [12, "Feed::Reader#each", "next"],
+        [17, "Feed::Reader#each", "return e"],
+        [30, "Feed::Reader#size", "-1"],
+        [33, "Feed::Reader#first", "default_item"],
+        [34, "Feed::Reader#first", "value.to_s"],
+        [34, "Feed::Reader#first", "\"\""]
+      ],
+      mutations.map { |m| [m.start_line, m.method_scope, m.original] }
+    )
+    # Every body becomes nil on its own, keeping its line breaks; the clauses and modifiers stay
+    mutations.each do |mutation|
+      mutated = mutation.apply(source)
+      assert_equal "nil", mutation.replacement.delete("\n ")
+      assert_equal source.count("\n"), mutated.count("\n")
+      assert_equal source.scan(/\brescue\b/).size - mutation.original.scan(/\brescue\b/).size, mutated.scan(/\brescue\b/).size
+    end
+    assert_includes mutations.fetch(3).apply(source), "      rescue Timeout::Error\n        nil\n\n\n\n\n      end\n"
+  end
+
+  def test_rescue_body_keeps_line_breaks_and_comments_and_puts_those_of_a_modifier_before_nil
+    source = <<~RUBY
+      def sync(log)
+        push
+      rescue IOError => e # offline
+        log << e # keep it
+        # then give up
+        log << :given_up; \\
+          :offline
+      end
+    RUBY
+    assert_equal(
+      [replace_once(source, "  log << e # keep it\n  # then give up\n  log << :given_up; \\\n    :offline\n", "  nil # keep it\n  # then give up\n   \n    \n")],
+      Rbymtnts::Generator.for_mutators(["rescue_body"]).generate("lib/sync.rb", source).map { |m| m.apply(source) }
+    )
+
+    # A comment stays whole, with the separators and a backslash at its end
+    commented = "begin\n  a\nrescue\n  log # a, b; c \\\n  b\nend\n"
+    assert_equal(
+      ["begin\n  a\nrescue\n  nil # a, b; c \\\n  \nend\n"],
+      Rbymtnts::Generator.for_mutators(["rescue_body"]).generate("lib/commented.rb", commented).map { |m| m.apply(commented) }
+    )
+
+    # A line break left after nil would end the fallback there, and what follows on its last line would
+    # start a statement: here a rescue clause of the method, which rescues with log.push(:second) as the
+    # exception class list
+    modifier = <<~RUBY
+      def fallback(log)
+        (raise "a") rescue log.push(
+          :first
+        ) rescue log.push(:second)
+        raise "b"
+      end
+    RUBY
+    mutations = Rbymtnts::Generator.for_mutators(["rescue_body"]).generate("lib/fallback.rb", modifier)
+    assert_equal(
+      [
+        replace_once(modifier, "rescue log.push(\n    :first\n  ) rescue", "rescue \n\nnil rescue"),
+        replace_once(modifier, "rescue log.push(:second)", "rescue nil")
+      ],
+      mutations.map { |m| m.apply(modifier) }
+    )
+    run = lambda do |code|
+      log = []
+      error = assert_raises(StandardError) { Class.new { class_eval(code, __FILE__, __LINE__) }.new.fallback(log) } # standard:disable Security/Eval
+      [log, error.message]
+    end
+    assert_equal [[:first], "b"], run.call(modifier)
+    assert_equal [[], "b"], run.call(mutations.fetch(0).apply(modifier))
+    assert_equal [[:first], "b"], run.call(mutations.fetch(1).apply(modifier))
+    mutated_def = Prism.parse(mutations.fetch(0).apply(modifier)).value.statements.body.first
+    assert_instance_of Prism::StatementsNode, mutated_def.body
+  end
+
+  def test_rescue_body_skips_empty_and_nil_bodies_heredocs_and_embedded_documents
+    cases = {
+      # An empty body or one of only nil already gives nil
+      "begin\n  a\nrescue\nend\n" => [],
+      "begin\n  a\nrescue => e\n  # ignored\nend\n" => [],
+      "begin\n  a\nrescue IOError then nil\nend\n" => [],
+      "begin\n  a\nrescue\n  nil; nil\nend\n" => [],
+      "a rescue nil\n" => [],
+      "def f = a rescue nil\n" => [],
+      # A body that returns nil some other way still changes
+      "begin\n  a\nrescue\n  return nil\nend\n" => ["begin\n  a\nrescue\n  nil\nend\n"],
+      "begin\n  a\nrescue\n  log\n  nil\nend\n" => ["begin\n  a\nrescue\n  nil\n  \nend\n"],
+      # A body or a fallback holding a heredoc stays; removing it would leave the heredoc's body behind as code
+      "begin\n  a\nrescue\n  warn(<<~MSG)\n    failed\n  MSG\nend\n" => [],
+      "begin\n  a\nrescue\n  warn <<~MSG, :x\n    failed\n  MSG\n  b\nend\n" => [],
+      "a rescue warn(<<~MSG)\n  failed\nMSG\n" => [],
+      # So does a fallback spanning the body of a heredoc opened before it on its line, but not one on that line
+      "x = foo(<<~MSG) rescue bar(\n  failed\nMSG\n  1\n)\n" => [],
+      "x = foo(<<~MSG) rescue bar\n  failed\nMSG\n" => ["x = foo(<<~MSG) rescue nil\n  failed\nMSG\n"],
+      # An embedded document between the statements is neither a comment nor a separator
+      "begin\n  a\nrescue\n  b\n=begin\nnote\n=end\n  c\nend\n" => [],
+      "begin\n  a\nrescue\n  b\n=begin\nnote\n=end\nend\n" => ["begin\n  a\nrescue\n  nil\n=begin\nnote\n=end\nend\n"]
+    }
+    cases.each do |code, expected|
+      assert_equal expected, Rbymtnts::Generator.for_mutators(["rescue_body"]).generate("lib/a.rb", code).map { |m| m.apply(code) }, code
+    end
+  end
+
+  def test_rescue_body_skips_bodies_that_first_define_a_local_read_after_them_or_hold_the_only_implicit_parameter_reads
+    source = <<~RUBY
+      def load(path, retries = 0)
+        data = nil
+        begin
+          data = read(path)
+        rescue IOError
+          data = {}
+        rescue KeyError => e
+          e = wrap(e)
+          retries += 1
+        rescue TypeError
+          message = "bad"
+        rescue ArgumentError
+          message = "worse"
+          [1].each { |x| fresh = x }
+        rescue IndexError => e
+          text = e.message
+          log(text)
+        rescue RangeError
+          reason = "far"
+          log(reason)
+        end
+        result = compute rescue fallback = 1
+        other = compute rescue result
+        [1].each { warn reason }
+        [data, message, fallback, other]
+      end
+
+      def total(items)
+        sum = 0
+        items.each do |item|
+          sum += item.price
+        rescue NoMethodError
+          sum += 0
+        rescue TypeError
+          kept = 1
+        rescue KeyError
+          missing = item
+          next
+        end
+        missing
+      end
+
+      def poll
+        state = begin
+          fetch
+        rescue Timeout::Error
+          state = :timeout
+        end
+        begin
+          fetch
+        rescue IOError
+          pending = true
+          log(pending)
+        end while pending
+        state
+      end
+
+      def implicit(items)
+        items.map { Integer(_1) rescue _1 }
+        items.map { foo rescue _1 }
+        items.map { foo rescue it }
+        items.map { Integer(it) rescue it.to_s }
+        items.map { _1 + (foo rescue _2) }
+      end
+    RUBY
+    mutations = Rbymtnts::Generator.for_mutators(["rescue_body"]).generate("lib/load.rb", source)
+    before_it_param = RUBY_VERSION < "3.4"
+    assert_equal(
+      [
+        # Assigned before: by the statements of begin, the exception variable, a parameter, an earlier clause
+        [6, "data = {}"],
+        [8, "e = wrap(e)\n    retries += 1"],
+        # The clause with the first `message = ` goes, since the next clause assigns it again before the reads
+        # of it after the begin. The clause first assigning `reason`, read in it and in a block after it, and
+        # the fallback first assigning `fallback` stay: those reads would become method calls
+        [11, "message = \"bad\""],
+        [13, "message = \"worse\"\n    [1].each { |x| fresh = x }"],
+        # A local first assigned and read only in the body goes with it
+        [16, "text = e.message\n    log(text)"],
+        [23, "result"],
+        # A local of the method assigned in a block was defined before it. One of the block itself is first
+        # assigned there, and the read of `missing` after the block is another local's, a method call
+        [33, "sum += 0"],
+        [35, "kept = 1"],
+        [37, "missing = item\n    next"],
+        # Assigned before by the assignment of the begin's value; the local first assigned in a body of a
+        # begin with a `while` modifier is read by its condition after the body
+        [47, "state = :timeout"],
+        [59, "_1"],
+        # `it` and `_1` stay when the fallback holds their only read in the block, which would lose its parameter;
+        # before Ruby 3.4, `it` is a method call rather than the block's parameter
+        *([[61, "it"]] if before_it_param),
+        [62, "it.to_s"]
+      ],
+      mutations.map { |m| [m.start_line, m.original] }
+    )
+  end
+
+  def test_rescue_body_counts_reads_in_receivers_superclasses_and_singleton_targets_but_not_in_nested_bodies
+    source = <<~RUBY
+      class Report
+        begin
+          require "csv"
+        rescue LoadError
+          format = :text
+        rescue NameError
+          engine = Object.new
+        rescue TypeError
+          base = Object
+        rescue ArgumentError
+          owner = Object.new
+        rescue IndexError
+          outer = Module.new
+        rescue RangeError
+          space = Module.new
+        end
+
+        def render(format) = format
+        def engine.name = :engine
+        class Sub < base
+          format = 1
+          format
+        end
+        module Mixin
+          format = 2
+          format
+        end
+        class << owner
+          format = 3
+          format
+        end
+        class outer::Item; end
+        module space::Helpers; end
+      end
+    RUBY
+    # The reads of `format` in the method, class and module bodies are their own locals, but the receiver,
+    # superclass, singleton class target and the namespaces of class and module names are read in the class body
+    assert_equal(
+      ["format = :text"],
+      Rbymtnts::Generator.for_mutators(["rescue_body"]).generate("lib/report.rb", source).map(&:original)
+    )
+  end
+
+  def test_rescue_body_counts_every_kind_of_parameter_and_assignment_as_defining_a_local
+    # Each body assigns one parameter read after it, which stays a local without the body, so each is mutated
+    params = <<~RUBY
+      def call(req, opt = 1, *rest, key:, okey: 2, **opts, &blk)
+        work
+      rescue A then req = 1
+      rescue B then opt = 1
+      rescue C then rest = 1
+      rescue D then key = 1
+      rescue E then okey = 1
+      rescue F then opts = 1
+      rescue G then blk = 1
+      ensure
+        log(req, opt, rest, key, okey, opts, blk)
+      end
+
+      def each(items)
+        items.each do |item, (pair_a, pair_b); local|
+          work
+        rescue A then item = 1
+        rescue B then pair_b = 1
+        rescue C then local = 1
+        ensure
+          log(item, pair_b, local)
+        end
+      end
+    RUBY
+    assert_equal(
+      %w[req opt rest key okey opts blk item pair_b local].map { |name| "#{name} = 1" },
+      Rbymtnts::Generator.for_mutators(["rescue_body"]).generate("lib/call.rb", params).map(&:original)
+    )
+
+    # An operator, `||=` or `&&=` assignment defines the local too when it is the first, and later reads of it
+    # read the local
+    assignments = <<~RUBY
+      def count(items)
+        total = 0
+        begin
+          work
+        rescue A then total += 1
+        rescue B then misses += 1
+        rescue C then cache ||= {}
+        rescue D then flag &&= false
+        rescue E then note = :e
+        rescue F then label = :f
+        end
+        log(note)
+        note = :later
+        label = :later
+        [misses, cache, flag, note, label]
+      end
+    RUBY
+    # A later assignment keeps the local defined only for the reads after it: `note` is read before its
+    # assignment after the begin, and `label` is not
+    assert_equal(
+      ["total += 1", "label = :f"],
+      Rbymtnts::Generator.for_mutators(["rescue_body"]).generate("lib/count.rb", assignments).map(&:original)
+    )
+
+    # Assignments in a block or lambda, which would assign a local of its own without the body, and in
+    # nested method, class, module and singleton class bodies do not define the local for the reads after
+    # them. Of two later assignments, the first one counts
+    later = <<~RUBY
+      def call(items)
+        begin
+          work
+        rescue A then msg = :a
+        rescue B then other = :b
+        rescue C then handler = :c
+        end
+        items.each { msg = :seen }
+        callback = -> { handler = :seen }
+        def helper = (other = 1)
+        [msg, other, handler, callback]
+      end
+
+      def log_twice
+        begin
+          work
+        rescue D then text = :d
+        end
+        text = :first
+        log(text)
+        text = :second
+      end
+
+      class Report
+        begin
+          require "csv"
+        rescue LoadError
+          format = :text
+        end
+        def render = (format = 1)
+        class Sub; format = 2; end
+        module Mixin; format = 3; end
+        class << self; format = 4; end
+        format
+      end
+    RUBY
+    assert_equal(
+      ["text = :d"],
+      Rbymtnts::Generator.for_mutators(["rescue_body"]).generate("lib/later.rb", later).map(&:original)
+    )
+  end
+
+  def test_rescue_body_preserves_bom_crlf_comments_and_non_utf8_encodings
+    crlf_source = "\xEF\xBB\xBFdef 読む\r\n  開く\r\nrescue IOError # 失敗\r\n  記録 # 一\r\n  \"既定\"\r\nend\r\n値 = 読む rescue [\r\n  \"空\"\r\n]\r\n".b
+    mutations = Rbymtnts::Generator.for_mutators(["rescue_body"]).generate("lib/crlf.rb", crlf_source)
+    assert_equal(
+      [
+        # The program's own modifier comes before the method's clause
+        replace_once(crlf_source, "rescue [\r\n  \"空\"\r\n]".b, "rescue \r\n\r\nnil".b),
+        replace_once(crlf_source, "  記録 # 一\r\n  \"既定\"\r\n".b, "  nil # 一\r\n  \r\n".b)
+      ],
+      mutations.map { |m| m.apply(crlf_source) }
+    )
+    assert_equal ["値 = 読む rescue ", "", "nil"], mutations.fetch(0).after_lines
+    assert_equal ["  nil # 一", "  "], mutations.fetch(1).after_lines
+
+    euc_source = <<~RUBY.encode("EUC-JP")
+      # encoding: euc-jp
+      def 読む
+        開く
+      rescue IOError # 失敗
+        "既定" # 値
+      end
+      値 = 読む rescue "空"
+    RUBY
+    euc_mutations = []
+    assert_silent { euc_mutations = Rbymtnts::Generator.for_mutators(["rescue_body"]).generate("lib/euc.rb", euc_source) }
+    euc = ->(text) { text.encode("EUC-JP").b }
+    assert_equal(
+      [
+        replace_once(euc_source.b, euc.call("rescue \"空\""), euc.call("rescue nil")),
+        replace_once(euc_source.b, euc.call("  \"既定\" # 値"), euc.call("  nil # 値"))
+      ],
+      euc_mutations.map { |m| m.apply(euc_source.b) }
+    )
+    assert_equal ["\"空\"", "\"既定\""], euc_mutations.map(&:original)
+    assert_equal ["  nil # 値"], euc_mutations.fetch(1).after_lines
   end
 
   private

@@ -6,6 +6,7 @@ module Rbymtnts
       Boolean::NAME => Boolean,
       Conditional::NAME => Conditional,
       CaseBranch::NAME => CaseBranch,
+      RescueBody::NAME => RescueBody,
       Logical::NAME => Logical,
       Comparison::NAME => Comparison,
       Arithmetic::NAME => Arithmetic,

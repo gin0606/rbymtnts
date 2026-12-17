@@ -2343,6 +2343,97 @@ class TestE2EMutationComparison < Minitest::Test
     end
   end
 
+  def test_rescue_body_matches_manual_execution_for_checks_of_failures_and_of_successes_only
+    original_source = <<~RUBY
+      # frozen_string_literal: true
+
+      class Gateway
+        def self.charge(client, log)
+          client.call
+        rescue ArgumentError
+          log << :invalid
+          raise
+        rescue IOError
+          :offline
+        ensure
+          log << :closed
+        end
+
+        def self.amount(text) = Integer(text) rescue 0
+      end
+    RUBY
+
+    requires = <<~RUBY
+      require "gateway"
+    RUBY
+
+    # Checks the value, the exception raised again and the cleanup when each exception is caught
+    detecting_check = requires + <<~RUBY
+      log = []
+      abort("paid") unless Gateway.charge(-> { :paid }, log) == :paid && log == [:closed]
+      log = []
+      begin
+        Gateway.charge(-> { raise ArgumentError }, log)
+        abort("not raised again")
+      rescue ArgumentError
+      end
+      abort("invalid") unless log == [:invalid, :closed]
+      log = []
+      abort("offline") unless Gateway.charge(-> { raise IOError }, log) == :offline && log == [:closed]
+      abort("amount") unless Gateway.amount("x") == 0 && Gateway.amount("5") == 5
+    RUBY
+
+    # Checks only runs that raise no exception, so no handling going missing is noticed
+    success_check = requires + <<~RUBY
+      log = []
+      abort("paid") unless Gateway.charge(-> { :paid }, log) == :paid && log == [:closed]
+      abort("amount") unless Gateway.amount("5") == 5
+    RUBY
+
+    with_inline_project(
+      "lib/gateway.rb" => original_source,
+      "checks/detecting.rb" => detecting_check,
+      "checks/success.rb" => success_check
+    ) do |project_dir|
+      mut = lambda do |from, to, label|
+        assert_equal 1, original_source.scan(from).size, "Ambiguous fragment for #{label}"
+        expected_mutation(
+          file_path: "lib/gateway.rb",
+          mutator: "rescue_body",
+          expected_source: original_source.sub(from) { to },
+          label: label
+        )
+      end
+
+      expected = [
+        mut.call("    log << :invalid\n    raise\n", "    nil\n    \n", "body raising again turned into nil"),
+        mut.call("rescue IOError\n    :offline", "rescue IOError\n    nil", "fallback body turned into nil"),
+        mut.call("rescue 0", "rescue nil", "rescue modifier fallback turned into nil")
+      ]
+      # Only rescue_body is active, so the comparison covers exactly its mutations
+      config_yaml = "disabled_mutators:\n" + (Rbymtnts::Mutators::DEFAULT_NAMES - %w[rescue_body]).map { |name| "  - #{name}\n" }.join
+      ruby = "#{RbConfig.ruby} -Ilib"
+
+      detecting_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: expected,
+        test_command: "#{ruby} checks/detecting.rb",
+        config_yaml: config_yaml
+      )
+      expected.each { |m| assert_equal "killed", detecting_report.status_for(m), "Unexpected status for #{m.label}" }
+      assert_equal 0, detecting_report.cli_exit_status
+
+      success_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: expected,
+        test_command: "#{ruby} checks/success.rb",
+        config_yaml: config_yaml
+      )
+      expected.each { |m| assert_equal "survived", success_report.status_for(m), "Unexpected status for #{m.label}" }
+      assert_equal 1, success_report.cli_exit_status
+    end
+  end
+
   def test_collection_mutators_match_manual_execution_for_value_checks_and_type_only_checks
     original_source = <<~RUBY
       # frozen_string_literal: true

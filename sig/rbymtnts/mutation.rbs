@@ -685,6 +685,30 @@ module Rbymtnts
       def literal?: (Prism::Node node) -> bool
       def removable?: (Prism::Node node, Hash[Symbol, Integer] reads) -> bool
     end
+
+    class RescueBody
+      include LayoutKeeping
+
+      type scope = [Hash[Symbol, Array[Integer]], Hash[Symbol, Array[Integer]], Hash[Symbol, Integer]]
+
+      NAME: String
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+
+      private
+
+      def scope_roots: (Prism::Node node) -> Array[Prism::Node]
+      def definitions: (Array[Prism::Node] nodes) -> Hash[Symbol, Array[Integer]]
+      def defined_name: (Prism::Node node) -> Symbol?
+      def local_definition: (Prism::Node node) -> (Prism::LocalVariableWriteNode | Prism::LocalVariableOperatorWriteNode | Prism::LocalVariableAndWriteNode | Prism::LocalVariableOrWriteNode | Prism::LocalVariableTargetNode)?
+      def reads: (Array[Prism::Node] roots) -> Hash[Symbol, Array[Integer]]
+      def clause_to_nil: (Prism::RescueNode clause, scope scope) -> [Prism::Location, String]?
+      def fallback_to_nil: (Prism::RescueModifierNode modifier, scope scope) -> [Prism::Location, String]?
+      def nil_only?: (Array[Prism::Node] statements) -> bool
+      def removable?: (Prism::Node node, scope scope) -> bool
+      def read_without_definition?: (Prism::Location location, Array[Integer] definitions, Array[Integer] reads) -> bool
+    end
   end
 
   class Generator

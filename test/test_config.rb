@@ -567,7 +567,7 @@ class TestConfig < Minitest::Test
   end
 
   def test_loads_disabled_mutators_and_ignore_rules_and_matches_and_conditions
-    expected_default_mutators = %w[boolean conditional case_branch logical comparison arithmetic method_body method_call safe_navigation numeric_literal numeric_boundary string_literal string_interpolation heredoc array_element_removal hash_element_removal collection_empty superclass_removal mixin_removal declaration_removal attr_accessor statement_removal rails_validation_removal rails_callback_removal rails_scope_removal]
+    expected_default_mutators = %w[boolean conditional case_branch rescue_body logical comparison arithmetic method_body method_call safe_navigation numeric_literal numeric_boundary string_literal string_interpolation heredoc array_element_removal hash_element_removal collection_empty superclass_removal mixin_removal declaration_removal attr_accessor statement_removal rails_validation_removal rails_callback_removal rails_scope_removal]
     expected_optional_mutators = %w[alias_swap cardinality_swap visibility_removal rails_persistence argument_removal argument_swap]
     expected_known_mutators = expected_default_mutators + expected_optional_mutators
     assert_equal expected_default_mutators, Rbymtnts::Mutators::DEFAULT_NAMES
@@ -1337,6 +1337,54 @@ class TestConfig < Minitest::Test
       YAML
       err = assert_raises(Rbymtnts::ConfigError) { Rbymtnts::Config.load(root: dir) }
       assert_match(/cannot be in both enabled_mutators and disabled_mutators: case_branch/, err.message)
+    end
+  end
+
+  def test_rescue_body_config_enable_disable_ignore_and_conflict
+    Dir.mktmpdir do |dir|
+      default_config = Rbymtnts::Config.load(root: dir, list: true)
+      assert_includes default_config.generator_mutators, "rescue_body"
+      refute default_config.ignored?(build_mutation(file_path: "lib/store.rb", mutator: "rescue_body", method_scope: nil))
+
+      # Listing the default mutator in enabled_mutators changes nothing, and ignore rules name it by path or method
+      File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+        test_command: ruby -e true
+        enabled_mutators:
+          - rescue_body
+        ignore:
+          - path: lib/legacy
+            mutators:
+              - rescue_body
+          - method: Store#fetch
+            mutators:
+              - rescue_body
+      YAML
+      enabled_config = Rbymtnts::Config.load(root: dir)
+      assert_equal Rbymtnts::Mutators::DEFAULT_NAMES, enabled_config.generator_mutators
+      assert enabled_config.ignored?(build_mutation(file_path: "lib/legacy/store.rb", mutator: "rescue_body", method_scope: nil))
+      assert enabled_config.ignored?(build_mutation(file_path: "lib/store.rb", mutator: "rescue_body", method_scope: "Store#fetch"))
+      refute enabled_config.ignored?(build_mutation(file_path: "lib/store.rb", mutator: "rescue_body", method_scope: "Store#parse"))
+      refute enabled_config.ignored?(build_mutation(file_path: "lib/legacy/store.rb", mutator: "conditional", method_scope: nil))
+
+      File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+        test_command: ruby -e true
+        disabled_mutators:
+          - rescue_body
+      YAML
+      disabled_config = Rbymtnts::Config.load(root: dir)
+      assert_equal ["rescue_body"], disabled_config.disabled_mutators
+      assert disabled_config.ignored?(build_mutation(file_path: "lib/store.rb", mutator: "rescue_body", method_scope: nil))
+      refute disabled_config.ignored?(build_mutation(file_path: "lib/store.rb", mutator: "conditional", method_scope: nil))
+
+      File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+        test_command: ruby -e true
+        enabled_mutators:
+          - rescue_body
+        disabled_mutators:
+          - rescue_body
+      YAML
+      err = assert_raises(Rbymtnts::ConfigError) { Rbymtnts::Config.load(root: dir) }
+      assert_match(/cannot be in both enabled_mutators and disabled_mutators: rescue_body/, err.message)
     end
   end
 

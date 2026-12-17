@@ -3310,6 +3310,156 @@ class TestE2ECLI < Minitest::Test
     end
   end
 
+  def test_rescue_body_config_directives_diff_mode_and_output_formats
+    with_clean_git_env do
+      Dir.mktmpdir do |dir|
+        init_git_repo(dir)
+
+        store_source = <<~RUBY
+          class Store
+            def self.fetch(data, key)
+              Integer(data.fetch(key))
+            rescue KeyError
+              :missing
+            rescue TypeError => e
+              raise ArgumentError, e.message
+            end
+
+            def self.parse(text) = Integer(text) rescue :invalid
+          end
+        RUBY
+        write_file(dir, "lib/store.rb", store_source)
+        write_file(dir, "test/store_test.rb", <<~RUBY)
+          require "minitest/autorun"
+          require "store"
+
+          class StoreTest < Minitest::Test
+            def test_store
+              assert_equal 1, Store.fetch({a: "1"}, :a)
+              assert_equal :missing, Store.fetch({}, :a)
+              assert_equal :invalid, Store.parse("x")
+            end
+          end
+        RUBY
+        test_cmd = "#{RbConfig.ruby} -Ilib:test test/store_test.rb"
+        write_file(dir, ".rbymtnts.yml", <<~YAML)
+          test_command: "#{test_cmd}"
+          disabled_mutators:
+            - method_body
+        YAML
+        run_git!(dir, "add", ".")
+        run_git!(dir, "commit", "-m", "initial")
+
+        # 1. Default config: each rescue body and the modifier's fallback becomes nil on its own
+        def_out, def_err, def_status = run_cli(["--list"], chdir: dir)
+        assert_equal 0, def_status.exitstatus, "stderr: #{def_err}"
+        assert_equal "", def_err
+        assert_equal <<~TEXT, def_out
+          lib/store.rb:5 [rescue_body] :missing -> nil
+          lib/store.rb:7 [rescue_body] raise ArgumentError, e.message -> nil
+          lib/store.rb:10 [rescue_body] :invalid -> nil
+          Total: 3 mutations (ignored: 2)
+        TEXT
+
+        # Run (text): only the TypeError clause, whose exception no test raises, survives
+        run_out, run_err, run_status = run_cli([], chdir: dir)
+        assert_equal 1, run_status.exitstatus, "stderr: #{run_err}\nstdout: #{run_out}"
+        assert_progress_only_stderr(run_err, expected_total: 3, workers: 1)
+        assert_includes run_out, "SURVIVED [rescue_body] lib/store.rb:7\n  -    raise ArgumentError, e.message\n  +    nil\n"
+        assert_includes run_out, "Summary: total=3 killed=2 survived=1 timeout=0 ignored=2 score=66.67%"
+
+        # 2. disabled_mutators drops rescue_body and counts its candidates as ignored: method_body(2) + 3
+        write_file(dir, ".rbymtnts.yml", <<~YAML)
+          test_command: "#{test_cmd}"
+          disabled_mutators:
+            - method_body
+            - rescue_body
+        YAML
+        dis_out, dis_err, dis_status = run_cli(["--list"], chdir: dir)
+        assert_equal 0, dis_status.exitstatus, "stderr: #{dis_err}"
+        assert_equal "Total: 0 mutations (ignored: 5)\n", dis_out
+
+        # 3. enabled_mutators and an ignore rule for one method: JSON list and run
+        write_file(dir, ".rbymtnts.yml", <<~YAML)
+          test_command: "#{test_cmd}"
+          enabled_mutators:
+            - rescue_body
+          disabled_mutators:
+            - method_body
+          ignore:
+            - path: lib/store.rb
+              method: Store.parse
+              mutators:
+                - rescue_body
+        YAML
+        json_out, json_err, json_status = run_cli(["--list", "--format", "json"], chdir: dir)
+        assert_equal 0, json_status.exitstatus, "stderr: #{json_err}"
+        list_json = JSON.parse(json_out)
+        assert_equal(
+          [
+            [5, "Store.fetch", ":missing", "nil", ["    nil"]],
+            [7, "Store.fetch", "raise ArgumentError, e.message", "nil", ["    nil"]]
+          ],
+          list_json["mutations"].map { |m| [m["start_line"], m["method_scope"], m["original"], m["replacement"], m["after_lines"]] }
+        )
+        assert_equal ["rescue_body"], list_json["mutations"].map { |m| m["mutator"] }.uniq
+        assert_equal 3, list_json["ignored"]
+
+        run_json_out, run_json_err, run_json_status = run_cli(["--format", "json"], chdir: dir)
+        assert_equal 1, run_json_status.exitstatus, "stderr: #{run_json_err}\nstdout: #{run_json_out}"
+        run_json = JSON.parse(run_json_out)
+        assert_equal %w[killed survived], run_json["mutations"].map { |m| m["status"] }
+        assert_equal 3, run_json.dig("summary", "ignored")
+
+        # 4. Branch change with an inline directive, and an uncommitted change to a rescue body
+        write_file(dir, ".rbymtnts.yml", <<~YAML)
+          test_command: "#{test_cmd}"
+          disabled_mutators:
+            - method_body
+        YAML
+        run_git!(dir, "checkout", "-b", "feature")
+        branch_source = store_source.sub(/^end\n\z/, <<~RUBY)
+
+            def self.load(path)
+              File.read(path)
+            rescue Errno::ENOENT
+              :none # rbymtnts:disable rescue_body -- a missing file is expected
+            rescue IOError
+              :unreadable
+            end
+          end
+        RUBY
+        write_file(dir, "lib/store.rb", branch_source)
+        run_git!(dir, "add", ".")
+        run_git!(dir, "commit", "-m", "add load")
+
+        write_file(dir, "lib/store.rb", branch_source.sub("    :missing\n", "    :missing # absent key\n"))
+
+        # --uncommitted --list extracts only line 5 (method_body of fetch is disabled, so counted as ignored)
+        unc_out, unc_err, unc_status = run_cli(["--uncommitted", "--list"], chdir: dir)
+        assert_equal 0, unc_status.exitstatus, "stderr: #{unc_err}"
+        assert_equal <<~TEXT, unc_out
+          lib/store.rb:5 [rescue_body] :missing -> nil
+          Total: 1 mutations (ignored: 1)
+        TEXT
+
+        # --base main --format json runs the branch and uncommitted lines; the directive-disabled body is ignored
+        base_out, base_err, base_status = run_cli(["--base", "main", "--format", "json"], chdir: dir)
+        assert_equal 1, base_status.exitstatus, "stderr: #{base_err}\nstdout: #{base_out}"
+        parsed = JSON.parse(base_out)
+        assert_equal(
+          [
+            ["rescue_body", 5, ":missing", "killed"],
+            ["rescue_body", 17, ":unreadable", "survived"]
+          ],
+          parsed["mutations"].map { |m| [m["mutator"], m["start_line"], m["original"], m["status"]] }
+        )
+        # Ignored: inline directive(1) + disabled method_body on changed methods(2) = 3
+        assert_equal 3, parsed.dig("summary", "ignored")
+      end
+    end
+  end
+
   def test_collection_mutators_config_directives_diff_mode_and_output_formats
     with_clean_git_env do
       Dir.mktmpdir do |dir|
