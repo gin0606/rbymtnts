@@ -2243,6 +2243,106 @@ class TestE2EMutationComparison < Minitest::Test
     end
   end
 
+  def test_case_branch_matches_manual_execution_for_checks_of_every_branch_and_of_fallbacks_only
+    original_source = <<~RUBY
+      # frozen_string_literal: true
+
+      class Shipping
+        def self.zone(country)
+          case country
+          when "JP", "KR" then :asia
+          when "US"
+            :america
+          else
+            :other
+          end
+        end
+
+        def self.fee(zone)
+          case zone
+          when :asia then 500
+          else 1000
+          end
+        end
+
+        def self.size(weight)
+          case
+          when weight > 10 then :heavy
+          when weight > 1, weight == 1 then :medium
+          else :light
+          end
+        end
+      end
+    RUBY
+
+    requires = <<~RUBY
+      require "shipping"
+    RUBY
+
+    # Checks every clause and condition, and that a value matching the only clause gets its fee
+    detecting_check = requires + <<~RUBY
+      abort("zone") unless %w[JP KR US FR].map { |c| Shipping.zone(c) } == %i[asia asia america other]
+      abort("fee") unless [Shipping.fee(:asia), Shipping.fee(:europe)] == [500, 1000]
+      abort("size") unless [20, 5, 1, 0].map { |w| Shipping.size(w) } == %i[heavy medium medium light]
+    RUBY
+
+    # Checks only the fallback values and that the results are symbols, so no missing branch is noticed
+    fallback_check = requires + <<~RUBY
+      abort("zone") unless Shipping.zone("FR") == :other && Shipping.zone("JP").is_a?(Symbol)
+      abort("fee") unless Shipping.fee(:europe) == 1000
+      abort("size") unless Shipping.size(0) == :light && Shipping.size(5).is_a?(Symbol)
+    RUBY
+
+    with_inline_project(
+      "lib/shipping.rb" => original_source,
+      "checks/detecting.rb" => detecting_check,
+      "checks/fallback.rb" => fallback_check
+    ) do |project_dir|
+      mut = lambda do |from, to, label|
+        assert_equal 1, original_source.scan(from).size, "Ambiguous fragment for #{label}"
+        expected_mutation(
+          file_path: "lib/shipping.rb",
+          mutator: "case_branch",
+          expected_source: original_source.sub(from) { to },
+          label: label
+        )
+      end
+
+      expected = [
+        mut.call("    when \"JP\", \"KR\" then :asia\n", "    \n", "clause with two conditions removed"),
+        mut.call("when \"JP\", \"KR\"", "when \"KR\"", "first condition removed"),
+        mut.call("when \"JP\", \"KR\"", "when \"JP\"", "last condition removed"),
+        mut.call("    when \"US\"\n      :america\n", "    \n      \n", "multi-line clause removed"),
+        mut.call("when :asia then 500", "when :asia then nil", "only clause's body turned into nil"),
+        mut.call("    when weight > 10 then :heavy\n", "    \n", "first clause of a case without a subject removed"),
+        mut.call("    when weight > 1, weight == 1 then :medium\n", "    \n", "last clause before else removed"),
+        mut.call("when weight > 1, weight == 1", "when weight == 1", "first expression condition removed"),
+        mut.call("when weight > 1, weight == 1", "when weight > 1", "last expression condition removed")
+      ]
+      # Only case_branch is active, so the comparison covers exactly its mutations
+      config_yaml = "disabled_mutators:\n" + (Rbymtnts::Mutators::DEFAULT_NAMES - %w[case_branch]).map { |name| "  - #{name}\n" }.join
+      ruby = "#{RbConfig.ruby} -Ilib"
+
+      detecting_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: expected,
+        test_command: "#{ruby} checks/detecting.rb",
+        config_yaml: config_yaml
+      )
+      expected.each { |m| assert_equal "killed", detecting_report.status_for(m), "Unexpected status for #{m.label}" }
+      assert_equal 0, detecting_report.cli_exit_status
+
+      fallback_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: expected,
+        test_command: "#{ruby} checks/fallback.rb",
+        config_yaml: config_yaml
+      )
+      expected.each { |m| assert_equal "survived", fallback_report.status_for(m), "Unexpected status for #{m.label}" }
+      assert_equal 1, fallback_report.cli_exit_status
+    end
+  end
+
   def test_collection_mutators_match_manual_execution_for_value_checks_and_type_only_checks
     original_source = <<~RUBY
       # frozen_string_literal: true

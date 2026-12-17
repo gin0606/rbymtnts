@@ -3148,6 +3148,168 @@ class TestE2ECLI < Minitest::Test
     end
   end
 
+  def test_case_branch_config_directives_diff_mode_and_output_formats
+    with_clean_git_env do
+      Dir.mktmpdir do |dir|
+        init_git_repo(dir)
+
+        kind_source = <<~RUBY
+          class Kind
+            def self.label(x)
+              case x
+              when :a, :b then :ab
+              when :c then :c
+              else :other
+              end
+            end
+
+            def self.size(x)
+              case x
+              when :s then :small
+              end
+            end
+          end
+        RUBY
+        write_file(dir, "lib/kind.rb", kind_source)
+        write_file(dir, "test/kind_test.rb", <<~RUBY)
+          require "minitest/autorun"
+          require "kind"
+
+          class KindTest < Minitest::Test
+            def test_kind
+              assert_equal :ab, Kind.label(:a)
+              assert_equal :c, Kind.label(:c)
+              assert_equal :other, Kind.label(:z)
+              assert_equal :small, Kind.size(:s)
+            end
+          end
+        RUBY
+        test_cmd = "#{RbConfig.ruby} -Ilib:test test/kind_test.rb"
+        write_file(dir, ".rbymtnts.yml", <<~YAML)
+          test_command: "#{test_cmd}"
+          disabled_mutators:
+            - method_body
+        YAML
+        run_git!(dir, "add", ".")
+        run_git!(dir, "commit", "-m", "initial")
+
+        # 1. Default config: clauses and conditions are removed one at a time, and the only clause's body becomes nil
+        def_out, def_err, def_status = run_cli(["--list"], chdir: dir)
+        assert_equal 0, def_status.exitstatus, "stderr: #{def_err}"
+        assert_equal "", def_err
+        assert_equal <<~TEXT, def_out
+          lib/kind.rb:4 [case_branch] when :a, :b then :ab -> 
+          lib/kind.rb:4 [case_branch] :a, -> 
+          lib/kind.rb:4 [case_branch] , :b -> 
+          lib/kind.rb:5 [case_branch] when :c then :c -> 
+          lib/kind.rb:12 [case_branch] :small -> nil
+          Total: 5 mutations (ignored: 2)
+        TEXT
+
+        # Run (text): only the condition :b, which no test passes, survives
+        run_out, run_err, run_status = run_cli([], chdir: dir)
+        assert_equal 1, run_status.exitstatus, "stderr: #{run_err}\nstdout: #{run_out}"
+        assert_progress_only_stderr(run_err, expected_total: 5, workers: 1)
+        assert_includes run_out, "SURVIVED [case_branch] lib/kind.rb:4\n  -    when :a, :b then :ab\n  +    when :a then :ab\n"
+        assert_includes run_out, "Summary: total=5 killed=4 survived=1 timeout=0 ignored=2 score=80.00%"
+
+        # 2. disabled_mutators drops case_branch and counts its candidates as ignored: method_body(2) + 5
+        write_file(dir, ".rbymtnts.yml", <<~YAML)
+          test_command: "#{test_cmd}"
+          disabled_mutators:
+            - method_body
+            - case_branch
+        YAML
+        dis_out, dis_err, dis_status = run_cli(["--list"], chdir: dir)
+        assert_equal 0, dis_status.exitstatus, "stderr: #{dis_err}"
+        assert_equal "Total: 0 mutations (ignored: 7)\n", dis_out
+
+        # 3. enabled_mutators and an ignore rule for one method: JSON list and run
+        write_file(dir, ".rbymtnts.yml", <<~YAML)
+          test_command: "#{test_cmd}"
+          enabled_mutators:
+            - case_branch
+          disabled_mutators:
+            - method_body
+          ignore:
+            - path: lib/kind.rb
+              method: Kind.size
+              mutators:
+                - case_branch
+        YAML
+        json_out, json_err, json_status = run_cli(["--list", "--format", "json"], chdir: dir)
+        assert_equal 0, json_status.exitstatus, "stderr: #{json_err}"
+        list_json = JSON.parse(json_out)
+        assert_equal(
+          [
+            [4, "Kind.label", "when :a, :b then :ab", "", ["    "]],
+            [4, "Kind.label", ":a, ", "", ["    when :b then :ab"]],
+            [4, "Kind.label", ", :b", "", ["    when :a then :ab"]],
+            [5, "Kind.label", "when :c then :c", "", ["    "]]
+          ],
+          list_json["mutations"].map { |m| [m["start_line"], m["method_scope"], m["original"], m["replacement"], m["after_lines"]] }
+        )
+        assert_equal ["case_branch"], list_json["mutations"].map { |m| m["mutator"] }.uniq
+        assert_equal 3, list_json["ignored"]
+
+        run_json_out, run_json_err, run_json_status = run_cli(["--format", "json"], chdir: dir)
+        assert_equal 1, run_json_status.exitstatus, "stderr: #{run_json_err}\nstdout: #{run_json_out}"
+        run_json = JSON.parse(run_json_out)
+        assert_equal %w[killed killed survived killed], run_json["mutations"].map { |m| m["status"] }
+        assert_equal 3, run_json.dig("summary", "ignored")
+
+        # 4. Branch change with an inline directive, and an uncommitted condition added to a clause
+        write_file(dir, ".rbymtnts.yml", <<~YAML)
+          test_command: "#{test_cmd}"
+          disabled_mutators:
+            - method_body
+        YAML
+        run_git!(dir, "checkout", "-b", "feature")
+        branch_source = kind_source.sub(/^end\n\z/, <<~RUBY)
+
+            def self.tone(x)
+              case x
+              when :red then :warm # rbymtnts:disable case_branch -- the theme tests check the colors
+              when :blue then :cool
+              end
+            end
+          end
+        RUBY
+        write_file(dir, "lib/kind.rb", branch_source)
+        run_git!(dir, "add", ".")
+        run_git!(dir, "commit", "-m", "add tone")
+
+        write_file(dir, "lib/kind.rb", branch_source.sub("when :c then :c", "when :c, :d then :c"))
+
+        # --uncommitted --list extracts only line 5 (method_body of label is disabled, so counted as ignored)
+        unc_out, unc_err, unc_status = run_cli(["--uncommitted", "--list"], chdir: dir)
+        assert_equal 0, unc_status.exitstatus, "stderr: #{unc_err}"
+        assert_equal <<~TEXT, unc_out
+          lib/kind.rb:5 [case_branch] when :c, :d then :c -> 
+          lib/kind.rb:5 [case_branch] :c, -> 
+          lib/kind.rb:5 [case_branch] , :d -> 
+          Total: 3 mutations (ignored: 1)
+        TEXT
+
+        # --base main --format json runs the branch and uncommitted lines; the directive-disabled clause is ignored
+        base_out, base_err, base_status = run_cli(["--base", "main", "--format", "json"], chdir: dir)
+        assert_equal 1, base_status.exitstatus, "stderr: #{base_err}\nstdout: #{base_out}"
+        parsed = JSON.parse(base_out)
+        assert_equal(
+          [
+            ["case_branch", 5, "when :c, :d then :c", "killed"],
+            ["case_branch", 5, ":c, ", "killed"],
+            ["case_branch", 5, ", :d", "survived"],
+            ["case_branch", 19, "when :blue then :cool", "survived"]
+          ],
+          parsed["mutations"].map { |m| [m["mutator"], m["start_line"], m["original"], m["status"]] }
+        )
+        # Ignored: inline directive(1) + disabled method_body on changed methods(2) = 3
+        assert_equal 3, parsed.dig("summary", "ignored")
+      end
+    end
+  end
+
   def test_collection_mutators_config_directives_diff_mode_and_output_formats
     with_clean_git_env do
       Dir.mktmpdir do |dir|

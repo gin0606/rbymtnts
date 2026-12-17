@@ -251,7 +251,7 @@ Rules:
 
 ## Mutators
 
-24 default mutators are enabled out of the box, and opt-in mutators can be added via `enabled_mutators`. Generated mutations that produce invalid Ruby syntax (as parsed by Prism) or duplicate another mutation on the same file are automatically skipped. Unselected opt-in mutators are skipped before generation and are not counted in `ignored`.
+25 default mutators are enabled out of the box, and opt-in mutators can be added via `enabled_mutators`. Generated mutations that produce invalid Ruby syntax (as parsed by Prism) or duplicate another mutation on the same file are automatically skipped. Unselected opt-in mutators are skipped before generation and are not counted in `ignored`.
 
 ### Default Mutators
 
@@ -259,6 +259,7 @@ Rules:
 | --- | --- | --- |
 | `boolean` | `true` → `false`, `false` → `true` | |
 | `conditional` | `if` / `elsif` / `unless` / `? :` condition → `true`, `false` | Skips redundant replacement when condition is already `true` or `false`, and skips conditions containing heredocs. |
+| `case_branch` | Each `when` clause of a `case` with two or more clauses → removed, one at a time; each condition of a `when` with two or more conditions → removed, one at a time; the body of the only `when` clause → `nil` (e.g., `case x when 1 then a when 2, 3 then b end` → without `when 1 then a` / without `when 2, 3 then b` / `when 3 then b` / `when 2 then b`) | Covers `case` with and without a subject (`case x` / `case`), clauses with `then`, `;`, or a line break, splat conditions (`when *LIST`), and nested `case` (each mutated on its own). A `case` needs at least one `when`, so the only clause is not removed; its body becomes `nil`, so a value that matches it gives `nil` instead of reaching `else` (an empty body, already `nil`, is left alone). Removing a clause keeps the line breaks and comments in it, so the lines after it do not move. A condition goes with its separating comma; the last one goes with the comma before it even across a line break, since a comma left at the end of the line would make the body a condition. `else` is never removed. Excludes `case`/`in` pattern matching, the clauses at the end whose bodies give `nil` (empty or `nil`) and whose conditions are all literals (numbers, strings, symbols, `nil`, `true`, `false`, and ranges of them), and their conditions, when `else` gives `nil` too (empty, `nil`, or no `else`), since a value matching them gives `nil` either way and no other condition is skipped or newly reached, clauses, conditions, and bodies that contain a heredoc or span the body of one opened earlier on their line, that may define a local variable of the enclosing scope (`when 1 then y = 2`), since later reads of it would become method calls, and that hold the only reads in the `case` of an implicit parameter of the enclosing block (`_1`..`_9`, `it`), since the block's parameters could change. |
 | `logical` | `&&` ↔ `\|\|`, `and` ↔ `or`, unary `!x` / `not x` → `x` | Preserves `not(x)` parentheses; skips explicit dot-call `x.!`. |
 | `comparison` | `==` ↔ `!=`, `<` → `<=` / `>`, `<=` → `<`, `>` → `>=` / `<`, `>=` → `>` | Binary single-argument calls only (non-splat). |
 | `arithmetic` | `+` ↔ `-`, `*` ↔ `/` | Binary single-argument calls only; excludes unary `+@`/`-@` and compound assignments (`+=`, etc.). |

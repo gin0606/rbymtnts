@@ -339,6 +339,43 @@ class TestCommentDirectives < Minitest::Test
     assert_equal 7, ignored_count
   end
 
+  def test_directives_ignore_case_branch_inline_next_line_block_and_per_condition
+    source = <<~RUBY
+      def label(x)
+        case x
+        when 1 then :one # rbymtnts:disable case_branch -- one is a placeholder
+        # rbymtnts:disable-next-line case_branch
+        when 2, 3 then :few
+        when 4
+          :four
+        # rbymtnts:disable case_branch
+        when 5 then :five
+        # rbymtnts:enable case_branch
+        when 6,
+          7 # rbymtnts:disable case_branch
+          :many
+        end
+      end
+    RUBY
+
+    directives = Rbymtnts::CommentDirectives.parse(source, file_path: "lib/label.rb")
+    generator = Rbymtnts::Generator.for_mutators(["case_branch"])
+    active, ignored_count = generator.generate_filtered("lib/label.rb", source) { |m| directives.ignored?(m) }
+
+    # The removal of the last condition spans only the lines from the comma before it, so a directive on
+    # its line ignores that removal alone, not the removal of the clause, whose lines go on to the body
+    assert_equal(
+      [
+        [6, "when 4\n    :four"],
+        [11, "when 6,\n    7 # rbymtnts:disable case_branch\n    :many"],
+        [11, "6,"]
+      ],
+      active.map { |m| [m.start_line, m.original] }
+    )
+    # Ignored: inline(1) + next-line(the clause and its 2 conditions) + block(1) + condition 7(1) = 6
+    assert_equal 6, ignored_count
+  end
+
   def test_directives_ignore_collection_mutators_inline_next_line_block_and_per_element
     source = <<~RUBY
       class Catalog

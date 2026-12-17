@@ -5,6 +5,7 @@ module Rbymtnts
     DEFAULT_REGISTRY = {
       Boolean::NAME => Boolean,
       Conditional::NAME => Conditional,
+      CaseBranch::NAME => CaseBranch,
       Logical::NAME => Logical,
       Comparison::NAME => Comparison,
       Arithmetic::NAME => Arithmetic,

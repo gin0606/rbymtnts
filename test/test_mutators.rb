@@ -426,7 +426,7 @@ class TestMutators < Minitest::Test
 
   def test_default_mutators_include_all_default_categories
     assert_equal(
-      %w[boolean conditional logical comparison arithmetic method_body method_call safe_navigation numeric_literal numeric_boundary string_literal string_interpolation heredoc array_element_removal hash_element_removal collection_empty superclass_removal mixin_removal declaration_removal attr_accessor statement_removal rails_validation_removal rails_callback_removal rails_scope_removal],
+      %w[boolean conditional case_branch logical comparison arithmetic method_body method_call safe_navigation numeric_literal numeric_boundary string_literal string_interpolation heredoc array_element_removal hash_element_removal collection_empty superclass_removal mixin_removal declaration_removal attr_accessor statement_removal rails_validation_removal rails_callback_removal rails_scope_removal],
       Rbymtnts::Generator.default_mutators.map(&:name)
     )
     refute_includes Rbymtnts::Generator.default_mutators.map(&:name), "alias_swap"
@@ -7265,6 +7265,421 @@ class TestMutators < Minitest::Test
     )
     assert_equal ["表 = {年齢: 3} # 表"], euc_mutations.fetch(0).after_lines
     assert_equal "山田 ", euc_mutations.fetch(3).original
+  end
+
+  def test_case_branch_is_default_and_mutates_only_case_when
+    assert_includes Rbymtnts::Generator.default_mutators.map(&:name), "case_branch"
+
+    source = "def kind(x) = case x when 1 then :one when 2, 3 then :few end\n"
+    solo = Rbymtnts::Generator.for_mutators(["case_branch"]).generate("lib/a.rb", source).map { |m| [m.mutator, m.apply(source)] }
+    assert_equal(
+      [
+        ["case_branch", "def kind(x) = case x  when 2, 3 then :few end\n"],
+        ["case_branch", "def kind(x) = case x when 1 then :one  end\n"],
+        ["case_branch", "def kind(x) = case x when 1 then :one when 3 then :few end\n"],
+        ["case_branch", "def kind(x) = case x when 1 then :one when 2 then :few end\n"]
+      ],
+      solo
+    )
+    # No other default mutator gives the same results, so none of them is deduplicated away by default
+    assert_equal solo, Rbymtnts::Generator.new.generate("lib/a.rb", source).select { |m| m.mutator == "case_branch" }.map { |m| [m.mutator, m.apply(source)] }
+
+    mutator = Rbymtnts::Mutators::CaseBranch.new
+    case_node = Prism.parse("case x\nwhen 1 then a\nwhen 2 then b\nend").value.statements.body.first
+    assert_equal [["when 1 then a", ""], ["when 2 then b", ""]], mutator.mutate(case_node).map { |location, text| [location.slice, text] }
+    # case/in is pattern matching, another node, which is left alone like if
+    ["case x\nin 1 | 2 then a\nin Integer => n then n\nelse b\nend\n", "case x\nin 1 then a\nend\n", "if a then b else c end\n"].each do |code|
+      assert_equal [], mutator.mutate(Prism.parse(code).value.statements.body.first), code
+      assert_equal [], Rbymtnts::Generator.for_mutators(["case_branch"]).generate("lib/a.rb", code), code
+    end
+  end
+
+  def test_case_branch_removes_each_clause_and_each_condition_and_keeps_else
+    source = <<~RUBY
+      ->(x) {
+        case x
+        when 1, 2 then :small
+        when 3
+          :three
+        when *[4, 5]; :listed
+        else
+          :other
+        end
+      }
+    RUBY
+    subjectless = <<~RUBY
+      ->(x) {
+        case
+        when x < 0 then :negative
+        when x == 0, x == 10 then :round
+        else :positive
+        end
+      }
+    RUBY
+    inputs = [1, 2, 3, 4, 5, 6]
+    expected = [
+      # Without a clause, its values reach the next clauses or else
+      ["  when 1, 2 then :small\n", "  \n", %i[other other three listed listed other]],
+      ["when 1, 2", "when 2", %i[other small three listed listed other]],
+      ["when 1, 2", "when 1", %i[small other three listed listed other]],
+      ["  when 3\n    :three\n", "  \n    \n", %i[small small other listed listed other]],
+      ["  when *[4, 5]; :listed\n", "  \n", %i[small small three other other other]]
+    ]
+    subjectless_inputs = [-1, 0, 10, 5]
+    subjectless_expected = [
+      ["  when x < 0 then :negative\n", "  \n", %i[positive round round positive]],
+      ["  when x == 0, x == 10 then :round\n", "  \n", %i[negative positive positive positive]],
+      ["when x == 0, x == 10", "when x == 10", %i[negative positive round positive]],
+      ["when x == 0, x == 10", "when x == 0", %i[negative round positive positive]]
+    ]
+    {source => [inputs, expected], subjectless => [subjectless_inputs, subjectless_expected]}.each do |code, (values, cases)|
+      evaluate = ->(text) { values.map(&eval(text, binding, __FILE__, __LINE__)) } # standard:disable Security/Eval
+      mutations = Rbymtnts::Generator.for_mutators(["case_branch"]).generate("lib/kind.rb", code)
+      assert_equal cases.map { |from, to, _| replace_once(code, from, to) }, mutations.map { |m| m.apply(code) }
+      assert_equal cases.map(&:last), mutations.map { |m| evaluate.call(m.apply(code)) }
+      # else stays, and removing a clause keeps the line count
+      mutations.each do |mutation|
+        assert_includes mutation.apply(code), "else"
+        assert_equal code.count("\n"), mutation.apply(code).count("\n")
+      end
+    end
+
+    # A clause without a body goes too, so its values reach else rather than giving nil
+    empty = "case x\nwhen 0\nwhen 1 then :one\nelse :other\nend\n"
+    assert_equal(
+      ["case x\n\nwhen 1 then :one\nelse :other\nend\n", "case x\nwhen 0\n\nelse :other\nend\n"],
+      Rbymtnts::Generator.for_mutators(["case_branch"]).generate("lib/a.rb", empty).map { |m| m.apply(empty) }
+    )
+  end
+
+  def test_case_branch_turns_the_body_of_a_single_clause_into_nil_instead_of_reaching_else
+    cases = [
+      # [code, the body turned into nil, results for 1 and 2 before and after]
+      ["case x\nwhen 1 then :one\nelse :other\nend", "case x\nwhen 1 then nil\nelse :other\nend", [:one, :other], [nil, :other]],
+      ["case x\nwhen 1 then :one\nend", "case x\nwhen 1 then nil\nend", [:one, nil], [nil, nil]],
+      ["case x; when 1; :one; else :other; end", "case x; when 1; nil; else :other; end", [:one, :other], [nil, :other]],
+      ["case x when 1 then :one else :other end", "case x when 1 then nil else :other end", [:one, :other], [nil, :other]],
+      ["case\nwhen x == 1\n  :one\nelse\n  :other\nend", "case\nwhen x == 1\n  nil\nelse\n  :other\nend", [:one, :other], [nil, :other]],
+      # Line breaks and comments between the statements and in them stay
+      ["case x\nwhen 1\n  log << :hit # hit\n  # checked\n  log << :seen; :one\nelse\n  :other\nend",
+        "case x\nwhen 1\n  nil # hit\n  # checked\n  \nelse\n  :other\nend", [:one, :other], [nil, :other]],
+      ["case x\nwhen 1 then\n  [\n    :one\n  ].first\nelse :other\nend", "case x\nwhen 1 then\n  nil\n\n\nelse :other\nend", [:one, :other], [nil, :other]],
+      # A nested case is the body of the outer single clause
+      ["case x\nwhen 1\n  case y\n  when 2 then :two\n  when 3 then :three\n  end\nelse :other\nend",
+        "case x\nwhen 1\n  nil\n\n\n\nelse :other\nend", [:two, :other], [nil, :other]]
+    ]
+    evaluate = lambda do |text|
+      [1, 2].map { |value| eval("->(x, y = 2, log = []) {\n#{text}\n}", binding, __FILE__, __LINE__).call(value) } # standard:disable Security/Eval
+    end
+    cases.each do |code, mutated, before, after|
+      assert_equal before, evaluate.call(code), code
+      body_mutations = Rbymtnts::Generator.for_mutators(["case_branch"]).generate("lib/a.rb", code).select { |m| m.replacement.start_with?("nil") }
+      assert_equal [mutated], body_mutations.map { |m| m.apply(code) }, code
+      assert_equal after, evaluate.call(mutated), code
+      assert_equal code.count("\n"), mutated.count("\n"), code
+    end
+
+    nested = Rbymtnts::Generator.for_mutators(["case_branch"]).generate("lib/a.rb", cases.last.first)
+    assert_equal(
+      [
+        "case x\nwhen 1\n  nil\n\n\n\nelse :other\nend",
+        "case x\nwhen 1\n  case y\n  \n  when 3 then :three\n  end\nelse :other\nend",
+        "case x\nwhen 1\n  case y\n  when 2 then :two\n  \n  end\nelse :other\nend"
+      ],
+      nested.map { |m| m.apply(cases.last.first) }
+    )
+
+    # The conditions of the only clause are removed too; the clause itself never is
+    multi = "case x\nwhen 1, 2 then :low\nelse :other\nend\n"
+    assert_equal(
+      ["case x\nwhen 2 then :low\nelse :other\nend\n", "case x\nwhen 1 then :low\nelse :other\nend\n", "case x\nwhen 1, 2 then nil\nelse :other\nend\n"],
+      Rbymtnts::Generator.for_mutators(["case_branch"]).generate("lib/a.rb", multi).map { |m| m.apply(multi) }
+    )
+    # An empty body is already nil, and a nil body is unchanged
+    ["case x\nwhen 1\nelse :other\nend\n", "case x\nwhen 1 then nil\nelse :other\nend\n", "case x\nwhen 1 then\nend\n"].each do |code|
+      assert_equal [], Rbymtnts::Generator.for_mutators(["case_branch"]).generate("lib/a.rb", code), code
+    end
+  end
+
+  def test_case_branch_keeps_line_breaks_comments_and_conditions_apart_from_the_body
+    source = <<~RUBY
+      ->(x) {
+        case x
+        when :a, # first
+             :b # second
+          :ab
+        when :c,
+             :d then :cd
+        when :e then "e
+      e"
+        end
+      }
+    RUBY
+    expected = [
+      ["  when :a, # first\n       :b # second\n    :ab\n", "   # first\n        # second\n    \n", [nil, nil, :cd, :cd, "e\ne"]],
+      # The first condition goes with its comma, keeping the comment and the line break after it
+      ["  when :a, # first\n", "  when # first\n", [nil, :ab, :cd, :cd, "e\ne"]],
+      # The last goes with the comma before it, even on a line of its own: a comma left at the end of a
+      # line would make the next line a condition
+      ["  when :a, # first\n       :b # second\n", "  when :a # first\n        # second\n", [:ab, nil, :cd, :cd, "e\ne"]],
+      ["  when :c,\n       :d then :cd\n", "  \n       \n", [:ab, :ab, nil, nil, "e\ne"]],
+      ["  when :c,\n", "  when \n", [:ab, :ab, nil, :cd, "e\ne"]],
+      ["  when :c,\n       :d then :cd\n", "  when :c\n        then :cd\n", [:ab, :ab, :cd, nil, "e\ne"]],
+      # Line breaks inside the code of a removed clause stay too
+      ["  when :e then \"e\ne\"\n", "  \n\n", [:ab, :ab, :cd, :cd, nil]]
+    ]
+    mutations = Rbymtnts::Generator.for_mutators(["case_branch"]).generate("lib/label.rb", source)
+    assert_equal expected.map { |from, to, _| replace_once(source, from, to) }, mutations.map { |m| m.apply(source) }
+    evaluate = ->(text) { %i[a b c d e].map(&eval(text, binding, __FILE__, __LINE__)) } # standard:disable Security/Eval
+    assert_equal [:ab, :ab, :cd, :cd, "e\ne"], evaluate.call(source)
+    assert_equal expected.map(&:last), mutations.map { |m| evaluate.call(m.apply(source)) }
+    mutations.each { |m| assert_equal source.count("\n"), m.apply(source).count("\n") }
+    assert_equal [[3, 5], [3, 3], [3, 4], [6, 7], [6, 6], [6, 7], [8, 9]], mutations.map { |m| [m.start_line, m.end_line] }
+
+    # A line continuation in a removed clause keeps its line break without the backslash
+    continued = "case x\nwhen 1 \\\n  then :one\nwhen 2 then :two\nend\n"
+    assert_equal(
+      ["case x\n \n  \nwhen 2 then :two\nend\n", "case x\nwhen 1 \\\n  then :one\n\nend\n"],
+      Rbymtnts::Generator.for_mutators(["case_branch"]).generate("lib/a.rb", continued).map { |m| m.apply(continued) }
+    )
+  end
+
+  def test_case_branch_skips_heredocs_local_definitions_implicit_block_parameters_and_embedded_documents
+    source = <<~RUBY
+      def call(x, items, log)
+        case x
+        when 1 then log.push(<<~TEXT)
+          one
+        TEXT
+        when <<~KEY, 2
+          two
+        KEY
+          :two
+        when 3 then y = 3
+        when (z = 4), 5 then :four
+        when 6
+      =begin
+      note
+      =end
+          :six
+        when 7,
+          <<~SEVEN
+            seven
+          SEVEN
+          :seven
+        when 8 then :eight
+        when <<~LIST,
+          a, b; c
+        LIST
+          9
+          :nine
+        end
+        log.push(<<~MSG, case x when 9
+          message
+        MSG
+          :nine
+        when 10 then :ten end)
+        [y, z]
+      end
+
+      def implicit(items)
+        items.map { case it when 1 then it when 2 then :two end }
+        items.map { case _1 when 1 then _2 when 2 then :two end }
+        items.map { case :k when 1 then it when 2 then :two end }
+        items.map { case 1 when 1 then it end }
+        items.map { case _1 when 1, _2 then :a end }
+      end
+    RUBY
+
+    mutations = Rbymtnts::Generator.for_mutators(["case_branch"]).generate("lib/call.rb", source)
+    before_it_param = RUBY_VERSION < "3.4"
+    assert_equal(
+      [
+        # The condition after a heredoc on its line goes, but not the heredoc's clause or condition
+        [6, ", 2"],
+        [11, ", 5"],
+        [17, "7,"],
+        [22, "when 8 then :eight"],
+        # The last condition 9 would go with the comma before it, which is across the body of a heredoc, so it stays
+        # A clause that starts on the line of a heredoc opened before it would take the heredoc's body
+        [33, "when 10 then :ten"],
+        # `it` is still read by the subject, and the second clause reads no implicit parameter
+        [38, "when 1 then it"],
+        [38, "when 2 then :two"],
+        [39, "when 2 then :two"],
+        # Before Ruby 3.4, `it` is a method call rather than the block's parameter
+        *([[40, "when 1 then it"]] if before_it_param),
+        [40, "when 2 then :two"],
+        *([[41, "it"]] if before_it_param),
+        [42, "1, "],
+        [42, ":a"]
+      ],
+      mutations.map { |m| [m.start_line, m.original] }
+    )
+  end
+
+  def test_case_branch_removes_each_of_many_conditions_and_every_statement_of_a_clause
+    evaluate = lambda do |text|
+      [1, 2, 3, 4].map { |value| eval("->(x, log = []) {\n#{text}\n}", binding, __FILE__, __LINE__).call(value) } # standard:disable Security/Eval
+    end
+    cases = {
+      # Every condition of three, on one line or on lines of their own
+      "case x\nwhen 1, 2, 3 then :a\nelse :b\nend\n" => [
+        ["case x\nwhen 2, 3 then :a\nelse :b\nend\n", %i[b a a b]],
+        ["case x\nwhen 1, 3 then :a\nelse :b\nend\n", %i[a b a b]],
+        ["case x\nwhen 1, 2 then :a\nelse :b\nend\n", %i[a a b b]],
+        ["case x\nwhen 1, 2, 3 then nil\nelse :b\nend\n", [nil, nil, nil, :b]]
+      ],
+      "case x\nwhen 1,\n     2,\n     3\n  :a\nelse :b\nend\n" => [
+        ["case x\nwhen \n     2,\n     3\n  :a\nelse :b\nend\n", %i[b a a b]],
+        ["case x\nwhen 1,\n     \n     3\n  :a\nelse :b\nend\n", %i[a b a b]],
+        ["case x\nwhen 1,\n     2\n     \n  :a\nelse :b\nend\n", %i[a a b b]],
+        ["case x\nwhen 1,\n     2,\n     3\n  nil\nelse :b\nend\n", [nil, nil, nil, :b]]
+      ],
+      # Every statement of a removed clause goes, not only the first
+      "case x\nwhen 1 then :a\nwhen 2\n  log << 2\n  :b\nelse :c\nend\n" => [
+        ["case x\n\nwhen 2\n  log << 2\n  :b\nelse :c\nend\n", %i[c b c c]],
+        ["case x\nwhen 1 then :a\n\n  \n  \nelse :c\nend\n", %i[a c c c]]
+      ]
+    }
+    cases.each do |code, expected|
+      mutations = Rbymtnts::Generator.for_mutators(["case_branch"]).generate("lib/a.rb", code)
+      assert_equal expected.map(&:first), mutations.map { |m| m.apply(code) }, code
+      assert_equal expected.map(&:last), mutations.map { |m| evaluate.call(m.apply(code)) }, code
+    end
+  end
+
+  def test_case_branch_skips_undetectable_last_clauses_later_heredocs_local_bodies_and_heredoc_bodies_between_conditions
+    cases = {
+      # Without else, or with an else giving nil, a last clause giving nil with literal conditions gives the
+      # same nil when it or its condition is gone, so only the earlier clause goes
+      "case x\nwhen 1 then :a\nwhen 2, 3 # ignored\nend\n" => ["case x\n\nwhen 2, 3 # ignored\nend\n"],
+      "case x\nwhen 1 then :a\nwhen 2, 3 then nil\nelse\nend\n" => ["case x\n\nwhen 2, 3 then nil\nelse\nend\n"],
+      "case x\nwhen 1, 2\nend\n" => [],
+      "case x\nwhen 1, 2 then nil\nelse nil\nend\n" => [],
+      # So do all such clauses at the end, not only the last
+      "case x\nwhen 1 then :a\nwhen 2, 3 then nil\nwhen 4\nend\n" => ["case x\n\nwhen 2, 3 then nil\nwhen 4\nend\n"],
+      "case x\nwhen 1, 2 then nil\nwhen 3 then nil\nend\n" => [],
+      # A clause giving nil before one that does not stays
+      "case x\nwhen 1\nwhen 2 then :b\nwhen 3\nend\n" => ["case x\n\nwhen 2 then :b\nwhen 3\nend\n", "case x\nwhen 1\n\nwhen 3\nend\n"],
+      # Literals of every kind and ranges of them, however many clauses hold them
+      "case x\nwhen 1 then :a\nwhen :b, \"c\", nil, 1.5, 2r, 3i, true, false, 1..2, ..\"z\" then nil\nwhen 3\nwhen 4\nend\n" => [
+        "case x\n\nwhen :b, \"c\", nil, 1.5, 2r, 3i, true, false, 1..2, ..\"z\" then nil\nwhen 3\nwhen 4\nend\n"
+      ],
+      # Other conditions can raise or have side effects, whether they are left out or newly reached, so a
+      # clause holding one stays, and so do the clauses before it
+      "def f(x)\n  case\n  when x.is_a?(Integer) then :int\n  when x.nil? then nil\n  when x.empty? then nil\n  end\nend\n" => [
+        "def f(x)\n  case\n  \n  when x.nil? then nil\n  when x.empty? then nil\n  end\nend\n",
+        "def f(x)\n  case\n  when x.is_a?(Integer) then :int\n  \n  when x.empty? then nil\n  end\nend\n",
+        "def f(x)\n  case\n  when x.is_a?(Integer) then :int\n  when x.nil? then nil\n  \n  end\nend\n"
+      ],
+      "case x\nwhen 1 then :a\nwhen f, 2\nwhen 3\nend\n" => [
+        "case x\n\nwhen f, 2\nwhen 3\nend\n",
+        "case x\nwhen 1 then :a\n\nwhen 3\nend\n",
+        "case x\nwhen 1 then :a\nwhen 2\nwhen 3\nend\n",
+        "case x\nwhen 1 then :a\nwhen f\nwhen 3\nend\n"
+      ],
+      "case x\nwhen 1 then :a\nwhen String\nend\n" => ["case x\n\nwhen String\nend\n", "case x\nwhen 1 then :a\n\nend\n"],
+      "case x\nwhen 1 then :a\nwhen /b/\nend\n" => ["case x\n\nwhen /b/\nend\n", "case x\nwhen 1 then :a\n\nend\n"],
+      "case x\nwhen 1 then :a\nwhen y..2\nend\n" => ["case x\n\nwhen y..2\nend\n", "case x\nwhen 1 then :a\n\nend\n"],
+      "case x\nwhen 1 then :a\nwhen 2...y\nend\n" => ["case x\n\nwhen 2...y\nend\n", "case x\nwhen 1 then :a\n\nend\n"],
+      "case x\nwhen 1 then :a\nwhen \"\#{y}\"\nend\n" => ["case x\n\nwhen \"\#{y}\"\nend\n", "case x\nwhen 1 then :a\n\nend\n"],
+      "case x\nwhen 1 then :a\nwhen 2, f then nil\nend\n" => [
+        "case x\n\nwhen 2, f then nil\nend\n",
+        "case x\nwhen 1 then :a\n\nend\n",
+        "case x\nwhen 1 then :a\nwhen f then nil\nend\n",
+        "case x\nwhen 1 then :a\nwhen 2 then nil\nend\n"
+      ],
+      "def f(x, m)\n  case x\n  when 1 then :a\n  when m\n  end\nend\n" => [
+        "def f(x, m)\n  case x\n  \n  when m\n  end\nend\n",
+        "def f(x, m)\n  case x\n  when 1 then :a\n  \n  end\nend\n"
+      ],
+      "case x\nwhen f, g\nend\n" => ["case x\nwhen g\nend\n", "case x\nwhen f\nend\n"],
+      "case x\nwhen 1 then :a\nwhen *M\nend\n" => ["case x\n\nwhen *M\nend\n", "case x\nwhen 1 then :a\n\nend\n"],
+      "case x\nwhen 1 then :a\nwhen A::B\nend\n" => ["case x\n\nwhen A::B\nend\n", "case x\nwhen 1 then :a\n\nend\n"],
+      "case x\nwhen 1 then :a\nwhen `y`\nend\n" => ["case x\n\nwhen `y`\nend\n", "case x\nwhen 1 then :a\n\nend\n"],
+      "case x\nwhen 1 then :a\nwhen :\"\#{y}\"\nend\n" => ["case x\n\nwhen :\"\#{y}\"\nend\n", "case x\nwhen 1 then :a\n\nend\n"],
+      # Another else value, or a last body that is not nil, keeps the last clause and its conditions
+      "case x\nwhen 1 then :a\nwhen 2, 3\nelse :other\nend\n" => [
+        "case x\n\nwhen 2, 3\nelse :other\nend\n",
+        "case x\nwhen 1 then :a\n\nelse :other\nend\n",
+        "case x\nwhen 1 then :a\nwhen 3\nelse :other\nend\n",
+        "case x\nwhen 1 then :a\nwhen 2\nelse :other\nend\n"
+      ],
+      "case x\nwhen 1\nwhen 2 then :b\nend\n" => ["case x\n\nwhen 2 then :b\nend\n", "case x\nwhen 1\n\nend\n"],
+      # A later clause holding a heredoc stays; removing it would leave the heredoc's body behind as code
+      "case x\nwhen 1 then :a\nwhen 2 then foo(<<~T)\n  body\nT\nend\n" => ["case x\n\nwhen 2 then foo(<<~T)\n  body\nT\nend\n"],
+      # The only clause's body defining a local read after the case stays
+      "def f(x)\n  case x\n  when 1 then y = 2\n  end\n  y\nend\n" => [],
+      # The body of a heredoc opened on the line of the condition before the last one lies between them,
+      # even when it holds only separators (`<<""` ends at an empty line)
+      "foo(<<\"\", case x when 1,\n, ;\n\n  2 then :x\nwhen 3 then :y end)\n" => [
+        "foo(<<\"\", case x when \n, ;\n\n  2 then :x\nwhen 3 then :y end)\n",
+        "foo(<<\"\", case x when 1,\n, ;\n\n  2 then :x\n end)\n"
+      ],
+      # An embedded document between the conditions is neither a comment nor a separator, so the last stays
+      "case x\nwhen 1,\n=begin\na, b\n=end\n  2 then :a\nelse :b\nend\n" => [
+        "case x\nwhen \n=begin\na, b\n=end\n  2 then :a\nelse :b\nend\n",
+        "case x\nwhen 1,\n=begin\na, b\n=end\n  2 then nil\nelse :b\nend\n"
+      ]
+    }
+    cases.each do |code, expected|
+      assert_equal expected, Rbymtnts::Generator.for_mutators(["case_branch"]).generate("lib/a.rb", code).map { |m| m.apply(code) }, code
+    end
+  end
+
+  def test_case_branch_preserves_bom_crlf_comments_and_non_utf8_encodings
+    crlf_source = "\xEF\xBB\xBF区分 = case 値\r\nwhen 1, # 一\r\n  2\r\n  \"小\"\r\nelse\r\n  \"他\"\r\nend\r\n".b
+    mutations = Rbymtnts::Generator.for_mutators(["case_branch"]).generate("lib/crlf.rb", crlf_source)
+    assert_equal(
+      [
+        replace_once(crlf_source, "when 1, # 一\r\n".b, "when # 一\r\n".b),
+        replace_once(crlf_source, "when 1, # 一\r\n  2\r\n".b, "when 1 # 一\r\n  \r\n".b),
+        replace_once(crlf_source, "  \"小\"\r\n".b, "  nil\r\n".b)
+      ],
+      mutations.map { |m| m.apply(crlf_source) }
+    )
+    assert_equal ["when 1 # 一", "  "], mutations.fetch(1).after_lines
+    removed = "x = case 値\r\nwhen 1 # 一\r\n  \"小\"\r\nwhen 2 then \"中\"\r\nend\r\n"
+    assert_equal(
+      ["x = case 値\r\n # 一\r\n  \r\nwhen 2 then \"中\"\r\nend\r\n", "x = case 値\r\nwhen 1 # 一\r\n  \"小\"\r\n\r\nend\r\n"].map(&:b),
+      Rbymtnts::Generator.for_mutators(["case_branch"]).generate("lib/crlf.rb", removed).map { |m| m.apply(removed) }
+    )
+    # Without comments too, and inside the removed code, every kept line break keeps its carriage return
+    plain = "case x\r\nwhen 1\r\n  :one\r\nwhen 2 then [\r\n  :two\r\n].first\r\nend\r\n"
+    assert_equal(
+      ["case x\r\n\r\n  \r\nwhen 2 then [\r\n  :two\r\n].first\r\nend\r\n", "case x\r\nwhen 1\r\n  :one\r\n\r\n\r\n\r\nend\r\n"].map(&:b),
+      Rbymtnts::Generator.for_mutators(["case_branch"]).generate("lib/crlf.rb", plain).map { |m| m.apply(plain) }
+    )
+    single = "case x\r\nwhen 1 then [\r\n  :one\r\n].first\r\nelse :b\r\nend\r\n"
+    assert_equal(
+      ["case x\r\nwhen 1 then nil\r\n\r\n\r\nelse :b\r\nend\r\n".b],
+      Rbymtnts::Generator.for_mutators(["case_branch"]).generate("lib/crlf.rb", single).map { |m| m.apply(single) }
+    )
+
+    euc_source = <<~RUBY.encode("EUC-JP")
+      # encoding: euc-jp
+      区分 = case 値
+             when "一", "二" # 少
+               "少"
+             when "三"
+               "多"
+             end
+    RUBY
+    euc_mutations = []
+    assert_silent { euc_mutations = Rbymtnts::Generator.for_mutators(["case_branch"]).generate("lib/euc.rb", euc_source) }
+    euc = ->(text) { text.encode("EUC-JP").b }
+    assert_equal(
+      [
+        replace_once(euc_source.b, euc.call("when \"一\", \"二\" # 少\n         \"少\"\n"), euc.call(" # 少\n         \n")),
+        replace_once(euc_source.b, euc.call("\"一\", "), euc.call("")),
+        replace_once(euc_source.b, euc.call(", \"二\""), euc.call("")),
+        replace_once(euc_source.b, euc.call("when \"三\"\n         \"多\"\n"), euc.call("\n         \n"))
+      ],
+      euc_mutations.map { |m| m.apply(euc_source.b) }
+    )
+    assert_equal " # 少\n         ", euc_mutations.fetch(0).replacement
+    assert_equal ["       when \"一\" # 少"], euc_mutations.fetch(2).after_lines
   end
 
   private
