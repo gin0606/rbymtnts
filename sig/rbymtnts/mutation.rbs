@@ -650,12 +650,25 @@ module Rbymtnts
       def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
     end
 
-    class CaseBranch
+    module LayoutKeeping
       include ArgumentList
 
-      NAME: String
       CLAUSE_GAP: Regexp
       DROPPED_IN_GAP: Regexp
+
+      private
+
+      def keep_layout: (Prism::Location location, Array[Prism::Location] parts, String head) -> [Prism::Location, String]?
+      def source_text: (Prism::Location location, String bytes) -> String
+      def kept_gap: (String gap) -> String
+      def line_breaks: (Prism::Location location) -> String
+    end
+
+    class CaseBranch
+      include ArgumentList
+      include LayoutKeeping
+
+      NAME: String
       LITERALS: Array[Class]
 
       def name: () -> String
@@ -667,10 +680,6 @@ module Rbymtnts
       def body_to_nil: (Prism::WhenNode clause, Hash[Symbol, Integer] reads) -> [Prism::Location, String]?
       def condition_removals: (Prism::WhenNode clause, Hash[Symbol, Integer] reads) -> Array[[Prism::Location, String]]
       def last_condition_removal: (Prism::Location location, Prism::Location previous, Prism::Location item) -> [Prism::Location, String]?
-      def keep_layout: (Prism::Location location, Array[Prism::Location] parts, String head) -> [Prism::Location, String]?
-      def source_text: (Prism::Location location, String bytes) -> String
-      def kept_gap: (String gap) -> String
-      def line_breaks: (Prism::Location location) -> String
       def nil_body?: (Prism::StatementsNode? statements) -> bool
       def undetectable?: (Prism::WhenNode clause) -> bool
       def literal?: (Prism::Node node) -> bool
