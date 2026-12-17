@@ -3946,6 +3946,137 @@ class TestE2ECLI < Minitest::Test
     end
   end
 
+  def test_symbol_literal_config_directives_diff_mode_and_unselected_by_default
+    with_clean_git_env do
+      Dir.mktmpdir do |dir|
+        init_git_repo(dir)
+
+        order_source = <<~RUBY
+          module Order
+            def self.status(paid) = paid ? :paid : :pending
+
+            def self.kind = :retail
+          end
+        RUBY
+        write_file(dir, "lib/order.rb", order_source)
+        write_file(dir, "lib/legacy/flag.rb", <<~RUBY)
+          module Flag
+            def self.value = :on
+          end
+        RUBY
+        write_file(dir, "test/order_test.rb", <<~RUBY)
+          require "minitest/autorun"
+          require "order"
+          require "legacy/flag"
+
+          class OrderTest < Minitest::Test
+            def test_status
+              assert_equal :paid, Order.status(true)
+              assert_kind_of Symbol, Order.status(false)
+            end
+
+            def test_flag
+              assert_equal :on, Flag.value
+            end
+          end
+        RUBY
+        test_cmd = "#{RbConfig.ruby} -Ilib test/order_test.rb"
+        write_file(dir, ".rbymtnts.yml", <<~YAML)
+          test_command: "#{test_cmd}"
+          disabled_mutators:
+            - method_body
+            - conditional
+        YAML
+        run_git!(dir, "add", ".")
+        run_git!(dir, "commit", "-m", "initial")
+
+        # 1. Default config: symbol_literal is neither generated nor counted in ignored
+        # (ignored: method_body for the 3 defs + conditional true/false for the ternary)
+        def_out, def_err, def_status = run_cli(["--list"], chdir: dir)
+        assert_equal 0, def_status.exitstatus, "stderr: #{def_err}"
+        refute_includes def_out, "[symbol_literal]"
+        assert_includes def_out, "Total: 0 mutations (ignored: 5)"
+
+        # 2. enabled_mutators + path ignore rule: text and JSON list
+        write_file(dir, ".rbymtnts.yml", <<~YAML)
+          test_command: "#{test_cmd}"
+          enabled_mutators:
+            - symbol_literal
+          disabled_mutators:
+            - method_body
+            - conditional
+          ignore:
+            - path: lib/legacy
+              mutators:
+                - symbol_literal
+        YAML
+        list_out, list_err, list_status = run_cli(["--list"], chdir: dir)
+        assert_equal 0, list_status.exitstatus, "stderr: #{list_err}"
+        assert_equal "", list_err
+        assert_includes list_out, "lib/order.rb:2 [symbol_literal] :paid -> :__rbymtnts__"
+        assert_includes list_out, "lib/order.rb:2 [symbol_literal] :pending -> :__rbymtnts__"
+        assert_includes list_out, "lib/order.rb:4 [symbol_literal] :retail -> :__rbymtnts__"
+        refute_includes list_out, "lib/legacy/flag.rb"
+        # Ignored: the 5 default candidates + symbol_literal in lib/legacy(1) = 6
+        assert_includes list_out, "Total: 3 mutations (ignored: 6)"
+
+        json_out, json_err, json_status = run_cli(["--list", "--format", "json"], chdir: dir)
+        assert_equal 0, json_status.exitstatus, "stderr: #{json_err}"
+        list_json = JSON.parse(json_out)
+        assert_equal(
+          [
+            [2, "symbol_literal", "Order.status", ":paid", ["  def self.status(paid) = paid ? :__rbymtnts__ : :pending"]],
+            [2, "symbol_literal", "Order.status", ":pending", ["  def self.status(paid) = paid ? :paid : :__rbymtnts__"]],
+            [4, "symbol_literal", "Order.kind", ":retail", ["  def self.kind = :__rbymtnts__"]]
+          ],
+          list_json["mutations"].map { |m| [m["start_line"], m["mutator"], m["method_scope"], m["original"], m["after_lines"]] }
+        )
+        assert_equal 6, list_json["ignored"]
+
+        # 3. Run (text): the value of status(true) is compared, while status(false) is only checked to be
+        # a Symbol and kind is not checked, so those two survive
+        run_out, run_err, run_status = run_cli([], chdir: dir)
+        assert_equal 1, run_status.exitstatus, "stderr: #{run_err}\nstdout: #{run_out}"
+        assert_progress_only_stderr(run_err, expected_total: 3, workers: 1)
+        assert_includes run_out, "SURVIVED [symbol_literal] lib/order.rb:2"
+        assert_includes run_out, "SURVIVED [symbol_literal] lib/order.rb:4"
+        assert_includes run_out, "Summary: total=3 killed=1 survived=2 timeout=0 ignored=6 score=33.33%"
+
+        # 4. Branch change with an inline directive, and an uncommitted change
+        run_git!(dir, "checkout", "-b", "feature")
+        branch_source = order_source.sub(
+          /^end\n\z/,
+          "  def self.channel = :web # rbymtnts:disable symbol_literal -- any channel is accepted\nend\n"
+        )
+        write_file(dir, "lib/order.rb", branch_source)
+        run_git!(dir, "add", ".rbymtnts.yml", "lib/order.rb")
+        run_git!(dir, "commit", "-m", "add branch lines")
+
+        write_file(dir, "lib/order.rb", branch_source.sub(/^end\n\z/, "  def self.region = %s(east)\nend\n"))
+
+        # --uncommitted --list extracts only the new line 6
+        unc_out, unc_err, unc_status = run_cli(["--uncommitted", "--list"], chdir: dir)
+        assert_equal 0, unc_status.exitstatus, "stderr: #{unc_err}"
+        assert_includes unc_out, "lib/order.rb:6 [symbol_literal] %s(east) -> %s(__rbymtnts__)"
+        # Ignored: method_body for region
+        assert_includes unc_out, "Total: 1 mutations (ignored: 1)"
+
+        # --base main --format json runs lines 5-6; the inline-disabled symbol on line 5 is ignored
+        base_out, base_err, base_status = run_cli(["--base", "main", "--format", "json"], chdir: dir)
+        assert_equal 1, base_status.exitstatus, "stderr: #{base_err}\nstdout: #{base_out}"
+        parsed = JSON.parse(base_out)
+        assert_equal(
+          [
+            [6, "symbol_literal", "%s(east)", ["  def self.region = %s(__rbymtnts__)"], "survived"]
+          ],
+          parsed["mutations"].map { |m| [m["start_line"], m["mutator"], m["original"], m["after_lines"], m["status"]] }
+        )
+        # Ignored: symbol_literal inline(1) + method_body(2)
+        assert_equal 3, parsed.dig("summary", "ignored")
+      end
+    end
+  end
+
   private
 
   def run_cli(args, chdir:, env: {})

@@ -709,6 +709,41 @@ module Rbymtnts
       def removable?: (Prism::Node node, scope scope) -> bool
       def read_without_definition?: (Prism::Location location, Array[Integer] definitions, Array[Integer] reads) -> bool
     end
+
+    class SymbolLiteral
+      include ClassDeclaration
+
+      NAME: String
+      REPLACEMENT: String
+      FIRST_NAME_CALLS: Array[Symbol]
+      ALL_NAME_CALLS: Array[Symbol]
+      CALLBACK_CALLS: Array[Symbol]
+      CALLBACK_KINDS: Array[String]
+      REDUCE_CALLS: Array[Symbol]
+      MEMBER_CALLS: Hash[Symbol, Array[Symbol]]
+      MODEL_FIRST_NAME_CALLS: Array[Symbol]
+      MODEL_ALL_NAME_CALLS: Array[Symbol]
+      CONTROLLER_FIRST_NAME_CALLS: Array[Symbol]
+      CONTROLLER_ALL_NAME_CALLS: Array[Symbol]
+      FUSING_BYTE: Regexp
+
+      @value_symbols: Set[Prism::SymbolNode]?
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+
+      private
+
+      def record_value_symbols: (Prism::ProgramNode program) -> Set[Prism::SymbolNode]
+      def call_names: (Prism::CallNode call) -> Array[Prism::Node]
+      def hash_key_names: (Prism::CallNode call) -> Array[Prism::Node]
+      def callback_kind?: (Prism::Node argument) -> bool
+      def member_call?: (Prism::CallNode call) -> bool
+      def rails_declaration_names: (Prism::ClassNode | Prism::ModuleNode node) -> Array[Prism::Node]
+      def positional_arguments: (Prism::CallNode call) -> Array[Prism::Node]
+      def listed_names: (Prism::Node argument) -> Array[Prism::Node]
+      def following_byte: (Prism::Location location) -> String
+    end
   end
 
   class Generator

@@ -2905,6 +2905,106 @@ class TestE2EMutationComparison < Minitest::Test
     end
   end
 
+  def test_symbol_literal_matches_manual_execution_for_value_checks_and_type_only_checks
+    ticket_source = <<~RUBY
+      class Ticket
+        attr_reader :state
+        STATES = %i[open closed].freeze
+
+        def initialize(state = :open) = (@state = state)
+
+        def closed? = state == :closed
+
+        def summary = {state: state, priority: :"high priority"}
+
+        def names = STATES.map(&:to_s)
+
+        def escalate = label(:urgent)
+
+        def label(name) = send(:format_label, name)
+
+        def format_label(name) = name
+      end
+    RUBY
+
+    # Compares the values the symbols carry
+    detecting_check = <<~RUBY
+      require "ticket"
+
+      ticket = Ticket.new
+      abort("states: \#{Ticket::STATES.inspect}") unless Ticket::STATES == [:open, :closed]
+      abort("state: \#{ticket.state.inspect}") unless ticket.state == :open
+      abort("closed?") unless !ticket.closed? && Ticket.new(:closed).closed?
+      abort("summary: \#{ticket.summary.inspect}") unless ticket.summary == {state: :open, priority: :"high priority"}
+      abort("names: \#{ticket.names.inspect}") unless ticket.names == %w[open closed]
+      abort("escalate: \#{ticket.escalate.inspect}") unless ticket.escalate == :urgent
+    RUBY
+
+    # Only checks that the values are symbols (or booleans)
+    type_only_check = <<~RUBY
+      require "ticket"
+
+      ticket = Ticket.new
+      abort("states") unless Ticket::STATES.all?(Symbol)
+      abort("state") unless ticket.state.is_a?(Symbol)
+      abort("closed?") unless [true, false].include?(Ticket.new(:closed).closed?)
+      abort("summary") unless ticket.summary.values.all?(Symbol)
+      abort("names") unless ticket.names.all?(String)
+      abort("escalate") unless ticket.escalate.is_a?(Symbol)
+    RUBY
+
+    with_inline_project(
+      "lib/ticket.rb" => ticket_source,
+      "checks/detecting.rb" => detecting_check,
+      "checks/type_only.rb" => type_only_check
+    ) do |project_dir|
+      mut = lambda do |from, to, label|
+        assert_equal 1, ticket_source.scan(from).size, "Ambiguous fragment for #{label}"
+        expected_mutation(
+          file_path: "lib/ticket.rb",
+          mutator: "symbol_literal",
+          expected_source: ticket_source.sub(from) { to },
+          label: label
+        )
+      end
+
+      # attr_reader's name, the hash key, &:to_s and send's method name are left alone
+      expected = [
+        mut.call("%i[open closed]", "%i[__rbymtnts__ closed]", "first state"),
+        mut.call("%i[open closed]", "%i[open __rbymtnts__]", "second state"),
+        mut.call("state = :open", "state = :__rbymtnts__", "default state"),
+        mut.call("== :closed", "== :__rbymtnts__", "compared state"),
+        mut.call(":\"high priority\"", ":\"__rbymtnts__\"", "hash value"),
+        mut.call("label(:urgent)", "label(:__rbymtnts__)", "argument")
+      ]
+      # Only symbol_literal is active, so the comparison covers exactly its mutations
+      config_yaml = "enabled_mutators:\n  - symbol_literal\ndisabled_mutators:\n" +
+        Rbymtnts::Mutators::DEFAULT_NAMES.map { |name| "  - #{name}\n" }.join
+      ruby = "#{RbConfig.ruby} -Ilib"
+      target_paths = ["lib/ticket.rb"]
+
+      detecting_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: expected,
+        test_command: "#{ruby} checks/detecting.rb",
+        target_paths: target_paths,
+        config_yaml: config_yaml
+      )
+      expected.each { |m| assert_equal "killed", detecting_report.status_for(m), "Unexpected status for #{m.label}" }
+      assert_equal 0, detecting_report.cli_exit_status
+
+      type_only_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: expected,
+        test_command: "#{ruby} checks/type_only.rb",
+        target_paths: target_paths,
+        config_yaml: config_yaml
+      )
+      expected.each { |m| assert_equal "survived", type_only_report.status_for(m), "Unexpected status for #{m.label}" }
+      assert_equal 1, type_only_report.cli_exit_status
+    end
+  end
+
   private
 
   def fixture_project(name)

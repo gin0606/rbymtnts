@@ -3879,7 +3879,7 @@ class TestMutators < Minitest::Test
 
   def test_visibility_removal_is_optional_and_selectable
     refute_includes Rbymtnts::Generator.default_mutators.map(&:name), "visibility_removal"
-    assert_equal %w[alias_swap cardinality_swap visibility_removal rails_persistence argument_removal argument_swap], Rbymtnts::Mutators::OPTIONAL_NAMES
+    assert_equal %w[alias_swap cardinality_swap visibility_removal rails_persistence argument_removal argument_swap symbol_literal], Rbymtnts::Mutators::OPTIONAL_NAMES
     assert_equal %w[visibility_removal], Rbymtnts::Mutators.build(%w[visibility_removal]).map(&:name)
 
     source = "class Account\n  private\n  def pin; end\nend\n"
@@ -8241,6 +8241,396 @@ class TestMutators < Minitest::Test
     assert_equal ["  nil # 値"], euc_mutations.fetch(1).after_lines
   end
 
+  def test_symbol_literal_is_optional_and_replaces_each_value_symbol_keeping_its_delimiters
+    refute_includes Rbymtnts::Generator.default_mutators.map(&:name), "symbol_literal"
+    assert_equal %w[symbol_literal], Rbymtnts::Mutators.build(%w[symbol_literal]).map(&:name)
+
+    source = <<~'RUBY'
+      class Order
+        STATES = %i[draft paid].freeze
+        LABELS = %I[open closed#{1}]
+
+        def initialize(kind = :retail, mode: :fast)
+          @state = :draft
+          @notes = {kind => :"to do", :legacy => %s(old), level: :high}
+        end
+
+        def paid? = @state == :paid
+        def pending? = (:draft != @state)
+        def status = (return :unknown if @state.nil?; @state)
+        def advance(event) = (case event; when :pay then :paid; end)
+        def matches?(value) = (case value; in {state: :paid} | [:paid, *] then true; else false; end)
+        def tag(key) = notify(@notes[:legacy], key, priority: :low)
+        def label = :"#{@state}" == :draft.to_s ? "draft: #{:x}" : throw(:halt)
+        def operators = [:+, :<=>, :[]=, :ok?, :name=, :@state, :@@count, :$stdout, :Const]
+      end
+    RUBY
+    mutations = Rbymtnts::Generator.for_mutators(["symbol_literal"]).generate("lib/order.rb", source)
+    # Symbols in %i/%I lose no colon and gain none; quoted and %s symbols keep their delimiters
+    assert_equal(
+      [
+        [2, "draft", "__rbymtnts__"], [2, "paid", "__rbymtnts__"], [3, "open", "__rbymtnts__"],
+        [5, ":retail", ":__rbymtnts__"], [5, ":fast", ":__rbymtnts__"],
+        [6, ":draft", ":__rbymtnts__"],
+        [7, ":\"to do\"", ":\"__rbymtnts__\""], [7, "%s(old)", "%s(__rbymtnts__)"], [7, ":high", ":__rbymtnts__"],
+        [10, ":paid", ":__rbymtnts__"], [11, ":draft", ":__rbymtnts__"], [12, ":unknown", ":__rbymtnts__"],
+        [13, ":pay", ":__rbymtnts__"], [13, ":paid", ":__rbymtnts__"],
+        [14, ":paid", ":__rbymtnts__"], [14, ":paid", ":__rbymtnts__"],
+        [15, ":legacy", ":__rbymtnts__"], [15, ":low", ":__rbymtnts__"],
+        [16, ":draft", ":__rbymtnts__"], [16, ":x", ":__rbymtnts__"], [16, ":halt", ":__rbymtnts__"],
+        [17, ":+", ":__rbymtnts__"], [17, ":<=>", ":__rbymtnts__"], [17, ":[]=", ":__rbymtnts__"],
+        [17, ":ok?", ":__rbymtnts__"], [17, ":name=", ":__rbymtnts__"], [17, ":@state", ":__rbymtnts__"],
+        [17, ":@@count", ":__rbymtnts__"], [17, ":$stdout", ":__rbymtnts__"], [17, ":Const", ":__rbymtnts__"]
+      ],
+      mutations.map { |m| [m.start_line, m.original, m.replacement] }
+    )
+    assert_equal [nil, nil, nil, "Order#initialize", "Order#initialize"], mutations.first(5).map(&:method_scope)
+    assert_equal ["  STATES = %i[__rbymtnts__ paid].freeze"], mutations.fetch(0).after_lines
+    assert_equal ["  LABELS = %I[__rbymtnts__ closed\#{1}]"], mutations.fetch(2).after_lines
+    assert_equal ["    @notes = {kind => :\"__rbymtnts__\", :legacy => %s(old), level: :high}"], mutations.fetch(6).after_lines
+
+    # Each result still parses, and the replaced symbol has the value :__rbymtnts__ in place of the original
+    mutations.each do |m|
+      mutated = m.apply(source)
+      assert Prism.parse(mutated).success?, "Expected valid Ruby:\n#{mutated}"
+      before = Prism.parse(source).value
+      after = Prism.parse(mutated).value
+      originals = symbol_values(before)
+      changed = originals.zip(symbol_values(after)).reject { |a, b| a == b }
+      assert_equal 1, changed.size, "Expected one changed symbol for #{m.original} on line #{m.start_line}"
+      assert_equal "__rbymtnts__", changed.first.last
+    end
+
+    # A node is only mutated once the program around it has been read
+    mutator = Rbymtnts::Mutators::SymbolLiteral.new
+    program = Prism.parse("x = :a\n").value
+    symbol = program.statements.body.first.value
+    assert_equal [], mutator.mutate(symbol)
+    assert_equal [], mutator.mutate(program)
+    assert_equal [[":a", ":__rbymtnts__"]], mutator.mutate(symbol).map { |location, text| [location.slice, text] }
+  end
+
+  def test_symbol_literal_excludes_keys_keywords_block_arguments_alias_undef_interpolated_and_same_value_symbols
+    source = <<~'RUBY'
+      class Config
+        DEFAULTS = {mode: 1, :level => 2, "kind": 3, "x y": 4}
+        alias :size :length
+        alias count length
+        undef :dup, clone
+        def options(mode:, level: 2) = DEFAULTS.merge(mode:, level: level, **{size: 1})
+        def names(items) = items.map(&:name).select(&:"valid?")
+        def match(value) = (case value; in {mode:, level: Integer} then true; end)
+        def build(name) = notify(kind: 1, "label": 2, :rank => 3)
+        def dynamic(name) = [:"#{name}_id", %I[a#{name} b#{name}], :"plain#{1}"]
+        def same = [:__rbymtnts__, :"__rbymtnts__", :"\x5F_rbymtnts__", %s(__rbymtnts__), %i[__rbymtnts__]]
+        def kept = :value
+      end
+    RUBY
+    mutations = Rbymtnts::Generator.for_mutators(["symbol_literal"]).generate("lib/config.rb", source)
+    assert_equal [[12, ":value"]], mutations.map { |m| [m.start_line, m.original] }
+  end
+
+  # The calls whose arguments name methods, variables or constants, with any receiver or none.
+  SYMBOL_FIRST_NAME_CALLS = %w[
+    send __send__ public_send try try! respond_to?
+    method public_method singleton_method instance_method public_instance_method
+    define_method define_singleton_method
+    method_defined? public_method_defined? private_method_defined? protected_method_defined?
+    instance_variable_get instance_variable_set instance_variable_defined? remove_instance_variable
+    class_variable_get class_variable_set class_variable_defined? remove_class_variable
+    const_get const_set const_defined? const_source_location remove_const autoload autoload?
+    local_variable_get local_variable_set local_variable_defined? delegate_missing_to
+    to_enum enum_for run_callbacks reset_callbacks trace_var untrace_var
+    redefine_method redefine_singleton_method silence_redefinition_of_method
+    remove_possible_method remove_possible_singleton_method
+  ].freeze
+  SYMBOL_ALL_NAME_CALLS = %w[
+    attr attr_reader attr_writer attr_accessor
+    private public protected module_function private_class_method public_class_method
+    private_constant public_constant deprecate_constant
+    alias_method remove_method undef_method ruby2_keywords
+    def_delegator def_delegators def_instance_delegator def_instance_delegators
+    def_single_delegator def_single_delegators delegate instance_delegate single_delegate
+    class_attribute mattr_reader mattr_writer mattr_accessor cattr_reader cattr_writer cattr_accessor
+    thread_mattr_reader thread_mattr_writer thread_mattr_accessor
+    thread_cattr_reader thread_cattr_writer thread_cattr_accessor
+    attr_internal attr_internal_reader attr_internal_writer attr_internal_accessor
+    alias_attribute define_callbacks define_model_callbacks define_attribute_methods config_accessor deprecate
+  ].freeze
+
+  def test_symbol_literal_excludes_the_name_positions_of_known_calls_with_any_receiver
+    generator = Rbymtnts::Generator.for_mutators(["symbol_literal"])
+    mutated = ->(code) { generator.generate("lib/a.rb", code).map(&:original) }
+
+    # The first positional argument is a name; the arguments after it and the keyword values are values
+    SYMBOL_FIRST_NAME_CALLS.each do |name|
+      ["#{name}(:n1, :v1, k: :v2)", "obj.#{name} :n1, :v1, k: :v2", "obj&.#{name}((:n1), :v1, k: :v2)"].each do |code|
+        assert_equal %w[:v1 :v2], mutated.call(code), code
+      end
+      assert_equal %w[:v1 :v2], mutated.call("#{name}(:n1, &:n2) if :v1 == #{name}(:n3, :v2)"), name
+      # A splat or an expression in the first position is not looked into
+      assert_equal %w[:v1 :v2], mutated.call("#{name}(*[:v1], :v2)"), name
+      assert_equal %w[:v1 :v2 :v3], mutated.call("#{name}((:v1; :v2), :v3)"), name
+      assert_equal %w[:v1], mutated.call("#{name}((), :v1)"), name
+    end
+
+    # Every positional argument is a name, and so is each element of an array literal given as one,
+    # splatted or not; the keyword values are values
+    SYMBOL_ALL_NAME_CALLS.each do |name|
+      [
+        "#{name} :n1, (:n2), %i[n3 n4], [:n5], *%i[n6], *[:n7], k: :v1", "self.#{name}(:n1, :n2, k: :v1)",
+        "Foo.#{name} :n1, %i[n2], k: :v1", "obj&.#{name}(:n1, [:n2], k: :v1)"
+      ].each do |code|
+        assert_equal %w[:v1], mutated.call(code), code
+      end
+      # So are the elements of array literals used as hash keys (Forwardable's `delegate [:a] => :@x`);
+      # the hash values are values, as keyword values are
+      ["#{name} [:n1, :n2] => :v1, %i[n3] => :v2, :n4 => :v3", "#{name}(:n1, {[:n2] => :v1, **o}, **o, k: :v2)"].each do |code|
+        assert_equal code.include?(":v3") ? %w[:v1 :v2 :v3] : %w[:v1 :v2], mutated.call(code), code
+      end
+      # Without arguments there is nothing to name
+      assert_equal %w[:v1], mutated.call("#{name}\nobj.#{name}\nx = :v1"), name
+      # Arrays nested deeper, splats of anything but an array literal, and parentheses around more than
+      # one statement are values
+      assert_equal %w[:v1 :v2 :v3 :v4], mutated.call("#{name} [[:v1]], *list(:v2), (:v3; :v4), ()"), name
+    end
+
+    # Array literal hash keys elsewhere, including those of a first-position call, are values
+    assert_equal(
+      %w[:v1 :v2 :v3 :v4 :v5 v6],
+      mutated.call("h = {[:v1, :v2] => 1}\nfoo([:v3] => :v4)\nsend(:n1, [:v5] => 1)\nobj.try(:n2, %i[v6] => 1)")
+    )
+
+    # set_callback and skip_callback name a callback chain and methods, except for the kind in the
+    # second position
+    assert_equal(
+      %w[:before :v1 :after :v2 :around :v3 :v4 :v5],
+      mutated.call(<<~RUBY)
+        set_callback :n1, :before, :n2, if: :v1
+        set_callback(:n3, :after, :n4) { :v2 }
+        obj.skip_callback :n5, :around, :n6, :n7
+        skip_callback :n8, :n9
+        set_callback :n10, :n11, :before
+        set_callback :n12, :n13, :n14 if :v3 == :v4
+        callbacks(:v5)
+      RUBY
+    )
+
+    # Without a block, the last positional argument of inject and reduce names the method that
+    # combines the elements; with one, every argument is a value
+    assert_equal(
+      %w[:v1 :v2 :v3 :v4],
+      mutated.call("a.inject(:n1)\na.reduce(:v1, :n2)\na.inject(:v2) { _1 }\na.reduce(:v3, &:n3)\ninject :n4\nreduce(:v4, :n5, **{})")
+    )
+
+    # Struct.new and Data.define name the members; other receivers and names are not looked into
+    assert_equal(
+      %w[:v1 :v2 :v3 :v4 :v5],
+      mutated.call(<<~RUBY)
+        S = Struct.new(:n1, %i[n2], keyword_init: :v1)
+        T = ::Struct.new "Point", :n3
+        D = Data.define(:n4, :n5)
+        E = ::Data.define :n6
+        F = Foo::Struct.new(:v2)
+        G = Struct.define(:v3)
+        H = Data.new(:v4)
+        I = Struct.with(:v5)
+      RUBY
+    )
+
+    # Unknown DSLs, and names that only look like the known ones, take values
+    assert_equal(
+      %w[:v1 :v2 :v3 :v4 :v5 :v6],
+      mutated.call("sends(:v1)\nattribute :v2\nhelper_method :v3\nhas_many :v4\nrespond_to :v5\nobj.send_message(:v6)")
+    )
+  end
+
+  # Rails declarations whose first positional argument names something, and those whose positional
+  # arguments all do.
+  SYMBOL_MODEL_FIRST_NAME_CALLS = %w[
+    scope belongs_to has_one has_many has_and_belongs_to_many has_one_attached has_many_attached
+    has_rich_text attribute enum serialize store composed_of delegated_type
+    has_secure_password has_secure_token generates_token_for
+  ].freeze
+  SYMBOL_MODEL_ALL_NAME_CALLS = %w[
+    validates validates! validate validates_with validates_each validates_associated
+    validates_absence_of validates_acceptance_of validates_comparison_of validates_confirmation_of
+    validates_exclusion_of validates_format_of validates_inclusion_of validates_length_of
+    validates_size_of validates_numericality_of validates_presence_of validates_uniqueness_of
+    before_validation after_validation
+    before_save around_save after_save before_create around_create after_create
+    before_update around_update after_update before_destroy around_destroy after_destroy
+    after_commit after_rollback after_create_commit after_update_commit after_destroy_commit after_save_commit
+    after_initialize after_find after_touch
+    store_accessor attr_readonly normalizes encrypts accepts_nested_attributes_for
+  ].freeze
+  SYMBOL_CONTROLLER_FIRST_NAME_CALLS = %w[layout].freeze
+  SYMBOL_CONTROLLER_ALL_NAME_CALLS = %w[
+    before_action after_action around_action
+    prepend_before_action prepend_after_action prepend_around_action
+    append_before_action append_after_action append_around_action
+    skip_before_action skip_after_action skip_around_action helper_method helper
+  ].freeze
+
+  def test_symbol_literal_excludes_the_name_positions_of_rails_declarations_in_models_controllers_and_concerns
+    generator = Rbymtnts::Generator.for_mutators(["symbol_literal"])
+    # Each declaration as written in a model, controller or concern, with the symbols it should leave
+    # alone (n...) and those it should mutate (v...)
+    declarations = lambda do |firsts, alls|
+      firsts.map { |name| ["#{name} :n1, :v1, if: :v2", %w[:v1 :v2]] } +
+        alls.map { |name| ["#{name} :n1, (:n2), %i[n3], only: %i[v1 v2]", %w[v1 v2]] }
+    end
+    model = declarations.call(SYMBOL_MODEL_FIRST_NAME_CALLS, SYMBOL_MODEL_ALL_NAME_CALLS)
+    controller = declarations.call(SYMBOL_CONTROLLER_FIRST_NAME_CALLS, SYMBOL_CONTROLLER_ALL_NAME_CALLS)
+    {
+      "class Post < ApplicationRecord" => [model, controller],
+      "class Post < ::ActiveRecord::Base" => [model, controller],
+      "class PostsController < ApplicationController" => [controller, model],
+      "class PostsController < ActionController::API" => [controller, model]
+    }.each do |header, (recognized, other)|
+      recognized.each do |declaration, values|
+        code = "#{header}\n  #{declaration}\nend\n"
+        assert_equal values, generator.generate("app/a.rb", code).map(&:original), code
+      end
+      # The other kind's declarations are unknown there, so their symbols are values
+      (other.map(&:first) - recognized.map(&:first)).each do |declaration|
+        code = "#{header}\n  #{declaration}\nend\n"
+        assert_includes generator.generate("app/a.rb", code).map(&:original), ":n1", code
+      end
+    end
+
+    # A concern's included block takes both kinds
+    (model + controller).each do |declaration, values|
+      code = "module Taggable\n  extend ActiveSupport::Concern\n\n  included do\n    #{declaration}\n  end\nend\n"
+      assert_equal values, generator.generate("app/a.rb", code).map(&:original), code
+    end
+
+    # Only receiverless declarations written directly in a recognized body are names; elsewhere
+    # the same calls take values
+    source = <<~RUBY
+      class Post < ApplicationRecord
+        has_many :n1
+        self.has_many :v1
+        with_options(dependent: :v2) { has_many :v3 }
+        has_one :v4 if true
+        def self.build = belongs_to(:v5)
+
+        class Draft
+          has_many :v6
+        end
+      end
+
+      class Admin < Post
+        has_many :v7
+      end
+
+      class Widget < BaseRecord
+        validates :v8
+      end
+
+      class Plain
+        has_many :v9
+      end
+
+      module Trackable
+        included do
+          has_many :v10
+        end
+      end
+
+      module Auditable
+        extend ActiveSupport::Concern
+
+        class_methods do
+          has_many :v11
+        end
+
+        included do
+          has_many :n2
+        end
+      end
+    RUBY
+    assert_equal %w[:v1 :v2 :v3 :v4 :v5 :v6 :v7 :v8 :v9 :v10 :v11], generator.generate("app/a.rb", source).map(&:original)
+  end
+
+  def test_symbol_literal_keeps_an_operator_symbol_apart_from_the_code_after_it
+    source = "a = :+if x\nb = x ? :-: :*\nc = :!unless x\nd = :\"q\"if x\ne = [:a, :b?]\nf = :<=>==x\ng = :a?? 1 : 2\n"
+    mutations = Rbymtnts::Generator.for_mutators(["symbol_literal"]).generate("lib/a.rb", source)
+    assert_equal(
+      [
+        "a = :__rbymtnts__ if x", "b = x ? :__rbymtnts__ : :*", "b = x ? :-: :__rbymtnts__",
+        "c = :__rbymtnts__ unless x", "d = :\"__rbymtnts__\"if x", "e = [:__rbymtnts__, :b?]", "e = [:a, :__rbymtnts__]",
+        "f = :__rbymtnts__ ==x", "g = :__rbymtnts__ ? 1 : 2"
+      ],
+      mutations.map { |m| m.after_lines.join("\n") }
+    )
+    mutations.each do |m|
+      mutated = m.apply(source)
+      assert_equal node_shape(source), node_shape(mutated), mutated
+    end
+  end
+
+  def test_symbol_literal_results_are_its_own_and_leave_the_other_mutators_alone
+    source = <<~RUBY
+      class Order < ApplicationRecord
+        STATES = %i[draft paid]
+        has_many :items, dependent: :destroy
+        validates :total, presence: true
+        private :helper
+
+        def paid? = state == :paid
+        def tags = [:a, :b].map { |tag| tag.to_s }
+        def notify = send(:deliver, :email, retries: 3)
+      end
+    RUBY
+    solo = Rbymtnts::Generator.for_mutators(["symbol_literal"]).generate("app/models/order.rb", source)
+    everything = Rbymtnts::Generator.for_mutators(Rbymtnts::Mutators::NAMES).generate("app/models/order.rb", source)
+    others = Rbymtnts::Generator.for_mutators(Rbymtnts::Mutators::NAMES - ["symbol_literal"]).generate("app/models/order.rb", source)
+    # No other mutator writes :__rbymtnts__, so none of its results is deduplicated away, and the
+    # others' results stay the same
+    assert_equal solo.map { |m| m.apply(source) }, everything.select { |m| m.mutator == "symbol_literal" }.map { |m| m.apply(source) }
+    assert_equal others.map { |m| [m.mutator, m.apply(source)] }, everything.reject { |m| m.mutator == "symbol_literal" }.map { |m| [m.mutator, m.apply(source)] }
+    assert_equal(
+      [[2, "draft"], [2, "paid"], [3, ":destroy"], [7, ":paid"], [8, ":a"], [8, ":b"], [9, ":email"]],
+      solo.map { |m| [m.start_line, m.original] }
+    )
+  end
+
+  def test_symbol_literal_preserves_bom_crlf_comments_and_non_utf8_encodings
+    crlf_source = "\xEF\xBB\xBF状態 = :下書き # 初期\r\n一覧 = %i[\r\n  有効 無効\r\n]\r\n".b
+    mutations = Rbymtnts::Generator.for_mutators(["symbol_literal"]).generate("lib/crlf.rb", crlf_source)
+    assert_equal(
+      [
+        replace_once(crlf_source, ":下書き".b, ":__rbymtnts__".b),
+        replace_once(crlf_source, "有効".b, "__rbymtnts__".b),
+        replace_once(crlf_source, "無効".b, "__rbymtnts__".b)
+      ],
+      mutations.map { |m| m.apply(crlf_source) }
+    )
+    assert_equal ["\uFEFF状態 = :__rbymtnts__ # 初期"], mutations.fetch(0).after_lines
+    assert_equal ["  有効 __rbymtnts__"], mutations.fetch(2).after_lines
+
+    euc_source = <<~RUBY.encode("EUC-JP")
+      # encoding: euc-jp
+      状態 = :"下書き" # 値
+      判定 = 状態 == :完了 ? {名前: :山田} : %s(無)
+    RUBY
+    euc_mutations = []
+    assert_silent { euc_mutations = Rbymtnts::Generator.for_mutators(["symbol_literal"]).generate("lib/euc.rb", euc_source) }
+    euc = ->(text) { text.encode("EUC-JP").b }
+    assert_equal(
+      [
+        replace_once(euc_source.b, euc.call(":\"下書き\""), euc.call(":\"__rbymtnts__\"")),
+        replace_once(euc_source.b, euc.call(":完了"), euc.call(":__rbymtnts__")),
+        replace_once(euc_source.b, euc.call(":山田"), euc.call(":__rbymtnts__")),
+        replace_once(euc_source.b, euc.call("%s(無)"), euc.call("%s(__rbymtnts__)"))
+      ],
+      euc_mutations.map { |m| m.apply(euc_source.b) }
+    )
+    assert_equal [":\"下書き\"", ":完了", ":山田", "%s(無)"], euc_mutations.map(&:original)
+    assert_equal ["状態 = :\"__rbymtnts__\" # 値"], euc_mutations.fetch(0).after_lines
+  end
+
   private
 
   # The only call whose arguments the mutation changed, before and after; nothing else about it changes.
@@ -8307,6 +8697,17 @@ class TestMutators < Minitest::Test
     end
     visit.call(parsed.value)
     names
+  end
+
+  # The value of every symbol in the program, in pre-order.
+  def symbol_values(root)
+    values = []
+    visit = lambda do |node|
+      values << node.unescaped if node.is_a?(Prism::SymbolNode)
+      node.compact_child_nodes.each(&visit)
+    end
+    visit.call(root)
+    values
   end
 
   def replace_once(source, from, to)

@@ -691,6 +691,38 @@ class TestCommentDirectives < Minitest::Test
     assert_equal 0, default_ignored
   end
 
+  def test_directives_ignore_symbol_literal_inline_next_line_block_and_unselected
+    source = <<~RUBY
+      class Order
+        def status(paid)
+          return :paid if paid # rbymtnts:disable symbol_literal -- the caller only checks truthiness
+          # rbymtnts:disable-next-line symbol_literal
+          log(:pending)
+          # rbymtnts:disable symbol_literal
+          notify(:audit, level: :info)
+          # rbymtnts:enable symbol_literal
+          [:draft,
+            :open] # rbymtnts:disable symbol_literal
+        end
+      end
+    RUBY
+
+    directives = Rbymtnts::CommentDirectives.parse(source, file_path: "lib/order.rb")
+    generator = Rbymtnts::Generator.for_mutators(%w[mixin_removal symbol_literal])
+    active, ignored_count = generator.generate_filtered("lib/order.rb", source) { |m| directives.ignored?(m) }
+
+    # Each symbol is a mutation of its own line, so only `:open` on line 10 is ignored there
+    assert_equal [[9, "symbol_literal", ":draft"]], active.map { |m| [m.start_line, m.mutator, m.original] }
+    # Ignored: :paid, :pending, :audit, :info and :open
+    assert_equal 5, ignored_count
+
+    # Without symbol_literal selected, the same directives are valid and nothing is generated or ignored
+    default_active, default_ignored = Rbymtnts::Generator.for_mutators(%w[mixin_removal])
+      .generate_filtered("lib/order.rb", source) { |m| directives.ignored?(m) }
+    assert_empty default_active
+    assert_equal 0, default_ignored
+  end
+
   def test_directives_ignore_rails_persistence_inline_next_line_block_and_unselected
     source = <<~RUBY
       class ImportJob
