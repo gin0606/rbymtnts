@@ -3350,20 +3350,27 @@ class TestMutators < Minitest::Test
     generator = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::StatementRemoval.new])
     mutations = generator.generate("lib/scope_safety.rb", source)
 
+    # Before Ruby 3.4, `it` in a block without parameters is a method call rather than a block parameter,
+    # so the statements reading it are removed too
+    before_it_param = RUBY_VERSION < "3.4"
     assert_equal(
       [
         "register(-> { tmp = 1; tmp })",
         "register(-> { log.push(it); :done })",
+        *(["log.push(it)"] if before_it_param),
         "rows.each do |r|\n      block_local = r * 2\n      log.push(block_local)\n      block_local\n    end",
         "log.push(block_local)",
         "pairs.each do\n      log.push(:numbered_safe)\n      log.push(_2)\n      _1.touch\n      log.push(class << _2; end)\n      items.each { log.push(it); :inner_done }\n      use(_1)\n    end",
         "log.push(:numbered_safe)",
         "items.each { log.push(it); :inner_done }",
+        *(["log.push(it)"] if before_it_param),
         "define_method(:hook) do\n      log.push(:it_safe)\n      log.push(it)\n      it.touch\n      log.push(def (it).m; end)\n      :done\n    end",
         "log.push(:it_safe)",
+        *(["log.push(it)", "it.touch", "log.push(def (it).m; end)"] if before_it_param),
         "log.push(x)",
         "log.push(:lambda_num_safe)",
-        "log.push(:lambda_it_safe)"
+        "log.push(:lambda_it_safe)",
+        *(["log.push(it)", "it.touch"] if before_it_param)
       ],
       mutations.map(&:original)
     )
@@ -6629,6 +6636,8 @@ class TestMutators < Minitest::Test
         # argument reads are the block's parameters
         ["local(x = a, b)", "local(x = a)"],
         ["capture(/(?<word>\\w+)/ =~ s, word)", "capture(/(?<word>\\w+)/ =~ s)"],
+        # Before Ruby 3.4, `it` is a method call rather than a block parameter, so it is removed too
+        *([["item(it, a)", "item(a)"]] if RUBY_VERSION < "3.4"),
         ["item(it, a)", "item(it)"],
         # Parameters and locals of blocks inside the argument belong to those blocks
         ["nested(proc { _1 }, ", "nested("],
