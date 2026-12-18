@@ -126,11 +126,14 @@ Counting timeouts as detected does not shorten wait time when a mutation loops u
 
 `--format json` writes a JSON object to `stdout` with:
 
+- `rbymtnts_version`: `rbymtnts` version (`String`)
 - `summary`: `{ "total", "killed", "survived", "timeout", "ignored", "score" }`
 - `baseline_duration`: baseline duration in seconds (`Float` or `null` when `total == 0`)
 - `timeout_seconds`: effective timeout per mutant in seconds (`Float` or `null` when `total == 0` and no timeout is configured)
+- `file_digests`: object mapping each discovered target file path (UTF-8 scrubbed relative path) to the lowercase SHA-256 hex digest of its raw source bytes
 - `mutations`: array of mutation result objects, each containing:
-  - Definition fields: `file_path`, `start_line`, `end_line`, `mutator`, `method_scope`, `original`, `replacement`, `before_lines`, `after_lines`
+  - Definition fields: `id`, `file_path`, `start_line`, `end_line`, `mutator`, `method_scope`, `original`, `replacement`, `before_lines`, `after_lines`
+    - `id`: deterministic 64-character lowercase SHA-256 hex identifier derived from the ASCII-8BIT concatenation `"v1\0" + file_path + "\0" + mutator + "\0" + start_offset + "\0" + end_offset + "\0" + replacement_bytes` (raw relative path bytes before UTF-8 scrubbing, 0-based byte offsets as decimal ASCII strings, and raw replacement bytes), stable across `-j` parallelism and unrelated target files
   - Execution fields:
     - `status`: `"killed"`, `"survived"`, or `"timeout"`
     - `duration`: execution time in seconds (`Float`)

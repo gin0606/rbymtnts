@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "test_helper"
+require "digest"
 require "json"
 require "open3"
 require "rbconfig"
@@ -4275,10 +4276,26 @@ class TestE2ECLI < Minitest::Test
           - method_body
       YAML
 
+      out_list, err_list, status_list = run_cli(["--list", "--format", "json"], chdir: dir)
+      assert_equal 0, status_list.exitstatus, "stderr: #{err_list}\nstdout: #{out_list}"
+      assert_equal "", err_list
+      parsed_list = JSON.parse(out_list)
+      refute parsed_list.key?("rbymtnts_version")
+      refute parsed_list.key?("file_digests")
+      list_ids = parsed_list["mutations"].map { |m| m["id"] }
+      assert_equal 3, list_ids.size
+      list_ids.each { |id| assert_match(/\A[0-9a-f]{64}\z/, id) }
+
       # All detected (2 killed + 1 timeout) -> exit 0, score 100.0
       out_default, err_default, status_default = run_cli(["--timeout", "0.5", "--format", "json"], chdir: dir)
       assert_equal 0, status_default.exitstatus, "stderr: #{err_default}\nstdout: #{out_default}"
       parsed_default = JSON.parse(out_default)
+      assert_equal Rbymtnts::VERSION, parsed_default["rbymtnts_version"]
+      assert_equal(
+        {"lib/probe.rb" => Digest::SHA256.hexdigest(File.binread(File.join(dir, "lib/probe.rb")))},
+        parsed_default["file_digests"]
+      )
+      assert_equal list_ids, parsed_default["mutations"].map { |m| m["id"] }
       assert_equal(
         {"total" => 3, "killed" => 2, "survived" => 0, "timeout" => 1, "ignored" => 3, "score" => 100.0},
         parsed_default["summary"]

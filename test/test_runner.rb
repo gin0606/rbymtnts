@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "test_helper"
+require "digest"
 require "json"
 require "socket"
 require "stringio"
@@ -470,6 +471,10 @@ class TestRunner < Minitest::Test
     mixed = Rbymtnts::RunResult.new(results: [killed, survived, timeout])
     assert_equal 0, mixed.ignored_count
     assert_equal 0, mixed.summary.ignored
+    assert_nil mixed.baseline_duration
+    assert_nil mixed.timeout
+    assert_equal({}, mixed.file_digests)
+    assert_predicate mixed.file_digests, :frozen?
     refute_predicate mixed, :passed?
     assert_equal 2, mixed.unresolved_results.size
     assert_in_delta 66.67, mixed.summary.score, 0.001
@@ -507,6 +512,24 @@ class TestRunner < Minitest::Test
       assert_equal 0, stub.calls.size
       assert_predicate run_result, :passed?
       assert_equal 100.0, run_result.summary.score
+      assert_nil run_result.baseline_duration
+      assert_nil run_result.timeout
+      assert_equal({"lib/empty.rb" => Digest::SHA256.hexdigest("def noop\n  nil\nend\n")}, run_result.file_digests)
+
+      zero_json = JSON.parse(Rbymtnts::Reporter::Json.new.format(run_result))
+      assert_equal Rbymtnts::VERSION, zero_json["rbymtnts_version"]
+      assert_nil zero_json["baseline_duration"]
+      assert_nil zero_json["timeout_seconds"]
+      assert_equal({"lib/empty.rb" => Digest::SHA256.hexdigest("def noop\n  nil\nend\n")}, zero_json["file_digests"])
+
+      explicit_timeout_config = Rbymtnts::Config.load(root: dir, test_command: "rake test", timeout: 5.0)
+      explicit_result = Rbymtnts::Runner.new(config: explicit_timeout_config, root: dir, command_runner: stub).run
+      assert_equal 0, stub.calls.size
+      assert_nil explicit_result.baseline_duration
+      assert_in_delta 5.0, explicit_result.timeout, 0.001
+      explicit_json = JSON.parse(Rbymtnts::Reporter::Json.new.format(explicit_result))
+      assert_nil explicit_json["baseline_duration"]
+      assert_in_delta 5.0, explicit_json["timeout_seconds"], 0.001
     end
   end
 
@@ -2006,7 +2029,11 @@ class TestRunner < Minitest::Test
       list_json = JSON.parse(Rbymtnts::Reporter::Json.new.format_list(list_result.mutations, ignored_count: list_result.ignored_count))
       assert_equal 3, list_json["total"]
       assert_equal 1, list_json["ignored"]
+      refute list_json.key?("rbymtnts_version")
+      refute list_json.key?("file_digests")
       assert_equal 3, list_json["mutations"].size
+      assert_equal list_result.mutations.map(&:id), list_json["mutations"].map { |m| m["id"] }
+      list_json["mutations"].each { |m| assert_match(/\A[0-9a-f]{64}\z/, m["id"]) }
       assert_equal "Sample#run", list_json["mutations"].first["method_scope"]
       assert_equal "lib/sample.rb", list_json["mutations"].first["file_path"]
       refute list_json["mutations"].first.key?("exit_status")
@@ -2016,6 +2043,10 @@ class TestRunner < Minitest::Test
 
       run_result = runner.run
       run_json = JSON.parse(Rbymtnts::Reporter::Json.new.format(run_result))
+      assert_equal Rbymtnts::VERSION, run_json["rbymtnts_version"]
+      expected_sample_digest = Digest::SHA256.hexdigest(File.binread(File.join(dir, "lib/sample.rb")))
+      assert_equal({"lib/sample.rb" => expected_sample_digest}, run_json["file_digests"])
+      assert_equal list_json["mutations"].map { |m| m["id"] }, run_json["mutations"].map { |m| m["id"] }
       assert_equal(
         {
           "total" => 3,
@@ -2095,7 +2126,70 @@ class TestRunner < Minitest::Test
       )
       bad_path_json = JSON.parse(Rbymtnts::Reporter::Json.new.format_list([bad_path_mut]))
       assert_equal 0, bad_path_json["ignored"]
+      assert_equal bad_path_mut.id, bad_path_json["mutations"].first["id"]
       assert_equal "lib/bad_\uFFFD.rb", bad_path_json["mutations"].first["file_path"]
+
+      # Non-UTF-8 file_digests keys are scrubbed to valid UTF-8 in JSON output, and caller hash mutations are isolated
+      raw_digests = {"lib/bad_\xFF.rb".b => expected_sample_digest}
+      bad_digest_run = Rbymtnts::RunResult.new(results: [], file_digests: raw_digests)
+      raw_digests["lib/other.rb"] = "0" * 64
+      assert_predicate bad_digest_run.file_digests, :frozen?
+      assert_equal({"lib/bad_\xFF.rb".b => expected_sample_digest}, bad_digest_run.file_digests)
+      bad_digest_json = JSON.parse(Rbymtnts::Reporter::Json.new.format(bad_digest_run))
+      assert_equal({"lib/bad_\uFFFD.rb" => expected_sample_digest}, bad_digest_json["file_digests"])
+    end
+  end
+
+  def test_mutation_ids_are_stable_across_parallelism_and_other_files_and_file_digests_cover_discovered_targets
+    Dir.mktmpdir do |dir|
+      FileUtils.mkdir_p(File.join(dir, "lib"))
+      alpha_source = "class Alpha\n  def self.flag(x)\n    x ? true : false\n  end\nend\n"
+      beta_source = "class Beta\n  def self.value\n    1 + 2\n  end\nend\n"
+      empty_source = "def noop\n  nil\nend\n"
+      excluded_source = "def skipped\n  true\nend\n"
+
+      File.write(File.join(dir, "lib/alpha.rb"), alpha_source)
+
+      run_with = lambda do |jobs:|
+        stub = StubCommandRunner.new([])
+        stub.define_singleton_method(:run) do |_command, chdir:, timeout: nil, env: {}|
+          @calls << {chdir: chdir, timeout: timeout, env: env}
+          status = (@calls.size <= jobs) ? 0 : 1
+          Rbymtnts::CommandRunner::Result.new(exit_status: status, termsig: nil, timed_out: false, duration: 0.01, stdout: "", stderr: "")
+        end
+        config = Rbymtnts::Config.load(root: dir, test_command: "rake test", jobs: jobs)
+        Rbymtnts::Runner.new(config: config, root: dir, command_runner: stub).run
+      end
+
+      single_j1 = run_with.call(jobs: 1)
+      single_j2 = run_with.call(jobs: 2)
+      alpha_ids_j1 = single_j1.results.map { |r| r.mutation.id }
+      alpha_ids_j2 = single_j2.results.map { |r| r.mutation.id }
+
+      refute_empty alpha_ids_j1
+      assert_equal alpha_ids_j1, alpha_ids_j2
+      assert_equal({"lib/alpha.rb" => Digest::SHA256.hexdigest(alpha_source)}, single_j1.file_digests)
+
+      # Adding other target files (including a 0-mutation file) and an excluded file does not change alpha's ids
+      File.write(File.join(dir, "lib/beta.rb"), beta_source)
+      File.write(File.join(dir, "lib/empty.rb"), empty_source)
+      File.write(File.join(dir, "lib/excluded.rb"), excluded_source)
+      File.write(File.join(dir, ".rbymtnts.yml"), "exclude:\n  - lib/excluded.rb\n")
+
+      multi_j2 = run_with.call(jobs: 2)
+      alpha_ids_multi = multi_j2.results
+        .select { |r| r.mutation.file_path == "lib/alpha.rb" }
+        .map { |r| r.mutation.id }
+
+      assert_equal alpha_ids_j1, alpha_ids_multi
+      assert_equal(
+        {
+          "lib/alpha.rb" => Digest::SHA256.hexdigest(alpha_source),
+          "lib/beta.rb" => Digest::SHA256.hexdigest(beta_source),
+          "lib/empty.rb" => Digest::SHA256.hexdigest(empty_source)
+        },
+        multi_j2.file_digests
+      )
     end
   end
 

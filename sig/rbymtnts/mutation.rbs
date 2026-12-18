@@ -33,6 +33,7 @@ module Rbymtnts
     def self.replace_bytes: (String source_bytes, Integer start_offset, Integer end_offset, String replacement) -> String
     def self.utf8_display: (String text) -> String
 
+    def id: () -> String
     def apply: (String source_bytes) -> String
     def location_label: () -> String
     def ==: (untyped other) -> bool

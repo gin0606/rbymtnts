@@ -64,13 +64,14 @@ module Rbymtnts
   end
 
   class RunResult
-    attr_reader :results, :ignored_count, :baseline_duration, :timeout
+    attr_reader :results, :ignored_count, :baseline_duration, :timeout, :file_digests
 
-    def initialize(results:, ignored_count: 0, baseline_duration: nil, timeout: nil)
+    def initialize(results:, ignored_count: 0, baseline_duration: nil, timeout: nil, file_digests: {})
       @results = results.dup.freeze
       @ignored_count = ignored_count
       @baseline_duration = baseline_duration
       @timeout = timeout
+      @file_digests = file_digests.dup.freeze
     end
 
     def summary

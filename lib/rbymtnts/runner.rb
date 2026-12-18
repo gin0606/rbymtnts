@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require "digest"
+
 module Rbymtnts
   class Runner
     AUTO_TIMEOUT_MULTIPLIER = 5.0
@@ -33,8 +35,15 @@ module Rbymtnts
       with_signal_handling do
         sources, mutations, ignored_count = discover_mutations
         check_cancelled!
+        file_digests = build_file_digests(sources)
         if mutations.empty?
-          return RunResult.new(results: [], ignored_count: ignored_count, baseline_duration: nil, timeout: @config.timeout)
+          return RunResult.new(
+            results: [],
+            ignored_count: ignored_count,
+            baseline_duration: nil,
+            timeout: @config.timeout,
+            file_digests: file_digests
+          )
         end
 
         worker_count = [@config.jobs, mutations.size].min
@@ -61,7 +70,8 @@ module Rbymtnts
             results: results,
             ignored_count: ignored_count,
             baseline_duration: baseline_duration,
-            timeout: effective_timeout
+            timeout: effective_timeout,
+            file_digests: file_digests
           )
         ensure
           cleanup_workspaces(workspaces)
@@ -108,6 +118,10 @@ module Rbymtnts
       return nil unless @config.diff_mode?
 
       GitDiff.new(root: @root).collect(base: @config.base, uncommitted: @config.uncommitted?)
+    end
+
+    def build_file_digests(sources)
+      sources.transform_values { |source_bytes| Digest::SHA256.hexdigest(source_bytes) }
     end
 
     def run_baselines(test_command, workspaces)

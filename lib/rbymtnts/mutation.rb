@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require "digest"
+
 module Rbymtnts
   class Mutation
     attr_reader :file_path, :mutator, :start_offset, :end_offset,
@@ -69,6 +71,13 @@ module Rbymtnts
       else
         text.b.force_encoding(Encoding::UTF_8).scrub
       end
+    end
+
+    def id
+      Digest::SHA256.hexdigest(
+        "v1\0".b + @file_path.b + "\0".b + @mutator.b + "\0".b +
+          @start_offset.to_s.b + "\0".b + @end_offset.to_s.b + "\0".b + @replacement_bytes
+      )
     end
 
     def apply(source_bytes)

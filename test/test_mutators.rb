@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "test_helper"
+require "digest"
 
 class TestMutators < Minitest::Test
   def test_boolean_mutator_flips_true_and_false
@@ -1290,6 +1291,88 @@ class TestMutators < Minitest::Test
     refute_equal raw_a, raw_b
     assert_equal raw_a, raw_a_dup
     assert_equal raw_a.hash, raw_a_dup.hash
+  end
+
+  def test_mutation_id_is_deterministic_sha256_and_handles_binary_fields
+    base_attrs = {
+      file_path: "lib/a.rb",
+      mutator: "boolean",
+      start_offset: 0,
+      end_offset: 4,
+      start_line: 1,
+      end_line: 1,
+      original: "true",
+      replacement: "false",
+      before_lines: ["true"],
+      after_lines: ["false"]
+    }
+
+    m1 = Rbymtnts::Mutation.new(**base_attrs)
+    m2 = Rbymtnts::Mutation.new(**base_attrs)
+    expected_id = Digest::SHA256.hexdigest(
+      "v1\0".b + "lib/a.rb".b + "\0".b + "boolean".b + "\0".b + "0".b + "\0".b + "4".b + "\0".b + "false".b
+    )
+
+    assert_match(/\A[0-9a-f]{64}\z/, m1.id)
+    assert_equal expected_id, m1.id
+    assert_equal m1.id, m2.id
+
+    m1.freeze
+    assert_equal expected_id, m1.id
+
+    # Display-only fields do not affect identity or id
+    display_variant = Rbymtnts::Mutation.new(
+      **base_attrs,
+      start_line: 9,
+      end_line: 10,
+      original: "TRUE",
+      before_lines: ["  true"],
+      after_lines: ["  false"],
+      method_scope: "Foo#bar",
+      def_line: 8
+    )
+    assert_equal m1, display_variant
+    assert_equal m1.id, display_variant.id
+
+    # Binary-encoded ASCII path matches UTF-8 path for both equality and id
+    binary_ascii = Rbymtnts::Mutation.new(**base_attrs, file_path: "lib/a.rb".b)
+    assert_equal m1, binary_ascii
+    assert_equal m1.id, binary_ascii.id
+
+    # Changing any of the 5 identity fields changes id
+    {
+      file_path: "lib/b.rb",
+      mutator: "conditional",
+      start_offset: 1,
+      end_offset: 5,
+      replacement: "nil"
+    }.each do |field, value|
+      different = Rbymtnts::Mutation.new(**base_attrs, field => value)
+      refute_equal m1.id, different.id, "Expected Mutation#id to differ when #{field} changes"
+    end
+
+    # Distinct raw replacement_bytes with identical display strings produce distinct ids
+    raw_a = Rbymtnts::Mutation.new(**base_attrs, replacement: "caf\uFFFD", replacement_bytes: "caf\xE9".b)
+    raw_b = Rbymtnts::Mutation.new(**base_attrs, replacement: "caf\uFFFD", replacement_bytes: "caf\xE8".b)
+    raw_a_dup = Rbymtnts::Mutation.new(**base_attrs, replacement: "caf\uFFFD", replacement_bytes: "caf\xE9".b)
+    refute_equal raw_a.id, raw_b.id
+    assert_equal raw_a.id, raw_a_dup.id
+
+    # Distinct non-UTF-8 file_paths that scrub to the same UTF-8 display string must not collide or raise
+    bad_path_a = Rbymtnts::Mutation.new(**base_attrs, file_path: "lib/bad_\xFF.rb".b)
+    bad_path_b = Rbymtnts::Mutation.new(**base_attrs, file_path: "lib/bad_\xFE.rb".b)
+    assert_equal Rbymtnts::Mutation.utf8_display(bad_path_a.file_path), Rbymtnts::Mutation.utf8_display(bad_path_b.file_path)
+    assert_match(/\A[0-9a-f]{64}\z/, bad_path_a.id)
+    assert_match(/\A[0-9a-f]{64}\z/, bad_path_b.id)
+    refute_equal bad_path_a.id, bad_path_b.id
+
+    # Non-UTF-8 Shift_JIS file_path does not raise Encoding::CompatibilityError and differs from UTF-8 bytes
+    sjis_path = "lib/\x82\xA0.rb".dup.force_encoding(Encoding::SHIFT_JIS)
+    utf8_path = "lib/あ.rb"
+    sjis_mut = Rbymtnts::Mutation.new(**base_attrs, file_path: sjis_path)
+    utf8_mut = Rbymtnts::Mutation.new(**base_attrs, file_path: utf8_path)
+    assert_match(/\A[0-9a-f]{64}\z/, sjis_mut.id)
+    refute_equal sjis_mut.id, utf8_mut.id
   end
 
   def test_extracts_diff_lines_for_offset_zero_eof_without_newline_and_crlf

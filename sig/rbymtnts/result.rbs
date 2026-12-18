@@ -55,12 +55,14 @@ module Rbymtnts
     attr_reader ignored_count: Integer
     attr_reader baseline_duration: Float?
     attr_reader timeout: Float?
+    attr_reader file_digests: Hash[String, String]
 
     def initialize: (
       results: Array[MutationResult],
       ?ignored_count: Integer,
       ?baseline_duration: Float?,
-      ?timeout: Float?
+      ?timeout: Float?,
+      ?file_digests: Hash[String, String]
     ) -> void
 
     def summary: () -> Summary

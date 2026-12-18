@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "test_helper"
+require "digest"
 require "json"
 require "rbconfig"
 require "stringio"
@@ -494,6 +495,103 @@ class TestCLI < Minitest::Test
         refute entry.key?("stdout_excerpt")
         refute entry.key?("stderr_excerpt")
       end
+    end
+  end
+
+  def test_json_output_includes_stable_mutation_ids_version_and_file_digests
+    Dir.mktmpdir do |dir|
+      flag_source = "def flag\n  true\nend\n"
+      empty_source = "def noop\n  nil\nend\n"
+      extra_source = "def extra\n  false\nend\n"
+      excluded_source = "def ignored_file\n  true\nend\n"
+
+      write_file(dir, "lib/flag.rb", flag_source)
+      write_file(dir, "lib/empty.rb", empty_source)
+      write_file(dir, "lib/excluded.rb", excluded_source)
+      write_file(dir, ".rbymtnts.yml", "exclude:\n  - lib/excluded.rb\n")
+      write_file(dir, "test_flag.rb", <<~RUBY)
+        require_relative "lib/flag"
+        exit(flag == true ? 0 : 1)
+      RUBY
+      test_cmd = "#{RbConfig.ruby} --disable-gems test_flag.rb"
+
+      out_list = StringIO.new
+      err_list = StringIO.new
+      assert_equal 0, Rbymtnts::CLI.run(["--list", "--format", "json"], stdout: out_list, stderr: err_list, root: dir)
+      assert_equal "", err_list.string
+      list_parsed = JSON.parse(out_list.string)
+      refute list_parsed.key?("rbymtnts_version")
+      refute list_parsed.key?("file_digests")
+      list_ids = list_parsed["mutations"].map { |m| m["id"] }
+      refute_empty list_ids
+      list_ids.each { |id| assert_match(/\A[0-9a-f]{64}\z/, id) }
+      assert_equal list_ids.uniq.size, list_ids.size
+
+      out_j1 = StringIO.new
+      err_j1 = StringIO.new
+      assert_equal(
+        0,
+        Rbymtnts::CLI.run(["--test-command", test_cmd, "-j", "1", "--timeout", "10", "--format", "json"], stdout: out_j1, stderr: err_j1, root: dir),
+        "stderr: #{err_j1.string}"
+      )
+      j1_parsed = JSON.parse(out_j1.string)
+      assert_equal Rbymtnts::VERSION, j1_parsed["rbymtnts_version"]
+      assert_equal(
+        {
+          "lib/empty.rb" => Digest::SHA256.hexdigest(empty_source),
+          "lib/flag.rb" => Digest::SHA256.hexdigest(flag_source)
+        },
+        j1_parsed["file_digests"]
+      )
+      assert_equal list_ids, j1_parsed["mutations"].map { |m| m["id"] }
+
+      # Adding another file and running with -j 2 preserves lib/flag.rb ids
+      write_file(dir, "lib/extra.rb", extra_source)
+      out_j2 = StringIO.new
+      err_j2 = StringIO.new
+      assert_equal(
+        1,
+        Rbymtnts::CLI.run(["--test-command", test_cmd, "-j", "2", "--timeout", "10", "--format", "json"], stdout: out_j2, stderr: err_j2, root: dir),
+        "stderr: #{err_j2.string}"
+      )
+      j2_parsed = JSON.parse(out_j2.string)
+      assert_equal Rbymtnts::VERSION, j2_parsed["rbymtnts_version"]
+      assert_equal(
+        {
+          "lib/empty.rb" => Digest::SHA256.hexdigest(empty_source),
+          "lib/extra.rb" => Digest::SHA256.hexdigest(extra_source),
+          "lib/flag.rb" => Digest::SHA256.hexdigest(flag_source)
+        },
+        j2_parsed["file_digests"]
+      )
+      j2_flag_ids = j2_parsed["mutations"].select { |m| m["file_path"] == "lib/flag.rb" }.map { |m| m["id"] }
+      assert_equal list_ids, j2_flag_ids
+
+      # 0 active mutations still outputs rbymtnts_version, file_digests, and null/configured timeout metadata
+      out_zero = StringIO.new
+      err_zero = StringIO.new
+      assert_equal(
+        0,
+        Rbymtnts::CLI.run(["--test-command", test_cmd, "--format", "json", "lib/empty.rb"], stdout: out_zero, stderr: err_zero, root: dir),
+        "stderr: #{err_zero.string}"
+      )
+      zero_parsed = JSON.parse(out_zero.string)
+      assert_equal Rbymtnts::VERSION, zero_parsed["rbymtnts_version"]
+      assert_nil zero_parsed["baseline_duration"]
+      assert_nil zero_parsed["timeout_seconds"]
+      assert_equal({"lib/empty.rb" => Digest::SHA256.hexdigest(empty_source)}, zero_parsed["file_digests"])
+      assert_equal [], zero_parsed["mutations"]
+
+      out_zero_to = StringIO.new
+      err_zero_to = StringIO.new
+      assert_equal(
+        0,
+        Rbymtnts::CLI.run(["--test-command", test_cmd, "--timeout", "10", "--format", "json", "lib/empty.rb"], stdout: out_zero_to, stderr: err_zero_to, root: dir),
+        "stderr: #{err_zero_to.string}"
+      )
+      zero_to_parsed = JSON.parse(out_zero_to.string)
+      assert_nil zero_to_parsed["baseline_duration"]
+      assert_in_delta 10.0, zero_to_parsed["timeout_seconds"], 0.001
     end
   end
 

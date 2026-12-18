@@ -8,6 +8,7 @@ module Rbymtnts
       def format(run_result)
         summary = run_result.summary
         payload = {
+          "rbymtnts_version" => Rbymtnts::VERSION,
           "summary" => {
             "total" => summary.total,
             "killed" => summary.killed,
@@ -18,6 +19,7 @@ module Rbymtnts
           },
           "baseline_duration" => run_result.baseline_duration,
           "timeout_seconds" => run_result.timeout,
+          "file_digests" => run_result.file_digests.transform_keys { |path| Mutation.utf8_display(path) },
           "mutations" => run_result.results.map { |result| serialize_result(result) }
         }
         "#{JSON.pretty_generate(payload)}\n"
@@ -48,6 +50,7 @@ module Rbymtnts
 
       def serialize_mutation(mutation)
         {
+          "id" => mutation.id,
           "file_path" => Mutation.utf8_display(mutation.file_path),
           "start_line" => mutation.start_line,
           "end_line" => mutation.end_line,
