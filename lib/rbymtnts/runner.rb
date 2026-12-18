@@ -6,6 +6,10 @@ module Rbymtnts
     MIN_AUTO_TIMEOUT = 30.0
     SIGNAL_BYTES = {"INT" => "I", "TERM" => "T"}.freeze
 
+    class CloneAborted < StandardError
+    end
+    private_constant :CloneAborted
+
     def initialize(config:, root: Dir.pwd, generator: nil, command_runner: CommandRunner.new, progress: nil)
       @config = config
       @root = File.expand_path(root)
@@ -36,11 +40,7 @@ module Rbymtnts
         worker_count = [@config.jobs, mutations.size].min
         workspaces = [] #: Array[Workspace]
         begin
-          workspaces << open_workspace(@root, copy_exclude: @config.copy_exclude)
-          (worker_count - 1).times do
-            check_cancelled!
-            workspaces << open_workspace(workspaces[0].dir, copy_exclude: [])
-          end
+          workspaces = prepare_workspaces(worker_count)
 
           @progress&.baseline_started
           baseline_duration = run_baselines(test_command, workspaces)
@@ -64,7 +64,7 @@ module Rbymtnts
             timeout: effective_timeout
           )
         ensure
-          workspaces.each(&:cleanup)
+          cleanup_workspaces(workspaces)
         end
       end
     end
@@ -206,6 +206,158 @@ module Rbymtnts
 
     def open_workspace(source_root, copy_exclude:)
       Workspace.open(source_root, copy_exclude: copy_exclude, check_cancelled: -> { check_cancelled! })
+    end
+
+    def clone_workspace(source_root)
+      Workspace.clone_from(source_root, check_cancelled: -> { check_cancelled! })
+    end
+
+    def prepare_workspaces(worker_count)
+      workspaces = [] #: Array[Workspace]
+      succeeded = false
+
+      begin
+        first = open_workspace(@root, copy_exclude: @config.copy_exclude)
+        workspaces << first
+
+        if worker_count > 1
+          check_cancelled!
+          workspaces.concat(clone_workspaces(first.dir, worker_count - 1))
+        end
+
+        succeeded = true
+        workspaces
+      ensure
+        cleanup_workspaces(workspaces) unless succeeded
+      end
+    end
+
+    def clone_workspaces(source_dir, count)
+      return [clone_workspace(source_dir)] if count == 1
+
+      created = Array.new(count) #: Array[Workspace?]
+      worker_error = nil #: Exception?
+      interrupted_error = nil #: InterruptedError?
+      aborted = false
+      state_mutex = Mutex.new
+      threads = [] #: Array[Thread]
+      joined = false
+      succeeded = false
+
+      clone_check_cancelled = lambda do
+        check_cancelled!
+        raise CloneAborted if state_mutex.synchronize { aborted }
+      end
+
+      begin
+        count.times do |idx|
+          thread = Thread.new do
+            handled = false
+            begin
+              ws = Workspace.clone_from(source_dir, check_cancelled: clone_check_cancelled)
+              state_mutex.synchronize { created[idx] = ws }
+              handled = true
+            rescue CloneAborted
+              handled = true
+            rescue InterruptedError => e
+              state_mutex.synchronize do
+                interrupted_error ||= e
+                aborted = true
+              end
+              handled = true
+            rescue StandardError, ScriptError => e
+              state_mutex.synchronize do
+                worker_error ||= e
+                aborted = true
+              end
+              handled = true
+            ensure
+              state_mutex.synchronize { aborted = true } unless handled
+            end
+          end
+          thread.report_on_exception = false # rbymtnts:disable boolean -- stderr hygiene only
+          threads << thread
+        end
+
+        threads.each(&:join)
+        joined = true
+
+        check_cancelled!
+        raise worker_error if worker_error
+        raise interrupted_error if interrupted_error
+
+        result = created.map { |ws| ws || raise(ExecutionError, "Missing cloned workspace") } # rbymtnts:disable method_call, string_literal -- Steep narrowing from Array[Workspace?] after all clone threads complete
+        succeeded = true
+        result
+      ensure
+        unless joined
+          state_mutex.synchronize { aborted = true }
+          threads.each do |thread|
+            sleep(CommandRunner::POLL_INTERVAL) while thread.alive?
+          end
+        end
+        cleanup_workspaces(created.compact) unless succeeded
+      end
+    end
+
+    def cleanup_workspaces(workspaces)
+      return if workspaces.empty?
+
+      if workspaces.size == 1
+        workspaces[0].cleanup
+        return
+      end
+
+      first_error = nil #: Exception?
+      state_mutex = Mutex.new
+      threads = [] #: Array[Thread]
+      started_count = 0
+      joined = false
+
+      begin
+        workspaces.each do |workspace|
+          thread = Thread.new(workspace) do |ws|
+            ws.cleanup
+          rescue StandardError, ScriptError => e
+            state_mutex.synchronize { first_error ||= e }
+          end
+          started_count += 1
+          thread.report_on_exception = false # rbymtnts:disable boolean -- stderr hygiene only
+          threads << thread
+        rescue ThreadError
+          started_count += 1
+          begin
+            workspace.cleanup
+          rescue StandardError, ScriptError => e
+            state_mutex.synchronize { first_error ||= e }
+          end
+        end
+
+        threads.each(&:join)
+        joined = true
+      ensure
+        unless joined
+          threads.each do |thread|
+            sleep(CommandRunner::POLL_INTERVAL) while thread.alive?
+          end
+          unstarted = workspaces[started_count..] || []
+          cleanup_remaining_sequentially(unstarted, 0)
+        end
+      end
+
+      raise first_error if first_error
+    end
+
+    def cleanup_remaining_sequentially(workspaces, index)
+      return if index >= workspaces.size
+
+      begin
+        workspaces[index].cleanup
+      rescue StandardError, ScriptError
+        nil
+      ensure
+        cleanup_remaining_sequentially(workspaces, index + 1)
+      end
     end
 
     def worker_env(worker_number)

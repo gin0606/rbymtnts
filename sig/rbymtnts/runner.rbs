@@ -4,6 +4,9 @@ module Rbymtnts
     MIN_AUTO_TIMEOUT: Float
     SIGNAL_BYTES: Hash[String, String]
 
+    class CloneAborted < StandardError
+    end
+
     interface _CommandRunner
       def run: (String command, chdir: String, ?timeout: Float?, ?env: Hash[String, String?]) -> CommandRunner::Result
     end
@@ -43,6 +46,11 @@ module Rbymtnts
     def run_baseline: (String test_command, Workspace workspace, worker_number: Integer, multi_worker: bool) -> CommandRunner::Result
     def compute_timeout: (Float baseline_duration) -> Float
     def open_workspace: (String source_root, copy_exclude: Array[String]) -> Workspace
+    def clone_workspace: (String source_root) -> Workspace
+    def prepare_workspaces: (Integer worker_count) -> Array[Workspace]
+    def clone_workspaces: (String source_dir, Integer count) -> Array[Workspace]
+    def cleanup_workspaces: (Array[Workspace] workspaces) -> void
+    def cleanup_remaining_sequentially: (Array[Workspace] workspaces, Integer index) -> void
     def worker_env: (Integer worker_number) -> Hash[String, String]
     def execute_mutations: (
       Array[Mutation] mutations,

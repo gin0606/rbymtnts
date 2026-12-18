@@ -6,6 +6,8 @@ require "tmpdir"
 require "fileutils"
 
 class TestWorkspace < Minitest::Test
+  include ProcessTestHelper
+
   def test_copies_project_applying_copy_exclude_and_cleans_up_on_normal_exit
     Dir.mktmpdir do |src|
       create_file(src, "lib/sample.rb", "true\n")
@@ -310,6 +312,396 @@ class TestWorkspace < Minitest::Test
         ensure
           ENV["TMPDIR"] = previous_tmpdir
         end
+      end
+    end
+  end
+
+  def test_clone_from_copies_readonly_tree_without_hardlinks_and_cleans_up
+    Dir.mktmpdir do |parent|
+      src = File.join(parent, "project")
+      outside = File.join(parent, "outside")
+      tmp_root = File.join(parent, "tmp")
+      FileUtils.mkdir_p([src, outside, tmp_root])
+      File.write(File.join(outside, "secret.rb"), "secret\n")
+
+      create_file(src, "lib/sample.rb", "true\n")
+      create_file(src, "lib/.dot.rb", "dot\n")
+      create_file(src, "exe/tool", "#!/usr/bin/env ruby\n", mode: 0o755)
+      create_file(src, "ro_dir/sub_ro/readonly.rb", "true\n", mode: 0o444)
+      File.symlink("sample.rb", File.join(src, "lib/rel_link.rb"))
+      File.symlink("missing.rb", File.join(src, "lib/broken_link.rb"))
+      File.symlink(outside, File.join(src, "lib/ext_dir"))
+      File.symlink(outside, File.join(src, "ro_dir/ext_dir"))
+      sock_path = File.join(src, "lib/named.sock")
+      server = UNIXServer.new(sock_path)
+
+      File.chmod(0o555, File.join(src, "ro_dir/sub_ro"))
+      File.chmod(0o555, File.join(src, "ro_dir"))
+      File.chmod(0o555, outside)
+
+      previous_tmpdir = ENV["TMPDIR"]
+      ENV["TMPDIR"] = tmp_root
+      begin
+        Rbymtnts::Workspace.open(src) do |ws0|
+          clone_dir = nil
+          Rbymtnts::Workspace.clone_from(ws0.dir) do |ws1|
+            clone_dir = ws1.dir
+            assert File.file?(File.join(ws1.dir, "lib/sample.rb"))
+            assert File.file?(File.join(ws1.dir, "lib/.dot.rb"))
+            assert_equal 0o755, File.stat(File.join(ws1.dir, "exe/tool")).mode & 0o777
+            assert_equal 0o555, File.stat(File.join(ws1.dir, "ro_dir")).mode & 0o777
+            assert_equal 0o555, File.stat(File.join(ws1.dir, "ro_dir/sub_ro")).mode & 0o777
+            assert_equal 0o444, File.stat(File.join(ws1.dir, "ro_dir/sub_ro/readonly.rb")).mode & 0o777
+            assert_equal "sample.rb", File.readlink(File.join(ws1.dir, "lib/rel_link.rb"))
+            assert_equal "missing.rb", File.readlink(File.join(ws1.dir, "lib/broken_link.rb"))
+            assert_equal outside, File.readlink(File.join(ws1.dir, "lib/ext_dir"))
+            assert_equal outside, File.readlink(File.join(ws1.dir, "ro_dir/ext_dir"))
+            refute File.exist?(File.join(ws1.dir, "lib/named.sock"))
+            refute_equal File.stat(File.join(ws0.dir, "lib/sample.rb")).ino, File.stat(File.join(ws1.dir, "lib/sample.rb")).ino
+
+            ws1.with_mutation("ro_dir/sub_ro/readonly.rb", "false\n".b) do
+              assert_equal "false\n".b, File.binread(File.join(ws1.dir, "ro_dir/sub_ro/readonly.rb"))
+              assert_equal "true\n".b, File.binread(File.join(ws0.dir, "ro_dir/sub_ro/readonly.rb"))
+              assert_equal "true\n".b, File.binread(File.join(src, "ro_dir/sub_ro/readonly.rb"))
+            end
+            assert_equal "true\n".b, File.binread(File.join(ws1.dir, "ro_dir/sub_ro/readonly.rb"))
+            assert_equal 0o444, File.stat(File.join(ws1.dir, "ro_dir/sub_ro/readonly.rb")).mode & 0o777
+
+            assert_raises(Rbymtnts::ExecutionError) { ws1.with_mutation("../escape.rb", "false\n".b) {} }
+            assert_raises(Rbymtnts::ExecutionError) { ws1.with_mutation("lib/ext_dir/secret.rb", "false\n".b) {} }
+          end
+          refute Dir.exist?(clone_dir)
+
+          manual = Rbymtnts::Workspace.clone_from(ws0.dir)
+          begin
+            assert File.file?(File.join(manual.dir, "ro_dir/sub_ro/readonly.rb"))
+          ensure
+            manual.cleanup
+          end
+          refute Dir.exist?(manual.dir)
+
+          # Verify CoW cp is actually invoked with platform flags and succeeds without copy_tree fallback
+          if RUBY_PLATFORM.include?("darwin") || RUBY_PLATFORM.include?("linux")
+            wrap_bin = File.join(parent, "wrap_bin")
+            args_file = File.join(parent, "cp_args.txt")
+            FileUtils.mkdir_p(wrap_bin)
+            real_cp = ENV["PATH"].split(File::PATH_SEPARATOR).map { |p| File.join(p, "cp") }.find { |p| File.executable?(p) }
+            refute_nil real_cp
+            wrap_cp = File.join(wrap_bin, "cp")
+            File.write(wrap_cp, <<~SH)
+              #!/bin/sh
+              printf '%s\n' "$@" > #{args_file.inspect}
+              exec #{real_cp.inspect} "$@"
+            SH
+            File.chmod(0o755, wrap_cp)
+
+            previous_path = ENV["PATH"]
+            ENV["PATH"] = "#{wrap_bin}:#{previous_path}"
+            original_new = Rbymtnts::Workspace.method(:new)
+            Rbymtnts::Workspace.define_singleton_method(:new) do |**kwargs|
+              ws = original_new.call(**kwargs)
+              ws.define_singleton_method(:populate) { |**_kw| raise "CoW clone must not fall back to copy_tree" }
+              ws
+            end
+            begin
+              Rbymtnts::Workspace.clone_from(ws0.dir) do |ws2|
+                assert File.file?(File.join(ws2.dir, "lib/sample.rb"))
+                recorded_args = File.readlines(args_file, chomp: true)
+                expected_flags = RUBY_PLATFORM.include?("darwin") ? ["-cRPp"] : ["-a", "--reflink=auto"]
+                assert_equal expected_flags + [File.realpath(ws0.dir), ws2.dir], recorded_args
+              end
+            ensure
+              Rbymtnts::Workspace.singleton_class.send(:remove_method, :new)
+              ENV["PATH"] = previous_path
+            end
+          end
+        end
+
+        assert_equal [], Dir.children(tmp_root)
+        assert_equal "secret\n", File.read(File.join(outside, "secret.rb"))
+        assert_equal 0o555, File.stat(outside).mode & 0o777
+      ensure
+        ENV["TMPDIR"] = previous_tmpdir
+        server.close
+        File.chmod(0o755, outside)
+        File.chmod(0o755, File.join(src, "ro_dir"))
+        File.chmod(0o755, File.join(src, "ro_dir/sub_ro"))
+        File.chmod(0o644, File.join(src, "ro_dir/sub_ro/readonly.rb"))
+      end
+    end
+  end
+
+  def test_clone_from_falls_back_to_copy_tree_when_cow_fails_or_is_unavailable
+    Dir.mktmpdir do |parent|
+      src = File.join(parent, "project")
+      tmp_root = File.join(parent, "tmp")
+      fake_bin = File.join(parent, "fake_bin")
+      empty_bin = File.join(parent, "empty_bin")
+      marker = File.join(parent, "cp_invoked")
+      FileUtils.mkdir_p([src, tmp_root, fake_bin, empty_bin])
+
+      create_file(src, "lib/sample.rb", "true\n")
+      create_file(src, "exe/tool", "#!/usr/bin/env ruby\n", mode: 0o755)
+      create_file(src, "ro_dir/readonly.rb", "true\n", mode: 0o444)
+      File.symlink("sample.rb", File.join(src, "lib/link.rb"))
+      File.chmod(0o555, File.join(src, "ro_dir"))
+
+      fake_cp = File.join(fake_bin, "cp")
+      File.write(fake_cp, <<~SH)
+        #!/bin/sh
+        echo "called" >> #{marker.inspect}
+        dst=""
+        for arg in "$@"; do
+          dst="$arg"
+        done
+        mkdir -p "$dst/partial_ro"
+        echo "junk" > "$dst/partial_ro/junk.txt"
+        chmod 555 "$dst/partial_ro"
+        exit 1
+      SH
+      File.chmod(0o755, fake_cp)
+
+      previous_tmpdir = ENV["TMPDIR"]
+      previous_path = ENV["PATH"]
+      ENV["TMPDIR"] = tmp_root
+      begin
+        Rbymtnts::Workspace.open(src) do |ws0|
+          ENV["PATH"] = "#{fake_bin}:#{previous_path}"
+          Rbymtnts::Workspace.clone_from(ws0.dir) do |ws1|
+            assert File.file?(marker), "Expected CoW cp command to be attempted before fallback"
+            refute File.exist?(File.join(ws1.dir, "partial_ro")), "Partial CoW output must be cleaned before fallback"
+            assert_equal "true\n", File.read(File.join(ws1.dir, "lib/sample.rb"))
+            assert_equal 0o755, File.stat(File.join(ws1.dir, "exe/tool")).mode & 0o777
+            assert_equal 0o555, File.stat(File.join(ws1.dir, "ro_dir")).mode & 0o777
+            assert_equal 0o444, File.stat(File.join(ws1.dir, "ro_dir/readonly.rb")).mode & 0o777
+            assert_equal "sample.rb", File.readlink(File.join(ws1.dir, "lib/link.rb"))
+          end
+
+          ENV["PATH"] = empty_bin
+          Rbymtnts::Workspace.clone_from(ws0.dir) do |ws2|
+            assert_equal "true\n", File.read(File.join(ws2.dir, "lib/sample.rb"))
+            assert_equal 0o555, File.stat(File.join(ws2.dir, "ro_dir")).mode & 0o777
+          end
+
+          # cp exiting 0 without creating dst must still trigger copy_tree fallback
+          File.write(fake_cp, "#!/bin/sh\nexit 0\n")
+          File.chmod(0o755, fake_cp)
+          ENV["PATH"] = "#{fake_bin}:#{previous_path}"
+          Rbymtnts::Workspace.clone_from(ws0.dir) do |ws_noop_cp|
+            assert_equal "true\n", File.read(File.join(ws_noop_cp.dir, "lib/sample.rb"))
+            assert_equal 0o555, File.stat(File.join(ws_noop_cp.dir, "ro_dir")).mode & 0o777
+          end
+
+          # Platform-specific CoW command selection and unsupported platform (nil) fallback
+          assert_equal ["cp", "-cRPp", "/src", "/dst"], ws0.send(:cow_clone_command, "/src", "/dst", platform: "arm64-darwin24")
+          assert_equal ["cp", "-a", "--reflink=auto", "/src", "/dst"], ws0.send(:cow_clone_command, "/src", "/dst", platform: "x86_64-linux")
+          assert_nil ws0.send(:cow_clone_command, "/src", "/dst", platform: "x86_64-freebsd14")
+
+          File.delete(marker) if File.file?(marker)
+          File.write(fake_cp, "#!/bin/sh\necho called > #{marker.inspect}\nexit 1\n")
+          File.chmod(0o755, fake_cp)
+          original_new = Rbymtnts::Workspace.method(:new)
+          Rbymtnts::Workspace.define_singleton_method(:new) do |**kwargs|
+            ws = original_new.call(**kwargs)
+            ws.define_singleton_method(:cow_clone_command) { |_s, _d, platform: RUBY_PLATFORM| nil }
+            ws
+          end
+          begin
+            Rbymtnts::Workspace.clone_from(ws0.dir) do |ws_unsupported|
+              refute File.file?(marker), "cp must not be spawned on unsupported platform"
+              assert_equal "true\n", File.read(File.join(ws_unsupported.dir, "lib/sample.rb"))
+            end
+          ensure
+            Rbymtnts::Workspace.singleton_class.send(:remove_method, :new)
+          end
+
+          ENV["PATH"] = previous_path
+          existing_dst = File.join(parent, "existing_dst")
+          Dir.mkdir(existing_dst)
+          ws3 = Rbymtnts::Workspace.new(source_root: ws0.dir, dir: existing_dst, copy_exclude: []).populate_clone
+          begin
+            assert_equal "true\n", File.read(File.join(ws3.dir, "lib/sample.rb"))
+            refute Dir.exist?(File.join(ws3.dir, File.basename(ws0.dir)))
+          ensure
+            ws3.cleanup
+          end
+
+          # Direct Workspace.clone_from with TMPDIR inside source_root must skip its own container_dir
+          nested_tmp = File.join(ws0.dir, ".nested_tmp")
+          Dir.mkdir(nested_tmp)
+          ENV["TMPDIR"] = nested_tmp
+          begin
+            Rbymtnts::Workspace.clone_from(ws0.dir) do |ws_nested|
+              assert_equal "true\n", File.read(File.join(ws_nested.dir, "lib/sample.rb"))
+              assert_equal [], Dir.children(File.join(ws_nested.dir, ".nested_tmp"))
+            end
+            assert_equal [], Dir.children(nested_tmp)
+          ensure
+            ENV["TMPDIR"] = tmp_root
+          end
+        end
+
+        assert_equal [], Dir.children(tmp_root)
+      ensure
+        ENV["PATH"] = previous_path
+        ENV["TMPDIR"] = previous_tmpdir
+        File.chmod(0o755, File.join(src, "ro_dir"))
+        File.chmod(0o644, File.join(src, "ro_dir/readonly.rb"))
+      end
+    end
+  end
+
+  def test_clone_from_terminates_cow_process_and_cleans_up_on_cancellation
+    Dir.mktmpdir do |parent|
+      src = File.join(parent, "project")
+      tmp_root = File.join(parent, "tmp")
+      fake_bin = File.join(parent, "fake_bin")
+      pid_file = File.join(parent, "cp.pid")
+      FileUtils.mkdir_p([src, tmp_root, fake_bin])
+      create_file(src, "lib/sample.rb", "true\n")
+
+      fake_cp = File.join(fake_bin, "cp")
+      File.write(fake_cp, <<~SH)
+        #!/bin/sh
+        trap '' TERM
+        dst=""
+        for arg in "$@"; do
+          dst="$arg"
+        done
+        mkdir -p "$dst/partial_ro"
+        echo "junk" > "$dst/partial_ro/junk.txt"
+        chmod 555 "$dst/partial_ro"
+        echo $$ > #{pid_file.inspect}.tmp
+        mv #{pid_file.inspect}.tmp #{pid_file.inspect}
+        sleep 10
+      SH
+      File.chmod(0o755, fake_cp)
+
+      previous_tmpdir = ENV["TMPDIR"]
+      previous_path = ENV["PATH"]
+      ENV["TMPDIR"] = tmp_root
+      ENV["PATH"] = "#{fake_bin}:#{previous_path}"
+      begin
+        Rbymtnts::Workspace.open(src) do |ws0|
+          started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          assert_raises(Rbymtnts::InterruptedError) do
+            Rbymtnts::Workspace.clone_from(ws0.dir, check_cancelled: -> {
+              raise Rbymtnts::InterruptedError.new("INT") if File.file?(pid_file)
+            }) {}
+          end
+          elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+
+          assert_operator elapsed, :<, 2.5, "Stubborn CoW cp must be terminated promptly on cancel"
+          assert File.file?(pid_file)
+          refute process_alive?(Integer(File.read(pid_file).strip))
+
+          File.delete(pid_file)
+          assert_raises(Rbymtnts::InterruptedError) do
+            Rbymtnts::Workspace.clone_from(ws0.dir, check_cancelled: -> {
+              raise Rbymtnts::InterruptedError.new("INT")
+            }) {}
+          end
+          refute File.file?(pid_file), "cp must not be spawned when already cancelled"
+
+          term_marker = File.join(parent, "term_received")
+          File.write(fake_cp, <<~SH)
+            #!/bin/sh
+            trap 'echo term > #{term_marker.inspect}; exit 0' TERM
+            echo $$ > #{pid_file.inspect}.tmp
+            mv #{pid_file.inspect}.tmp #{pid_file.inspect}
+            sleep 10 &
+            wait $!
+          SH
+          File.chmod(0o755, fake_cp)
+          assert_raises(Rbymtnts::InterruptedError) do
+            Rbymtnts::Workspace.clone_from(ws0.dir, check_cancelled: -> {
+              raise Rbymtnts::InterruptedError.new("INT") if File.file?(pid_file)
+            }) {}
+          end
+          assert File.file?(term_marker), "CoW cp must receive SIGTERM before SIGKILL"
+
+          # Cancellation arriving right after cp exits must still raise and clean up
+          done_pid_file = File.join(parent, "done_cp.pid")
+          File.write(fake_cp, <<~SH)
+            #!/bin/sh
+            dst=""
+            for arg in "$@"; do
+              dst="$arg"
+            done
+            mkdir -p "$dst"
+            echo $$ > #{done_pid_file.inspect}.tmp
+            mv #{done_pid_file.inspect}.tmp #{done_pid_file.inspect}
+            exit 0
+          SH
+          File.chmod(0o755, fake_cp)
+          assert_raises(Rbymtnts::InterruptedError) do
+            Rbymtnts::Workspace.clone_from(ws0.dir, check_cancelled: -> {
+              if File.file?(done_pid_file) && !process_alive?(Integer(File.read(done_pid_file).strip))
+                raise Rbymtnts::InterruptedError.new("INT")
+              end
+            }) {}
+          end
+
+          # Process.detach failure after Kernel.spawn must terminate/reap cp (SIGTERM -> SIGKILL) without zombies
+          detach_pid_file = File.join(parent, "detach_cp.pid")
+          File.write(fake_cp, <<~SH)
+            #!/bin/sh
+            trap '' TERM
+            echo $$ > #{detach_pid_file.inspect}.tmp
+            mv #{detach_pid_file.inspect}.tmp #{detach_pid_file.inspect}
+            sleep 5
+          SH
+          File.chmod(0o755, fake_cp)
+          original_detach = Process.method(:detach)
+          [ThreadError, SecurityError].each do |detach_error|
+            File.delete(detach_pid_file) if File.file?(detach_pid_file)
+            spawned_pid = nil
+            Process.singleton_class.send(:remove_method, :detach)
+            Process.define_singleton_method(:detach) do |pid|
+              spawned_pid = pid
+              deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5.0
+              sleep 0.02 until File.file?(detach_pid_file) || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+              raise detach_error, "simulated detach failure"
+            end
+            begin
+              if detach_error == ThreadError
+                Rbymtnts::Workspace.clone_from(ws0.dir) do |ws_reaped|
+                  assert_equal "true\n", File.read(File.join(ws_reaped.dir, "lib/sample.rb"))
+                end
+              else
+                assert_raises(detach_error) { Rbymtnts::Workspace.clone_from(ws0.dir) {} }
+              end
+            ensure
+              Process.singleton_class.send(:remove_method, :detach)
+              Process.define_singleton_method(:detach, original_detach)
+            end
+            refute_nil spawned_pid
+            refute process_alive?(spawned_pid), "Spawned cp must be killed when Process.detach raises #{detach_error}"
+            assert_raises(Errno::ECHILD) { Process.waitpid(spawned_pid, Process::WNOHANG) }
+          end
+        end
+
+        assert_equal [], Dir.children(tmp_root)
+      ensure
+        ENV["PATH"] = previous_path
+        ENV["TMPDIR"] = previous_tmpdir
+      end
+    end
+  end
+
+  def test_cleanup_raises_when_directory_remains_unremovable_after_permission_restore
+    Dir.mktmpdir do |parent|
+      locked_parent = File.join(parent, "locked_parent")
+      ws_dir = File.join(locked_parent, "ws")
+      FileUtils.mkdir_p(ws_dir)
+      File.write(File.join(ws_dir, "a.rb"), "true\n")
+      ws = Rbymtnts::Workspace.new(source_root: parent, dir: ws_dir)
+
+      File.chmod(0o555, locked_parent)
+      begin
+        assert_raises(Errno::EACCES) { ws.cleanup }
+      ensure
+        File.chmod(0o755, locked_parent)
       end
     end
   end

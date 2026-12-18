@@ -2,6 +2,7 @@
 
 require "test_helper"
 require "json"
+require "socket"
 require "stringio"
 require "tmpdir"
 require "fileutils"
@@ -1586,28 +1587,392 @@ class TestRunner < Minitest::Test
       File.write(File.join(dir, "lib/sample.rb"), "def a; true; end\ndef b; false; end\n")
 
       open_calls = 0
-      original_open = Rbymtnts::Workspace.method(:open)
-      Rbymtnts::Workspace.define_singleton_method(:open) do |*args, **kwargs, &block|
-        open_calls += 1
-        ws = original_open.call(*args, **kwargs, &block)
-        Process.kill("INT", Process.pid) if open_calls == 1
-        ws
+      clone_calls = 0
+      previous_tmpdir = ENV["TMPDIR"]
+      ENV["TMPDIR"] = tmp_root
+      begin
+        with_singleton_override(Rbymtnts::Workspace, :open, ->(original_open, *args, **kwargs, &block) {
+          open_calls += 1
+          ws = original_open.call(*args, **kwargs, &block)
+          Process.kill("INT", Process.pid) if open_calls == 1
+          ws
+        }) do
+          with_singleton_override(Rbymtnts::Workspace, :clone_from, ->(original_clone_from, *args, **kwargs, &block) {
+            clone_calls += 1
+            original_clone_from.call(*args, **kwargs, &block)
+          }) do
+            stub = StubCommandRunner.new([])
+            config = Rbymtnts::Config.load(root: dir, test_command: "rake test", jobs: 3)
+            err = assert_raises(Rbymtnts::InterruptedError) do
+              Rbymtnts::Runner.new(config: config, root: dir, command_runner: stub).run
+            end
+            assert_equal "INT", err.signal_name
+            assert_equal 1, open_calls, "Must not start additional workspaces after cancellation"
+            assert_equal 0, clone_calls, "Must not start clone_from after cancellation"
+            assert_equal 0, stub.calls.size
+            assert_equal [], Dir.children(tmp_root)
+          end
+        end
+      ensure
+        ENV["TMPDIR"] = previous_tmpdir
+      end
+    end
+  end
+
+  def test_parallel_run_handles_readonly_dirs_files_and_special_files
+    Dir.mktmpdir do |parent|
+      dir = File.join(parent, "project")
+      tmp_root = File.join(parent, "tmpdir")
+      ro_dir = File.join(dir, "lib/ro_dir")
+      FileUtils.mkdir_p([ro_dir, tmp_root])
+      ro_file = File.join(ro_dir, "sample.rb")
+      File.write(ro_file, "def a; true; end\ndef b; false; end\n")
+      File.symlink("ro_dir/sample.rb", File.join(dir, "lib/link.rb"))
+      sock_path = File.join(dir, "lib/named.sock")
+      server = UNIXServer.new(sock_path)
+      File.chmod(0o444, ro_file)
+      File.chmod(0o555, ro_dir)
+
+      observed_dirs = []
+      mutex = Mutex.new
+      inspector = Object.new
+      inspector.define_singleton_method(:run) do |_cmd, chdir:, timeout: nil, env: {}|
+        ws_ro_dir = File.join(chdir, "lib/ro_dir")
+        ws_ro_file = File.join(ws_ro_dir, "sample.rb")
+        ws_link = File.join(chdir, "lib/link.rb")
+        ws_sock = File.join(chdir, "lib/named.sock")
+        content = File.read(ws_ro_file)
+        mutex.synchronize do
+          observed_dirs << {
+            chdir: chdir,
+            ro_dir_mode: File.stat(ws_ro_dir).mode & 0o777,
+            link_target: File.readlink(ws_link),
+            sock_exists: File.exist?(ws_sock),
+            mutated: content != "def a; true; end\ndef b; false; end\n"
+          }
+        end
+        Rbymtnts::CommandRunner::Result.new(
+          exit_status: (content == "def a; true; end\ndef b; false; end\n") ? 0 : 1,
+          timed_out: false,
+          duration: 0.01,
+          stdout: "",
+          stderr: ""
+        )
       end
 
       previous_tmpdir = ENV["TMPDIR"]
       ENV["TMPDIR"] = tmp_root
       begin
-        stub = StubCommandRunner.new([])
-        config = Rbymtnts::Config.load(root: dir, test_command: "rake test", jobs: 3)
-        err = assert_raises(Rbymtnts::InterruptedError) do
-          Rbymtnts::Runner.new(config: config, root: dir, command_runner: stub).run
-        end
-        assert_equal "INT", err.signal_name
-        assert_equal 1, open_calls, "Must not start additional workspaces after cancellation"
-        assert_equal 0, stub.calls.size
+        config = Rbymtnts::Config.load(root: dir, test_command: "rake test", jobs: 4)
+        run_result = Rbymtnts::Runner.new(config: config, root: dir, command_runner: inspector).run
+
+        assert_predicate run_result, :passed?
+        assert_equal 4, run_result.summary.killed
+        assert_equal 4, observed_dirs.map { |d| d[:chdir] }.uniq.size
+        assert observed_dirs.all? { |d| d[:ro_dir_mode] == 0o555 }
+        assert observed_dirs.all? { |d| d[:link_target] == "ro_dir/sample.rb" }
+        assert observed_dirs.none? { |d| d[:sock_exists] }
         assert_equal [], Dir.children(tmp_root)
       ensure
-        Rbymtnts::Workspace.define_singleton_method(:open, original_open)
+        ENV["TMPDIR"] = previous_tmpdir
+        server.close
+        File.chmod(0o755, ro_dir)
+        File.chmod(0o644, ro_file)
+      end
+    end
+  end
+
+  def test_parallel_run_falls_back_to_copy_tree_when_cow_cp_fails
+    Dir.mktmpdir do |parent|
+      dir = File.join(parent, "project")
+      tmp_root = File.join(parent, "tmpdir")
+      fake_bin = File.join(parent, "fake_bin")
+      marker = File.join(parent, "cp_calls")
+      FileUtils.mkdir_p([File.join(dir, "lib"), tmp_root, fake_bin])
+      File.write(File.join(dir, "lib/sample.rb"), "def a; true; end\ndef b; false; end\ndef c; true; end\n")
+
+      fake_cp = File.join(fake_bin, "cp")
+      File.write(fake_cp, <<~SH)
+        #!/bin/sh
+        echo "$$" >> #{marker.inspect}
+        exit 1
+      SH
+      File.chmod(0o755, fake_cp)
+
+      observed_dirs = []
+      mutex = Mutex.new
+      stub = Object.new
+      stub.define_singleton_method(:run) do |_cmd, chdir:, timeout: nil, env: {}|
+        content = File.read(File.join(chdir, "lib/sample.rb"))
+        mutex.synchronize { observed_dirs << chdir }
+        Rbymtnts::CommandRunner::Result.new(
+          exit_status: (content == "def a; true; end\ndef b; false; end\ndef c; true; end\n") ? 0 : 1,
+          timed_out: false,
+          duration: 0.01,
+          stdout: "",
+          stderr: ""
+        )
+      end
+
+      previous_tmpdir = ENV["TMPDIR"]
+      previous_path = ENV["PATH"]
+      ENV["TMPDIR"] = tmp_root
+      ENV["PATH"] = "#{fake_bin}:#{previous_path}"
+      begin
+        config = Rbymtnts::Config.load(root: dir, test_command: "rake test", jobs: 3)
+        run_result = Rbymtnts::Runner.new(config: config, root: dir, command_runner: stub).run
+
+        assert_predicate run_result, :passed?
+        assert_equal 6, run_result.summary.killed
+        assert_equal 3, observed_dirs.uniq.size
+        assert_equal 2, File.readlines(marker).size, "CoW cp must be attempted for the 2 cloned workspaces before fallback"
+        assert_equal [], Dir.children(tmp_root)
+      ensure
+        ENV["PATH"] = previous_path
+        ENV["TMPDIR"] = previous_tmpdir
+      end
+    end
+  end
+
+  def test_parallel_clone_cancellation_and_errors_leak_no_dirs_or_threads
+    Dir.mktmpdir do |parent|
+      dir = File.join(parent, "project")
+      tmp_root = File.join(parent, "tmpdir")
+      fake_bin = File.join(parent, "fake_bin")
+      pid_dir = File.join(parent, "pids")
+      FileUtils.mkdir_p([File.join(dir, "lib"), tmp_root, fake_bin, pid_dir])
+      File.write(File.join(dir, "lib/sample.rb"), "def a; true; end\ndef b; false; end\ndef c; true; end\ndef d; false; end\n")
+
+      fake_cp = File.join(fake_bin, "cp")
+      File.write(fake_cp, <<~SH)
+        #!/bin/sh
+        echo $$ > #{pid_dir.inspect}/$$.pid
+        sleep 5
+      SH
+      File.chmod(0o755, fake_cp)
+
+      previous_tmpdir = ENV["TMPDIR"]
+      previous_path = ENV["PATH"]
+      ENV["TMPDIR"] = tmp_root
+      ENV["PATH"] = "#{fake_bin}:#{previous_path}"
+      begin
+        # 1. SIGINT during cloning for both -j 2 (direct clone_workspace) and -j 3 (parallel clone_workspaces)
+        [2, 3].each do |jobs|
+          Dir.children(pid_dir).each { |name| File.delete(File.join(pid_dir, name)) }
+          expected_clones = jobs - 1
+          before_threads = Thread.list
+          sender = Thread.new do
+            deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5.0
+            sleep 0.02 until Dir.children(pid_dir).size >= expected_clones || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+            Process.kill("INT", Process.pid) if Dir.children(pid_dir).size >= expected_clones
+          end
+          started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          config = Rbymtnts::Config.load(root: dir, test_command: "rake test", jobs: jobs)
+          err = assert_raises(Rbymtnts::InterruptedError) do
+            Rbymtnts::Runner.new(config: config, root: dir, command_runner: StubCommandRunner.new([])).run
+          end
+          sender.join
+          elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+
+          assert_equal "INT", err.signal_name
+          assert_operator elapsed, :<, 2.5, "Clone with jobs=#{jobs} must abort promptly on SIGINT"
+          pids = Dir.children(pid_dir).map { |name| Integer(File.read(File.join(pid_dir, name)).strip) }
+          assert_equal expected_clones, pids.size
+          pids.each { |pid| refute process_alive?(pid), "CoW cp process #{pid} must be terminated on SIGINT" }
+          assert_equal [], Dir.children(tmp_root)
+          assert_empty Thread.list - before_threads
+        end
+
+        # 2. StandardError, InterruptedError, and non-StandardError during parallel cloning abort slow sibling and clean up already-finished sibling clones
+        config4 = Rbymtnts::Config.load(root: dir, test_command: "rake test", jobs: 4)
+        [
+          [Errno::ENOSPC, 1],
+          [Rbymtnts::InterruptedError, 1],
+          [SecurityError, 1],
+          [SecurityError, 3]
+        ].each do |error_class, failing_slot|
+          Dir.children(pid_dir).each { |name| File.delete(File.join(pid_dir, name)) }
+          before_threads = Thread.list
+          clone_calls = 0
+          fast_done = false
+          clone_mutex = Mutex.new
+          with_singleton_override(Rbymtnts::Workspace, :clone_from, ->(original_clone_from, source_root, check_cancelled: nil, &block) {
+            idx = clone_mutex.synchronize { clone_calls += 1 }
+            if idx == failing_slot
+              deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5.0
+              sleep 0.02 until (clone_mutex.synchronize { fast_done } && !Dir.empty?(pid_dir)) || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+              if error_class == Rbymtnts::InterruptedError
+                raise Rbymtnts::InterruptedError.new("TERM")
+              else
+                raise error_class, "simulated clone failure"
+              end
+            elsif idx == 2
+              # Bypass slow fake cp so this sibling finishes before the failing slot raises
+              ws = Rbymtnts::Workspace.open(source_root, copy_exclude: [])
+              clone_mutex.synchronize { fast_done = true }
+              ws
+            else
+              original_clone_from.call(source_root, check_cancelled: check_cancelled, &block)
+            end
+          }) do
+            started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+            assert_raises(error_class) do
+              Rbymtnts::Runner.new(config: config4, root: dir, command_runner: StubCommandRunner.new([])).run
+            end
+            elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+
+            assert_operator elapsed, :<, 2.5, "Slow sibling clone must abort promptly on #{error_class} (slot #{failing_slot})"
+            pids = Dir.children(pid_dir).map { |name| Integer(File.read(File.join(pid_dir, name)).strip) }
+            assert_equal 1, pids.size
+            pids.each { |pid| refute process_alive?(pid), "Sibling cp process #{pid} must be terminated on #{error_class}" }
+            assert_equal [], Dir.children(tmp_root), "All temp dirs (including fast sibling clone) must be cleaned up on #{error_class}"
+            assert_empty Thread.list - before_threads
+          end
+        end
+      ensure
+        ENV["PATH"] = previous_path
+        ENV["TMPDIR"] = previous_tmpdir
+      end
+    end
+  end
+
+  def test_parallel_cleanup_errors_and_signals_still_clean_remaining_workspaces_and_leak_no_threads
+    Dir.mktmpdir do |parent|
+      dir = File.join(parent, "project")
+      tmp_root = File.join(parent, "tmpdir")
+      FileUtils.mkdir_p([File.join(dir, "lib"), tmp_root])
+      File.write(File.join(dir, "lib/sample.rb"), "def a; true; end\ndef b; false; end\ndef c; true; end\n")
+
+      previous_tmpdir = ENV["TMPDIR"]
+      ENV["TMPDIR"] = tmp_root
+      begin
+        # 1. StandardError and non-StandardError in one workspace's cleanup still clean up sibling workspaces without double-calling the failing one
+        [Errno::EIO, SecurityError].each do |error_class|
+          before_threads = Thread.list
+          created_workspaces = []
+          failing_calls = 0
+          ws_mutex = Mutex.new
+          original_new = Rbymtnts::Workspace.method(:new)
+          Rbymtnts::Workspace.define_singleton_method(:new) do |**kwargs|
+            ws = original_new.call(**kwargs)
+            idx = ws_mutex.synchronize do
+              created_workspaces << ws
+              created_workspaces.size
+            end
+            if idx == 1
+              ws.define_singleton_method(:cleanup) do
+                call_num = ws_mutex.synchronize { failing_calls += 1 }
+                raise error_class, "simulated cleanup failure #{call_num}"
+              end
+            else
+              ws.define_singleton_method(:cleanup) do
+                sleep 0.05
+                super()
+              end
+            end
+            ws
+          end
+
+          begin
+            stub = Object.new
+            stub.define_singleton_method(:run) do |_cmd, chdir:, timeout: nil, env: {}|
+              Rbymtnts::CommandRunner::Result.new(exit_status: 0, timed_out: false, duration: 0.01, stdout: "", stderr: "")
+            end
+            config = Rbymtnts::Config.load(root: dir, test_command: "rake test", jobs: 3)
+            err = assert_raises(error_class) do
+              Rbymtnts::Runner.new(config: config, root: dir, command_runner: stub).run
+            end
+
+            assert_includes err.message, "simulated cleanup failure 1"
+            assert_equal 1, failing_calls, "Failing workspace cleanup must not be invoked a second time in ensure"
+            assert_equal 3, created_workspaces.size
+            created_workspaces[1..].each do |ws|
+              refute Dir.exist?(ws.dir), "Sibling workspace must still be removed when another cleanup raises #{error_class}"
+            end
+            assert_empty Thread.list - before_threads
+          ensure
+            Rbymtnts::Workspace.singleton_class.send(:remove_method, :new)
+            created_workspaces.each { |ws| FileUtils.rm_rf(ws.dir) }
+          end
+        end
+
+        # 1b. ThreadError fallback and Thread.new non-ThreadError still clean unstarted workspaces even if an unstarted cleanup fails
+        runner = Rbymtnts::Runner.new(config: Rbymtnts::Config.load(root: dir, test_command: "rake test", jobs: 3), root: dir)
+        [
+          [ThreadError, Errno::EIO, "sync fallback failure 1"],
+          [ThreadError, SecurityError, "unstarted ws1 failure"],
+          [SecurityError, nil, "thread creation failure"]
+        ].each do |thread_err, ws1_err, expected_msg|
+          before_threads = Thread.list
+          ws_list = Array.new(3) { Rbymtnts::Workspace.open(dir) }
+          ws0_calls = 0
+          if thread_err == ThreadError
+            ws_list[0].define_singleton_method(:cleanup) do
+              ws0_calls += 1
+              raise SecurityError, "sync fallback failure #{ws0_calls}"
+            end
+          end
+          if ws1_err
+            ws_list[1].define_singleton_method(:cleanup) { raise ws1_err, "unstarted ws1 failure" }
+          end
+          with_singleton_override(Thread, :new, ->(_orig, *_args, **_kwargs, &_blk) { raise thread_err, "thread creation failure" }) do
+            err = assert_raises(SecurityError) { runner.send(:cleanup_workspaces, ws_list) }
+            assert_includes err.message, expected_msg
+          end
+          if thread_err == ThreadError
+            assert_equal 1, ws0_calls
+            ws_list[0].instance_eval { remove_tree(@cleanup_root) }
+          else
+            refute Dir.exist?(ws_list[0].dir), "Workspace whose Thread.new raised non-ThreadError must be cleaned up"
+          end
+          if ws1_err
+            ws_list[1].instance_eval { remove_tree(@cleanup_root) }
+          else
+            refute Dir.exist?(ws_list[1].dir)
+          end
+          refute Dir.exist?(ws_list[2].dir), "Remaining unstarted workspace must be cleaned up"
+          assert_empty Thread.list - before_threads
+        end
+
+        # 2. SIGINT arriving during parallel cleanup finishes removing all workspaces and raises InterruptedError
+        before_threads = Thread.list
+        signal_sent = false
+        signal_mutex = Mutex.new
+        original_new = Rbymtnts::Workspace.method(:new)
+        Rbymtnts::Workspace.define_singleton_method(:new) do |**kwargs|
+          ws = original_new.call(**kwargs)
+          ws.define_singleton_method(:cleanup) do
+            should_signal = signal_mutex.synchronize do
+              if signal_sent
+                false
+              else
+                signal_sent = true
+                true
+              end
+            end
+            Process.kill("INT", Process.pid) if should_signal
+            sleep 0.05
+            super()
+          end
+          ws
+        end
+
+        begin
+          stub = Object.new
+          stub.define_singleton_method(:run) do |_cmd, chdir:, timeout: nil, env: {}|
+            Rbymtnts::CommandRunner::Result.new(exit_status: 0, timed_out: false, duration: 0.01, stdout: "", stderr: "")
+          end
+          config = Rbymtnts::Config.load(root: dir, test_command: "rake test", jobs: 3)
+          err = assert_raises(Rbymtnts::InterruptedError) do
+            Rbymtnts::Runner.new(config: config, root: dir, command_runner: stub).run
+          end
+          assert_equal "INT", err.signal_name
+          assert_equal [], Dir.children(tmp_root)
+          assert_empty Thread.list - before_threads
+        ensure
+          Rbymtnts::Workspace.singleton_class.send(:remove_method, :new)
+        end
+      ensure
         ENV["TMPDIR"] = previous_tmpdir
       end
     end
@@ -1705,5 +2070,19 @@ class TestRunner < Minitest::Test
       stdout: stdout,
       stderr: stderr
     )
+  end
+
+  def with_singleton_override(klass, method_name, wrapper)
+    original = klass.method(method_name)
+    klass.singleton_class.send(:remove_method, method_name)
+    klass.define_singleton_method(method_name) do |*args, **kwargs, &block|
+      wrapper.call(original, *args, **kwargs, &block)
+    end
+    yield
+  ensure
+    if original
+      klass.singleton_class.send(:remove_method, method_name) if klass.singleton_class.method_defined?(method_name, false)
+      klass.define_singleton_method(method_name, original)
+    end
   end
 end

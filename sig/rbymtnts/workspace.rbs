@@ -1,7 +1,11 @@
 module Rbymtnts
   class Workspace
+    COW_POLL_INTERVAL: Float
+    COW_KILL_GRACE: Float
+
     @source_root: String
     @dir: String
+    @cleanup_root: String
     @exclude_matcher: PathMatcher
     @cleaned_up: bool
 
@@ -10,14 +14,26 @@ module Rbymtnts
 
     def self.open: (String source_root, ?copy_exclude: Array[String], ?check_cancelled: (^() -> void)?) -> Workspace
                  | [T] (String source_root, ?copy_exclude: Array[String], ?check_cancelled: (^() -> void)?) { (Workspace) -> T } -> T
+    def self.clone_from: (String source_root, ?check_cancelled: (^() -> void)?) -> Workspace
+                       | [T] (String source_root, ?check_cancelled: (^() -> void)?) { (Workspace) -> T } -> T
 
-    def initialize: (source_root: String, dir: String, ?copy_exclude: Array[String]) -> void
+    def initialize: (source_root: String, dir: String, ?copy_exclude: Array[String], ?cleanup_root: String?) -> void
     def populate: (?check_cancelled: (^() -> void)?) -> Workspace
+    def populate_clone: (?check_cancelled: (^() -> void)?) -> Workspace
     def with_mutation: [T] (String relative_path, String mutated_bytes) { () -> T } -> T
     def cleanup: () -> void
 
     private
 
+    def clone_with_cow: ((^() -> void)? check_cancelled) -> bool
+    def inside_directory?: (String path, String parent_real_dir) -> bool
+    def cow_clone_command: (String src, String dst, ?platform: String) -> Array[String]?
+    def spawn_cow_process: (Array[String] cmd) -> [Integer?, Process::Waiter?]
+    def terminate_process_group: (Integer pid, Process::Waiter wait_thread) -> void
+    def reap_process_group: (Integer pid) -> void
+    def signal_group: (String signal, Integer pid) -> void
+    def remove_tree: (String path) -> void
+    def make_directories_writable: (String path) -> void
     def copy_tree: (String src_dir, String dst_dir, String? rel_prefix, String? real_workspace_dir, (^() -> void)? check_cancelled) -> void
     def resolve_target: (String relative_path) -> String
     def write_with_fresh_mtime: (String target, String bytes) -> void
