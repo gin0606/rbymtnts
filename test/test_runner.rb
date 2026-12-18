@@ -468,6 +468,8 @@ class TestRunner < Minitest::Test
 
     # 1 killed + 1 survived + 1 timeout -> failed, 66.67%
     mixed = Rbymtnts::RunResult.new(results: [killed, survived, timeout])
+    assert_equal 0, mixed.ignored_count
+    assert_equal 0, mixed.summary.ignored
     refute_predicate mixed, :passed?
     assert_equal 2, mixed.unresolved_results.size
     assert_in_delta 66.67, mixed.summary.score, 0.001
@@ -2092,6 +2094,7 @@ class TestRunner < Minitest::Test
         after_lines: ["false"]
       )
       bad_path_json = JSON.parse(Rbymtnts::Reporter::Json.new.format_list([bad_path_mut]))
+      assert_equal 0, bad_path_json["ignored"]
       assert_equal "lib/bad_\uFFFD.rb", bad_path_json["mutations"].first["file_path"]
     end
   end
