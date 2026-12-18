@@ -3,6 +3,7 @@
 require "test_helper"
 require "fileutils"
 require "json"
+require "stringio"
 
 class TestMethodScopeResolver < Minitest::Test
   def test_resolves_nested_module_class_instance_singleton_and_toplevel_scopes
@@ -623,6 +624,202 @@ class TestMethodScopeResolver < Minitest::Test
       decl_muts = json["mutations"].select { |m| %w[mixin_removal declaration_removal attr_accessor].include?(m["mutator"]) }
       assert_equal 10, decl_muts.size
       assert(decl_muts.all? { |m| m["method_scope"].nil? })
+    end
+  end
+
+  def test_characterizes_rescue_body_method_scope_under_def_singleton_class_suspected_bug
+    source = <<~RUBY
+      class Outer
+        def build(obj)
+          class << obj
+            direct_risky rescue :direct_mod
+            begin
+              direct_work
+            rescue StandardError
+              :direct_clause
+            end
+
+            class Inner < (resolve_base rescue Base)
+              inner_risky rescue :inner_postfix
+              begin
+                inner_work
+              rescue StandardError
+                :inner_begin_clause
+              end
+
+              def unresolvable_def
+                def_risky rescue :unresolvable_def_postfix
+              rescue StandardError
+                :unresolvable_def_clause
+              end
+            rescue StandardError
+              :inner_class_clause
+            end
+
+            class ::ScopedInner
+              scoped_risky rescue :scoped_inner_postfix
+
+              def work
+                work_risky rescue :scoped_def_postfix
+              rescue StandardError
+                :scoped_def_clause
+              end
+            rescue StandardError
+              :scoped_inner_clause
+            end
+
+            module InnerMod
+              mod_risky rescue :mod_postfix
+              begin
+                mod_work
+              rescue StandardError
+                :mod_begin_clause
+              end
+            rescue StandardError
+              :mod_body_clause
+            end
+
+            module ::ScopedMod
+              def mod_work
+                smod_risky rescue :scoped_mod_def_postfix
+              rescue StandardError
+                :scoped_mod_def_clause
+              end
+            end
+
+            obj.tap do
+              class BlockInner
+                blk_risky rescue :block_inner_postfix
+              rescue StandardError
+                :block_inner_clause
+              end
+
+              module BlockMod
+                bmod_risky rescue :block_mod_postfix
+              rescue StandardError
+                :block_mod_clause
+              end
+            end
+          rescue StandardError
+            :sclass_clause
+          end
+        end
+      end
+
+      def top_fn(obj)
+        class << obj
+          top_direct_risky rescue :top_direct_postfix
+
+          class TopInner
+            top_inner_risky rescue :top_inner_postfix
+          rescue StandardError
+            :top_inner_clause
+          end
+
+          obj.tap do
+            module TopMod
+              top_mod_risky rescue :top_mod_postfix
+            rescue StandardError
+              :top_mod_clause
+            end
+          end
+        rescue StandardError
+          :top_sclass_clause
+        end
+      end
+    RUBY
+
+    mutations = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::RescueBody.new]).generate("lib/sclass_rescue.rb", source)
+    scopes_by = ->(snippet) {
+      mutations.select { |m| m.before_lines.join("\n").include?(snippet) }.map(&:method_scope)
+    }
+
+    # Direct rescue_body in `def -> class << obj` and superclass expressions retain the outer method_scope.
+    assert_equal ["Outer#build"], scopes_by.call(":direct_mod")
+    assert_equal ["Outer#build"], scopes_by.call(":direct_clause")
+    assert_equal ["Outer#build"], scopes_by.call(":sclass_clause")
+    assert_equal ["Outer#build"], scopes_by.call("resolve_base rescue Base")
+    assert_equal ["#top_fn"], scopes_by.call(":top_direct_postfix")
+    assert_equal ["#top_fn"], scopes_by.call(":top_sclass_clause")
+
+    # rescue_body inside methods nested in classes/modules keeps each method's own scope.
+    assert_equal [nil], scopes_by.call(":unresolvable_def_postfix")
+    assert_equal [nil], scopes_by.call(":unresolvable_def_clause")
+    assert_equal ["ScopedInner#work"], scopes_by.call(":scoped_def_postfix")
+    assert_equal ["ScopedInner#work"], scopes_by.call(":scoped_def_clause")
+    assert_equal ["ScopedMod#mod_work"], scopes_by.call(":scoped_mod_def_postfix")
+    assert_equal ["ScopedMod#mod_work"], scopes_by.call(":scoped_mod_def_clause")
+
+    # SUSPECTED_BUG: RescueBody mutates ClassNode/ModuleNode bodies during the ClassNode/ModuleNode visit,
+    # where MethodScopeResolver yields the enclosing method_scope. Generator#mutation_method_scope currently
+    # resets only ClassDeclaration mutators to nil, so rescue_body inside nested class/module bodies inherits
+    # the outer method_scope ("Outer#build" / "#top_fn") instead of nil, disagreeing with other body mutators.
+    assert_equal ["Outer#build"], scopes_by.call(":inner_postfix")
+    assert_equal ["Outer#build"], scopes_by.call(":inner_begin_clause")
+    assert_equal ["Outer#build"], scopes_by.call(":inner_class_clause")
+    assert_equal ["Outer#build"], scopes_by.call(":scoped_inner_postfix")
+    assert_equal ["Outer#build"], scopes_by.call(":scoped_inner_clause")
+    assert_equal ["Outer#build"], scopes_by.call(":mod_postfix")
+    assert_equal ["Outer#build"], scopes_by.call(":mod_begin_clause")
+    assert_equal ["Outer#build"], scopes_by.call(":mod_body_clause")
+    assert_equal ["Outer#build"], scopes_by.call(":block_inner_postfix")
+    assert_equal ["Outer#build"], scopes_by.call(":block_inner_clause")
+    assert_equal ["Outer#build"], scopes_by.call(":block_mod_postfix")
+    assert_equal ["Outer#build"], scopes_by.call(":block_mod_clause")
+    assert_equal ["#top_fn"], scopes_by.call(":top_inner_postfix")
+    assert_equal ["#top_fn"], scopes_by.call(":top_inner_clause")
+    assert_equal ["#top_fn"], scopes_by.call(":top_mod_postfix")
+    assert_equal ["#top_fn"], scopes_by.call(":top_mod_clause")
+  end
+
+  def test_characterizes_ignore_rule_for_rescue_body_under_def_singleton_class_suspected_bug
+    Dir.mktmpdir do |dir|
+      FileUtils.mkdir_p(File.join(dir, "lib"))
+      File.write(File.join(dir, "lib/sample.rb"), <<~RUBY)
+        class Outer
+          def build(obj)
+            class << obj
+              direct_risky rescue :direct_mod
+
+              class Inner
+                inner_risky rescue :inner_mod
+              rescue StandardError
+                :inner_clause
+              end
+
+              module InnerMod
+                mod_risky rescue :mod_inline
+              rescue StandardError
+                :mod_clause
+              end
+            rescue StandardError
+              :sclass_clause
+            end
+          end
+        end
+      RUBY
+      File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+        test_command: rake test
+        ignore:
+          - method: Outer#build
+      YAML
+
+      out = StringIO.new
+      err = StringIO.new
+      code = Rbymtnts::CLI.run(["--list", "--format", "json"], stdout: out, stderr: err, root: dir)
+      assert_equal 0, code
+      assert_equal "", err.string
+
+      json = JSON.parse(out.string)
+      rescue_muts = json["mutations"].select { |m| m["mutator"] == "rescue_body" }
+
+      # Direct rescue_body in `class << obj` is ignored by `ignore: [{ method: "Outer#build" }]`.
+      refute rescue_muts.any? { |m| m["before_lines"].join("\n").include?(":direct_mod") }
+      refute rescue_muts.any? { |m| m["before_lines"].join("\n").include?(":sclass_clause") }
+
+      # SUSPECTED_BUG: Nested class/module body rescue_body mutations should stay active with method_scope: nil,
+      # matching other mutators in the same bodies, but are currently ignored because they inherit "Outer#build".
+      assert_empty rescue_muts
     end
   end
 end
