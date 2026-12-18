@@ -6,6 +6,7 @@ require "tempfile"
 module Rbymtnts
   class CommandRunner
     DEFAULT_KILL_GRACE = 1.0
+    DEFAULT_KILL_WAIT = 1.0
     POLL_INTERVAL = 0.02 # rbymtnts:disable numeric_literal -- internal process-group polling cadence
     SPAWN_MUTEX = Mutex.new
 
@@ -30,8 +31,9 @@ module Rbymtnts
       end
     end
 
-    def initialize(kill_grace: DEFAULT_KILL_GRACE)
+    def initialize(kill_grace: DEFAULT_KILL_GRACE, kill_wait: DEFAULT_KILL_WAIT)
       @kill_grace = kill_grace.to_f
+      @kill_wait = kill_wait.to_f
       @mutex = Mutex.new
       @active_processes = {} #: Hash[Integer, Process::Waiter]
       @cancelled = false
@@ -171,26 +173,23 @@ module Rbymtnts
     end
 
     def terminate_process_groups(processes, force:)
-      if force
-        processes.each_key { |pid| signal_group("KILL", pid) }
-        processes.each_value(&:join)
-        return
+      unless force
+        processes.each_key { |pid| signal_group("TERM", pid) }
+        deadline = monotonic_time + @kill_grace
+        processes.each_value { |wt| wt.join(@kill_grace) } if processes.size == 1 # rbymtnts:disable conditional, numeric_literal -- false branch equivalent: wait_for_groups_exit handles 1-process case identically
+        wait_for_groups_exit(processes, deadline, interrupt_on_force: true)
       end
-
-      processes.each_key { |pid| signal_group("TERM", pid) }
-      deadline = monotonic_time + @kill_grace
-      processes.each_value { |wt| wt.join(@kill_grace) } if processes.size == 1 # rbymtnts:disable conditional, numeric_literal -- false branch equivalent: wait_for_groups_exit handles 1-process case identically
-      wait_for_groups_exit(processes, deadline)
 
       processes.each do |pid, wt|
         signal_group("KILL", pid) if wt.alive? || group_alive?(pid) # rbymtnts:disable conditional -- true branch equivalent: SIGKILL on exited group is ignored via ESRCH
       end
       processes.each_value(&:join)
+      wait_for_groups_exit(processes, monotonic_time + @kill_wait)
     end
 
-    def wait_for_groups_exit(processes, deadline)
+    def wait_for_groups_exit(processes, deadline, interrupt_on_force: false)
       while any_group_alive?(processes)
-        break if force_kill? # rbymtnts:disable conditional -- concurrent double-cancel polling shortcut
+        break if interrupt_on_force && force_kill?
 
         remaining = deadline - monotonic_time
         break if remaining <= 0 # rbymtnts:disable comparison -- monotonic remaining == 0.0 loops once more cleanly
@@ -212,8 +211,10 @@ module Rbymtnts
     def group_alive?(pid)
       Process.kill(0, -pid)
       true
-    rescue Errno::ESRCH, Errno::EPERM
+    rescue Errno::ESRCH
       false
+    rescue Errno::EPERM
+      true
     end
 
     def monotonic_time

@@ -9,6 +9,7 @@ class TestCommandRunner < Minitest::Test
 
   def test_runs_successful_and_failing_commands_in_chdir
     assert_equal 1.0, Rbymtnts::CommandRunner::DEFAULT_KILL_GRACE
+    assert_equal 1.0, Rbymtnts::CommandRunner::DEFAULT_KILL_WAIT
 
     Dir.mktmpdir do |dir|
       runner = Rbymtnts::CommandRunner.new(kill_grace: 2.0)
@@ -506,16 +507,9 @@ class TestCommandRunner < Minitest::Test
     end
   end
 
-  # SUSPECTED_BUG: CommandRunner#terminate_process_groups returns immediately after sending SIGKILL
-  # when the direct child has already exited, leaving a lingering grandchild process group alive
-  # briefly before the OS finishes terminating/reaping it.
-  # Expected behavior: terminate_process_groups waits (up to a finite timeout) until group_alive?(pid)
-  # becomes false on both SIGTERM->SIGKILL and force: true paths.
-  # Evidence: direct child exit + stubborn grandchild reproduction leaves the process group alive
-  # immediately after run/cancel(force: true) returns.
-  def test_suspected_bug_sigkill_returns_before_lingering_grandchild_group_exits
+  def test_sigkill_waits_for_lingering_grandchild_group_to_exit
     Dir.mktmpdir do |dir|
-      # Normal SIGTERM -> SIGKILL path
+      # Normal SIGTERM -> SIGKILL path when direct child exits before stubborn grandchild
       pid_file = File.join(dir, "orphan_normal.pid")
       script = File.join(dir, "spawn_orphan_normal.rb")
       child_code = "trap('TERM') {}; File.write(#{"#{pid_file}.tmp".inspect}, \"\#{Process.pid}:\#{Process.getpgrp}\"); File.rename(#{"#{pid_file}.tmp".inspect}, #{pid_file.inspect}); sleep 4"
@@ -533,7 +527,8 @@ class TestCommandRunner < Minitest::Test
 
       grandchild_pid, pgid = File.read(pid_file).strip.split(":").map { |v| Integer(v) }
       begin
-        assert process_group_alive?(pgid), "Current buggy behavior: lingering grandchild group is still alive right after SIGKILL return"
+        refute process_group_alive?(pgid), "Lingering grandchild process group must be gone when run returns after SIGKILL"
+        refute process_alive?(grandchild_pid), "Lingering grandchild must be gone when run returns after SIGKILL"
       ensure
         begin
           Process.kill("KILL", -pgid)
@@ -543,7 +538,7 @@ class TestCommandRunner < Minitest::Test
         wait_until_process_exits(grandchild_pid)
       end
 
-      # force: true immediate SIGKILL path
+      # force: true immediate SIGKILL path when direct child exits before stubborn grandchild
       force_pid_file = File.join(dir, "orphan_force.pid")
       force_script = File.join(dir, "spawn_orphan_force.rb")
       force_child_code = "trap('TERM') {}; File.write(#{"#{force_pid_file}.tmp".inspect}, \"\#{Process.pid}:\#{Process.getpgrp}\"); File.rename(#{"#{force_pid_file}.tmp".inspect}, #{force_pid_file.inspect}); sleep 4"
@@ -564,12 +559,17 @@ class TestCommandRunner < Minitest::Test
       deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5.0
       sleep 0.01 until File.file?(force_pid_file) || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
       assert File.file?(force_pid_file)
-      sleep 0.1
 
       force_gc_pid, force_pgid = File.read(force_pid_file).strip.split(":").map { |v| Integer(v) }
+      # Wait until direct child (process group leader) has exited while grandchild still holds the group
+      assert wait_until_process_exits(force_pgid, timeout: 2.0), "Expected direct child to exit before force cancel"
+      assert process_group_alive?(force_pgid), "Expected grandchild to keep process group alive before force cancel"
+
       begin
         force_runner.cancel(signal_name: "INT", force: true)
-        assert process_group_alive?(force_pgid), "Current buggy behavior: force SIGKILL returns while lingering grandchild group is still alive"
+        refute process_group_alive?(force_pgid), "Lingering grandchild process group must be gone when force cancel returns"
+        refute process_alive?(force_gc_pid), "Lingering grandchild must be gone when force cancel returns"
+        assert_instance_of Rbymtnts::InterruptedError, run_thread.value
       ensure
         run_thread.join
         begin
@@ -582,7 +582,144 @@ class TestCommandRunner < Minitest::Test
     end
   end
 
+  def test_sigkill_wait_returns_within_kill_wait_when_group_remains_alive
+    Dir.mktmpdir do |dir|
+      # Normal SIGTERM -> SIGKILL path with a process group that keeps reporting alive at the OS boundary
+      normal_runner = Rbymtnts::CommandRunner.new(kill_grace: 0.05, kill_wait: 0.25)
+      with_process_kill_override(lambda { |original_kill, signal, *pids|
+        next 0 if signal == 0 && pids.size == 1 && pids[0].is_a?(Integer) && pids[0] < 0
+
+        original_kill.call(signal, *pids)
+      }) do
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        result = normal_runner.run("#{RbConfig.ruby} -e 'exit 0'", chdir: dir, timeout: 5.0)
+        elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+
+        assert_predicate result, :success?
+        assert_operator elapsed, :>=, 0.27, "Normal path must wait kill_grace and kill_wait after SIGKILL"
+        assert_operator elapsed, :<, 0.75, "Normal path must honor kill_wait bound instead of waiting indefinitely or DEFAULT_KILL_WAIT"
+      end
+
+      # force: true path with a process group that keeps reporting alive (must wait kill_wait, not skip on force_kill?, and bound total wait)
+      force_runner = Rbymtnts::CommandRunner.new(kill_grace: 5.0, kill_wait: 0.15)
+      ready_file = File.join(dir, "bounded_force.ready")
+      ready_tmp = "#{ready_file}.tmp"
+
+      with_process_kill_override(lambda { |original_kill, signal, *pids|
+        next 0 if signal == 0 && pids.size == 1 && pids[0].is_a?(Integer) && pids[0] < 0
+
+        original_kill.call(signal, *pids)
+      }) do
+        run_thread = Thread.new do
+          force_runner.run(
+            "#{RbConfig.ruby} -e 'File.write(#{ready_tmp.inspect}, Process.pid.to_s); File.rename(#{ready_tmp.inspect}, #{ready_file.inspect}); exit 0'",
+            chdir: dir,
+            timeout: 10.0
+          )
+        rescue Rbymtnts::InterruptedError => e
+          e
+        end
+
+        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5.0
+        sleep 0.01 until File.file?(ready_file) || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+        assert File.file?(ready_file)
+        child_pid = Integer(File.read(ready_file).strip)
+        assert wait_until_process_exits(child_pid, timeout: 2.0)
+
+        cancel_started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        force_runner.cancel(signal_name: "INT", force: true)
+        cancel_elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - cancel_started
+        run_res = run_thread.value
+        total_elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - cancel_started
+
+        assert_instance_of Rbymtnts::InterruptedError, run_res
+        assert_operator cancel_elapsed, :>=, 0.13, "Force SIGKILL must still wait kill_wait for lingering group"
+        assert_operator cancel_elapsed, :<, 0.75, "Force SIGKILL must return once kill_wait elapses"
+        assert_operator total_elapsed, :<, 0.85, "Grace wait on run thread must break on force_kill? and bound SIGKILL wait"
+      end
+    end
+  end
+
+  def test_sigkill_joins_direct_child_even_when_kill_wait_is_zero
+    Dir.mktmpdir do |dir|
+      pid_file = File.join(dir, "direct_zero_wait.pid")
+      pid_tmp = "#{pid_file}.tmp"
+      runner = Rbymtnts::CommandRunner.new(kill_grace: 5.0, kill_wait: 0)
+
+      run_thread = Thread.new do
+        runner.run(
+          "#{RbConfig.ruby} -e 'trap(\"TERM\") {}; File.write(#{pid_tmp.inspect}, Process.pid.to_s); File.rename(#{pid_tmp.inspect}, #{pid_file.inspect}); sleep 4'",
+          chdir: dir,
+          timeout: 10.0
+        )
+      rescue Rbymtnts::InterruptedError => e
+        e
+      end
+
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5.0
+      sleep 0.01 until File.file?(pid_file) || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+      assert File.file?(pid_file)
+      child_pid = Integer(File.read(pid_file).strip)
+
+      begin
+        runner.cancel(signal_name: "INT", force: true)
+        refute process_alive?(child_pid), "Direct child must already be reaped on return even when kill_wait is 0"
+        assert_instance_of Rbymtnts::InterruptedError, run_thread.value
+      ensure
+        run_thread.join
+        begin
+          Process.kill("KILL", child_pid)
+        rescue Errno::ESRCH, Errno::EPERM
+          nil
+        end
+        wait_until_process_exits(child_pid)
+      end
+    end
+  end
+
+  def test_sigkill_waits_through_transient_eperm_until_group_exits
+    Dir.mktmpdir do |dir|
+      runner = Rbymtnts::CommandRunner.new(kill_grace: 0.02, kill_wait: 0.5)
+      eperm_probes = 0
+      seen_kill = false
+
+      with_process_kill_override(lambda { |original_kill, signal, *pids|
+        if pids.size == 1 && pids[0].is_a?(Integer) && pids[0] < 0
+          if signal == "KILL"
+            seen_kill = true
+          elsif signal == 0
+            if !seen_kill || eperm_probes < 3
+              eperm_probes += 1 if seen_kill
+              raise Errno::EPERM
+            end
+            raise Errno::ESRCH
+          end
+        end
+        original_kill.call(signal, *pids)
+      }) do
+        result = runner.run("#{RbConfig.ruby} -e 'exit 0'", chdir: dir, timeout: 5.0)
+        assert_predicate result, :success?
+        assert seen_kill, "Expected transient EPERM to trigger SIGKILL escalation"
+        assert_equal 3, eperm_probes, "Expected SIGKILL wait to continue polling through transient EPERM until ESRCH"
+      end
+    end
+  end
+
   private
+
+  def with_process_kill_override(wrapper)
+    original_kill = Process.method(:kill)
+    Process.singleton_class.send(:remove_method, :kill)
+    Process.define_singleton_method(:kill) do |*args|
+      wrapper.call(original_kill, *args)
+    end
+    yield
+  ensure
+    if original_kill
+      Process.singleton_class.send(:remove_method, :kill) if Process.singleton_class.method_defined?(:kill, false)
+      Process.define_singleton_method(:kill, original_kill)
+    end
+  end
 
   def process_group_alive?(pgid)
     Process.kill(0, -pgid)

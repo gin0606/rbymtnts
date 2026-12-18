@@ -1,6 +1,7 @@
 module Rbymtnts
   class CommandRunner
     DEFAULT_KILL_GRACE: Float
+    DEFAULT_KILL_WAIT: Float
     POLL_INTERVAL: Float
     SPAWN_MUTEX: Thread::Mutex
 
@@ -26,13 +27,14 @@ module Rbymtnts
     end
 
     @kill_grace: Float
+    @kill_wait: Float
     @mutex: Thread::Mutex
     @active_processes: Hash[Integer, Process::Waiter]
     @cancelled: bool
     @force_kill: bool
     @cancel_signal: String?
 
-    def initialize: (?kill_grace: Float | Integer) -> void
+    def initialize: (?kill_grace: Float | Integer, ?kill_wait: Float | Integer) -> void
     def reset_cancellation: () -> void
     def cancel: (?signal_name: String, ?force: bool) -> void
     def cancelled?: () -> bool
@@ -58,7 +60,7 @@ module Rbymtnts
     def check_cancelled!: () -> void
     def force_kill?: () -> bool
     def terminate_process_groups: (Hash[Integer, Process::Waiter] processes, force: bool) -> void
-    def wait_for_groups_exit: (Hash[Integer, Process::Waiter] processes, Float deadline) -> void
+    def wait_for_groups_exit: (Hash[Integer, Process::Waiter] processes, Float deadline, ?interrupt_on_force: bool) -> void
     def any_group_alive?: (Hash[Integer, Process::Waiter] processes) -> bool
     def terminate_process_group: (Integer pid, Process::Waiter wait_thread) -> void
     def signal_group: (String signal, Integer pid) -> void
