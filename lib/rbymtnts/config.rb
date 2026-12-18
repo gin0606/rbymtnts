@@ -68,6 +68,14 @@ module Rbymtnts
       )
     end
 
+    def self.validate_boolean(value, name)
+      unless value == true || value == false
+        raise ConfigError, "#{name} must be a boolean"
+      end
+
+      value
+    end
+
     def self.validate_base(value)
       return nil if value.nil?
 
@@ -220,26 +228,17 @@ module Rbymtnts
       format: DEFAULT_FORMAT,
       include_output: false
     )
-      unless list == true || list == false
-        raise ConfigError, "list must be a boolean"
-      end
-      unless uncommitted == true || uncommitted == false
-        raise ConfigError, "uncommitted must be a boolean"
-      end
-      unless include_output == true || include_output == false
-        raise ConfigError, "include_output must be a boolean"
-      end
+      @list = self.class.validate_boolean(list, "list")
+      @uncommitted = self.class.validate_boolean(uncommitted, "uncommitted")
+      @include_output = self.class.validate_boolean(include_output, "include_output")
 
       validated_base = self.class.validate_base(base)
-      if !validated_base.nil? && uncommitted
+      if !validated_base.nil? && @uncommitted
         raise ConfigError, "Cannot specify both --base and --uncommitted"
       end
 
-      @list = list
       @base = validated_base
-      @uncommitted = uncommitted
       @format = self.class.validate_format(format)
-      @include_output = include_output
       @test_command = self.class.validate_test_command(test_command, list: list)
       @paths = self.class.validate_string_array(paths, "paths")
       @exclude = self.class.validate_string_array(exclude, "exclude")

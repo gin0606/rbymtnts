@@ -37,6 +37,7 @@ module Rbymtnts
       ?include_output: bool
     ) -> Config
 
+    def self.validate_boolean: (untyped value, String name) -> bool
     def self.validate_base: (untyped value) -> String?
     def self.validate_test_command: (untyped value, list: bool) -> String?
     def self.validate_timeout: (untyped value) -> Float?
