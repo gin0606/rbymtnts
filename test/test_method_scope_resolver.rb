@@ -820,4 +820,43 @@ class TestMethodScopeResolver < Minitest::Test
       assert(rescue_muts.all? { |m| m["method_scope"].nil? })
     end
   end
+
+  def test_traverses_constant_paths_singleton_expressions_def_receivers_and_block_parameters
+    source = <<~RUBY
+      class Outer
+        module (true ? A : B)::Mod
+        end
+
+        class (false ? C : D)::Cls
+        end
+
+        def build
+          class << (true ? obj_a : obj_b)
+          end
+
+          def (false ? obj_c : obj_d).dyn
+          end
+
+          items.each do |_x = true|
+            nil
+          end
+
+          ->(_y = false) { nil }
+        end
+      end
+    RUBY
+
+    mutations = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::Boolean.new]).generate("lib/children.rb", source)
+    assert_equal(
+      [
+        [2, "true", nil],
+        [5, "false", nil],
+        [9, "true", "Outer#build"],
+        [12, "false", "Outer#build"],
+        [15, "true", "Outer#build"],
+        [19, "false", "Outer#build"]
+      ],
+      mutations.map { |m| [m.start_line, m.original, m.method_scope] }
+    )
+  end
 end
