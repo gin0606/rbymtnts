@@ -5,7 +5,15 @@ require "prism"
 
 module Rbymtnts
   class Generator
-    PRISM_VERSION = "current"
+    def self.resolve_prism_version(ruby_version = RUBY_VERSION)
+      ["current", ruby_version[/\A\d+\.\d+/]].compact.find do |version|
+        Prism.parse_success?("", version: version)
+      rescue ArgumentError
+        false
+      end || "latest"
+    end
+
+    PRISM_VERSION = resolve_prism_version.freeze
 
     def self.default_mutators
       Mutators.default_mutators

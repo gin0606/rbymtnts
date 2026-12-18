@@ -2,7 +2,12 @@
 
 require "bundler/gem_tasks"
 require "minitest/test_task"
-require "standard/rake"
+begin
+  require "standard/rake"
+rescue LoadError => e
+  # standard is omitted in test-only Prism matrix Gemfiles.
+  raise unless e.path == "standard/rake"
+end
 
 Minitest::TestTask.create
 

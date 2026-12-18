@@ -12,7 +12,7 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
-    name: Test (Ruby ${{ matrix.ruby }})
+    name: Test (Ruby ${{ matrix.ruby }}, ${{ matrix.gemfile }})
     strategy:
       fail-fast: false
       matrix:
@@ -20,6 +20,15 @@ jobs:
           - "3.3"
           - "3.4"
           - "4.0"
+        gemfile:
+          - Gemfile
+          - gemfiles/prism_1_9.gemfile
+          - gemfiles/prism_1_5.gemfile
+        exclude:
+          - ruby: "4.0"
+            gemfile: gemfiles/prism_1_5.gemfile
+    env:
+      BUNDLE_GEMFILE: ${{ matrix.gemfile }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -28,6 +37,7 @@ jobs:
         with:
           ruby-version: ${{ matrix.ruby }}
           bundler-cache: true
+      - run: bundle exec ruby -rprism -e 'puts "Ruby #{RUBY_VERSION}, Prism #{Prism::VERSION}"'
       - run: bundle exec rake test
 
   lint:

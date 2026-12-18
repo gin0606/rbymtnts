@@ -500,7 +500,7 @@ class TestMutators < Minitest::Test
     assert_includes applied, source.sub("  repo.fetch(detect:)\n", "  repo.fetch(detect: find)\n")
 
     applied.each do |code|
-      assert Prism.parse(code, version: "current").success?, "Expected valid Ruby:\n#{code}"
+      assert Prism.parse(code, version: Rbymtnts::Generator::PRISM_VERSION).success?, "Expected valid Ruby:\n#{code}"
     end
   end
 
@@ -586,7 +586,7 @@ class TestMutators < Minitest::Test
     assert_includes applied, source.sub("fetch(map:, collect:, select:, filter:)", "fetch(map:, collect:, select:, filter: select)")
 
     applied.each do |code|
-      assert Prism.parse(code, version: "current").success?, "Expected valid Ruby:\n#{code}"
+      assert Prism.parse(code, version: Rbymtnts::Generator::PRISM_VERSION).success?, "Expected valid Ruby:\n#{code}"
     end
   end
 
@@ -664,7 +664,7 @@ class TestMutators < Minitest::Test
     assert_includes applied, source.sub("fetch(size:, length:)", "fetch(size:, length: size)")
 
     applied.each do |code|
-      assert Prism.parse(code, version: "current").success?, "Expected valid Ruby:\n#{code}"
+      assert Prism.parse(code, version: Rbymtnts::Generator::PRISM_VERSION).success?, "Expected valid Ruby:\n#{code}"
     end
   end
 
@@ -721,7 +721,7 @@ class TestMutators < Minitest::Test
     # Dot / safe-navigation ! calls are excluded; !!a is deduplicated to a single mutation
     assert_equal 14, mutations.size
     applied.each do |code|
-      assert Prism.parse(code, version: "current").success?, "Expected valid Ruby:\n#{code}"
+      assert Prism.parse(code, version: Rbymtnts::Generator::PRISM_VERSION).success?, "Expected valid Ruby:\n#{code}"
     end
   end
 
@@ -764,7 +764,7 @@ class TestMutators < Minitest::Test
     assert_includes applied, source.sub("a.==(b)", "a.!=(b)")
 
     applied.each do |code|
-      assert Prism.parse(code, version: "current").success?, "Expected valid Ruby:\n#{code}"
+      assert Prism.parse(code, version: Rbymtnts::Generator::PRISM_VERSION).success?, "Expected valid Ruby:\n#{code}"
     end
   end
 
@@ -806,7 +806,7 @@ class TestMutators < Minitest::Test
     assert_includes applied, source.sub("a.+(b)", "a.-(b)")
 
     applied.each do |code|
-      assert Prism.parse(code, version: "current").success?, "Expected valid Ruby:\n#{code}"
+      assert Prism.parse(code, version: Rbymtnts::Generator::PRISM_VERSION).success?, "Expected valid Ruby:\n#{code}"
     end
   end
 
@@ -879,7 +879,7 @@ class TestMutators < Minitest::Test
     assert_includes applied, source.sub("def begin_non_nil; begin; 1; end; end", "def begin_non_nil; nil; end")
 
     applied.each do |code|
-      assert Prism.parse(code, version: "current").success?, "Expected valid Ruby:\n#{code}"
+      assert Prism.parse(code, version: Rbymtnts::Generator::PRISM_VERSION).success?, "Expected valid Ruby:\n#{code}"
     end
   end
 
@@ -905,7 +905,7 @@ class TestMutators < Minitest::Test
       assert_equal 1, mutations.size, "Expected 1 mutation for #{src.inspect}"
       mutated = mutations.first.apply(src)
       assert_equal expected, mutated, "Mismatch for #{src.inspect}"
-      assert Prism.parse(mutated, version: "current").success?, "Expected valid Ruby for #{mutated.inspect}"
+      assert Prism.parse(mutated, version: Rbymtnts::Generator::PRISM_VERSION).success?, "Expected valid Ruby for #{mutated.inspect}"
     end
 
     skipped = [
@@ -1034,7 +1034,7 @@ class TestMutators < Minitest::Test
     assert_includes applied, source.sub("xs&.select(&:odd?)", "xs&.reject(&:odd?)")
 
     applied.each do |code|
-      assert Prism.parse(code, version: "current").success?, "Expected valid Ruby:\n#{code}"
+      assert Prism.parse(code, version: Rbymtnts::Generator::PRISM_VERSION).success?, "Expected valid Ruby:\n#{code}"
     end
   end
 
@@ -1074,7 +1074,7 @@ class TestMutators < Minitest::Test
     assert_includes applied, source.sub("  a&.[](0)\n", "  a.[](0)\n")
 
     applied.each do |code|
-      assert Prism.parse(code, version: "current").success?, "Expected valid Ruby:\n#{code}"
+      assert Prism.parse(code, version: Rbymtnts::Generator::PRISM_VERSION).success?, "Expected valid Ruby:\n#{code}"
     end
   end
 
@@ -1101,7 +1101,7 @@ class TestMutators < Minitest::Test
 
     mutations.each do |mutation|
       mutated = mutation.apply(source)
-      assert Prism.parse(mutated, version: "current").success?,
+      assert Prism.parse(mutated, version: Rbymtnts::Generator::PRISM_VERSION).success?,
         "Expected valid Ruby for [#{mutation.mutator}] #{mutation.original} -> #{mutation.replacement}:\n#{mutated.force_encoding("UTF-8")}"
     end
 
@@ -1145,7 +1145,7 @@ class TestMutators < Minitest::Test
     sjis_applied = sjis_mutations.first.apply(sjis_source)
     expected_sjis = "# encoding: Shift_JIS\ndef f(x)\n  x.include?(\"日本\")\nend\n".encode("Shift_JIS").b
     assert_equal expected_sjis, sjis_applied
-    assert Prism.parse(sjis_applied, version: "current").success?
+    assert Prism.parse(sjis_applied, version: Rbymtnts::Generator::PRISM_VERSION).success?
 
     invalid_comment_source = "x = not(\n  a # caf\xE9\n)\n".b
     invalid_mutations = generator.generate("lib/invalid_utf8.rb", invalid_comment_source)
@@ -1596,7 +1596,7 @@ class TestMutators < Minitest::Test
     end
 
     applied.each do |code|
-      assert Prism.parse(code, version: "current").success?, "Expected valid Ruby:\n#{code}"
+      assert Prism.parse(code, version: Rbymtnts::Generator::PRISM_VERSION).success?, "Expected valid Ruby:\n#{code}"
     end
 
     # Signed literal at byte offset 0 (including without trailing newline) must not insert a leading space
@@ -1612,11 +1612,11 @@ class TestMutators < Minitest::Test
     assert_equal [" 0", " 0", " 0", " 0"], kw_mutations.map(&:replacement)
     kw_mutations.each do |m|
       mutated = m.apply(kw_source)
-      assert Prism.parse(mutated, version: "current").success?, "Expected valid Ruby: #{mutated.inspect}"
+      assert Prism.parse(mutated, version: Rbymtnts::Generator::PRISM_VERSION).success?, "Expected valid Ruby: #{mutated.inspect}"
     end
 
     # Direct mutate on non-numeric node returns []
-    str_node = Prism.parse('"1"', version: "current").value.statements.body.first
+    str_node = Prism.parse('"1"', version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first
     assert_equal [], Rbymtnts::Mutators::NumericLiteral.new.mutate(str_node)
   end
 
@@ -1727,11 +1727,11 @@ class TestMutators < Minitest::Test
     end
 
     applied.each do |code|
-      assert Prism.parse(code, version: "current").success?, "Expected valid Ruby:\n#{code}"
+      assert Prism.parse(code, version: Rbymtnts::Generator::PRISM_VERSION).success?, "Expected valid Ruby:\n#{code}"
     end
 
     # Direct mutate on non-string node returns []
-    int_node = Prism.parse("1", version: "current").value.statements.body.first
+    int_node = Prism.parse("1", version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first
     assert_equal [], Rbymtnts::Mutators::StringLiteral.new.mutate(int_node)
   end
 
@@ -1804,7 +1804,7 @@ class TestMutators < Minitest::Test
     assert_equal %w[string_literal numeric_literal], euc_mutations.map(&:mutator)
     euc_mutations.each do |m|
       mutated = m.apply(euc_source.b)
-      assert Prism.parse(mutated, version: "current").success?
+      assert Prism.parse(mutated, version: Rbymtnts::Generator::PRISM_VERSION).success?
       assert_equal Encoding::UTF_8, m.original.encoding
       assert_predicate m.original, :valid_encoding?
     end
@@ -1817,7 +1817,7 @@ class TestMutators < Minitest::Test
     assert_equal %w[string_literal numeric_literal], sjis_mutations.map(&:mutator)
     sjis_mutations.each do |m|
       mutated = m.apply(sjis_source.b)
-      assert Prism.parse(mutated, version: "current").success?
+      assert Prism.parse(mutated, version: Rbymtnts::Generator::PRISM_VERSION).success?
     end
 
     bin_mutations = generator.generate("lib/bin_data.rb", bin_source)
@@ -1896,9 +1896,9 @@ class TestMutators < Minitest::Test
 
     applied = mutations.map { |m| m.apply(source) }
     assert_equal expected.sort, applied.sort
-    applied.each { |code| assert Prism.parse(code, version: "current").success?, "Expected valid Ruby:\n#{code}" }
+    applied.each { |code| assert Prism.parse(code, version: Rbymtnts::Generator::PRISM_VERSION).success?, "Expected valid Ruby:\n#{code}" }
 
-    int_node = Prism.parse("1", version: "current").value.statements.body.first
+    int_node = Prism.parse("1", version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first
     assert_equal [], Rbymtnts::Mutators::StringInterpolation.new.mutate(int_node)
   end
 
@@ -2000,7 +2000,7 @@ class TestMutators < Minitest::Test
     assert mutations.all? { |m| m.replacement == "\#{}" }
     assert_equal [3, 3, 3, 3, 6, 7, 10, 11, 12, 15, 17], mutations.map(&:start_line).sort
     assert(mutations.all? { |m| m.start_line == m.end_line })
-    applied.each { |code| assert Prism.parse(code, version: "current").success?, "Expected valid Ruby:\n#{code}" }
+    applied.each { |code| assert Prism.parse(code, version: Rbymtnts::Generator::PRISM_VERSION).success?, "Expected valid Ruby:\n#{code}" }
   end
 
   def test_string_interpolation_mutator_excludes_plain_strings_symbols_regexps_commands_and_heredoc_interpolations
@@ -2122,7 +2122,7 @@ class TestMutators < Minitest::Test
       mutated = m.apply(source)
       assert_equal source.bytesize - m.original.bytesize, mutated.bytesize
       assert_equal source.byteslice(0, m.start_offset) + source.byteslice(m.end_offset..), mutated
-      assert Prism.parse(mutated, version: "current").success?, "Expected valid Ruby:\n#{mutated}"
+      assert Prism.parse(mutated, version: Rbymtnts::Generator::PRISM_VERSION).success?, "Expected valid Ruby:\n#{mutated}"
     end
     pair_first = mutations.find { |m| m.original == "    first body\n" }
     pair_second = mutations.find { |m| m.original == "    second body\n" }
@@ -2134,8 +2134,8 @@ class TestMutators < Minitest::Test
     assert_includes mutations.find { |m| m.original == "    dash body\n" }.apply(source), "  DASH = <<-EOS\n    EOS\n"
 
     mutator = Rbymtnts::Mutators::Heredoc.new
-    assert_equal [], mutator.mutate(Prism.parse('"x"', version: "current").value.statements.body.first)
-    assert_equal [], mutator.mutate(Prism.parse("<<~EOS\nEOS\n", version: "current").value.statements.body.first)
+    assert_equal [], mutator.mutate(Prism.parse('"x"', version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first)
+    assert_equal [], mutator.mutate(Prism.parse("<<~EOS\nEOS\n", version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first)
   end
 
   def test_heredoc_mutator_excludes_empty_bodies_commands_and_other_literals
@@ -2246,7 +2246,7 @@ class TestMutators < Minitest::Test
       sjis_applied
     )
     (utf8_applied.map(&:last) + euc_applied + sjis_applied).each do |code|
-      assert Prism.parse(code, version: "current").success?
+      assert Prism.parse(code, version: Rbymtnts::Generator::PRISM_VERSION).success?
     end
   end
 
@@ -2321,11 +2321,11 @@ class TestMutators < Minitest::Test
     assert_equal ["class Multiline"], multiline.after_lines
 
     applied.each do |code|
-      assert Prism.parse(code, version: "current").success?, "Expected valid Ruby:\n#{code}"
+      assert Prism.parse(code, version: Rbymtnts::Generator::PRISM_VERSION).success?, "Expected valid Ruby:\n#{code}"
     end
 
     # Direct non-ClassNode call returns []
-    int_node = Prism.parse("1", version: "current").value.statements.body.first
+    int_node = Prism.parse("1", version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first
     assert_equal [], Rbymtnts::Mutators::SuperclassRemoval.new.mutate(int_node)
   end
 
@@ -2468,7 +2468,7 @@ class TestMutators < Minitest::Test
     assert_includes applied, source.sub("class CompactNoSemi; prepend InlinePrepend end", "class CompactNoSemi;  end")
 
     applied.each do |code|
-      assert Prism.parse(code, version: "current").success?, "Expected valid Ruby:\n#{code}"
+      assert Prism.parse(code, version: Rbymtnts::Generator::PRISM_VERSION).success?, "Expected valid Ruby:\n#{code}"
     end
   end
 
@@ -2558,7 +2558,7 @@ class TestMutators < Minitest::Test
 
     mutations.each do |m|
       mutated = m.apply(source)
-      assert Prism.parse(mutated, version: "current").success?, "Expected valid Ruby:\n#{mutated}"
+      assert Prism.parse(mutated, version: Rbymtnts::Generator::PRISM_VERSION).success?, "Expected valid Ruby:\n#{mutated}"
     end
   end
 
@@ -2679,7 +2679,7 @@ class TestMutators < Minitest::Test
     assert_includes applied, source.sub("attr_reader :x; attr_writer :y # keep comment", "attr_reader :x;  # keep comment")
 
     applied.each do |code|
-      assert Prism.parse(code, version: "current").success?, "Expected valid Ruby:\n#{code}"
+      assert Prism.parse(code, version: Rbymtnts::Generator::PRISM_VERSION).success?, "Expected valid Ruby:\n#{code}"
     end
   end
 
@@ -2711,7 +2711,7 @@ class TestMutators < Minitest::Test
       euc_mutations.map(&:mutator)
     euc_mutations.each do |m|
       mutated = m.apply(euc_source.b)
-      assert Prism.parse(mutated, version: "current").success?
+      assert Prism.parse(mutated, version: Rbymtnts::Generator::PRISM_VERSION).success?
       assert_equal Encoding::UTF_8, m.original.encoding
       assert_predicate m.original, :valid_encoding?
     end
@@ -2727,7 +2727,7 @@ class TestMutators < Minitest::Test
       sjis_mutations.map(&:mutator)
     sjis_mutations.each do |m|
       mutated = m.apply(sjis_source.b)
-      assert Prism.parse(mutated, version: "current").success?
+      assert Prism.parse(mutated, version: Rbymtnts::Generator::PRISM_VERSION).success?
       assert_equal Encoding::UTF_8, m.original.encoding
       assert_predicate m.original, :valid_encoding?
     end
@@ -2904,7 +2904,7 @@ class TestMutators < Minitest::Test
 
     mutations.each do |m|
       mutated = m.apply(source)
-      assert Prism.parse(mutated, version: "current").success?, "Expected valid Ruby for #{m.original.inspect}:\n#{mutated}"
+      assert Prism.parse(mutated, version: Rbymtnts::Generator::PRISM_VERSION).success?, "Expected valid Ruby for #{m.original.inspect}:\n#{mutated}"
     end
   end
 
@@ -2997,7 +2997,7 @@ class TestMutators < Minitest::Test
 
     mutations.each do |m|
       mutated = m.apply(source)
-      assert Prism.parse(mutated, version: "current").success?, "Expected valid Ruby for #{m.original.inspect}:\n#{mutated}"
+      assert Prism.parse(mutated, version: Rbymtnts::Generator::PRISM_VERSION).success?, "Expected valid Ruby for #{m.original.inspect}:\n#{mutated}"
     end
   end
 
@@ -3204,7 +3204,7 @@ class TestMutators < Minitest::Test
     )
 
     # Confirm direct StatementRemoval#mutate on outer_def emits only outer's own mutations (no double generation)
-    outer_def = Prism.parse(source, version: "current").value.statements.body.first.body.body.first
+    outer_def = Prism.parse(source, version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first.body.body.first
     direct_outer = Rbymtnts::Mutators::StatementRemoval.new.mutate(outer_def).map { |loc, _| loc.slice }
     assert_equal ["log.push(:outer_before)", "log.push(:receiver_step)"], direct_outer
 
@@ -3273,7 +3273,7 @@ class TestMutators < Minitest::Test
 
     mutations.each do |m|
       mutated = m.apply(source)
-      assert Prism.parse(mutated, version: "current").success?, "Expected valid Ruby:\n#{mutated}"
+      assert Prism.parse(mutated, version: Rbymtnts::Generator::PRISM_VERSION).success?, "Expected valid Ruby:\n#{mutated}"
     end
 
     # Outer heredoc opened on the same line before `def` must not be crossed by a multiline removal,
@@ -3373,7 +3373,7 @@ class TestMutators < Minitest::Test
     )
 
     # Direct mutator invocation must not emit removals for modifier loops/conditionals
-    mod_def = Prism.parse("def f(x); a while x; b until x; c if x; d unless x; :ok; end", version: "current").value.statements.body.first
+    mod_def = Prism.parse("def f(x); a while x; b until x; c if x; d unless x; :ok; end", version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first
     assert_equal [], Rbymtnts::Mutators::StatementRemoval.new.mutate(mod_def)
   end
 
@@ -3479,7 +3479,7 @@ class TestMutators < Minitest::Test
     assert_equal 1, euc_mutations.size
     euc_mutated = euc_mutations.first.apply(euc_source.b)
     assert_equal euc_source.sub("履歴.push(:開始)".encode("EUC-JP"), "".encode("EUC-JP")).b, euc_mutated
-    assert Prism.parse(euc_mutated, version: "current").success?
+    assert Prism.parse(euc_mutated, version: Rbymtnts::Generator::PRISM_VERSION).success?
     assert_equal Encoding::UTF_8, euc_mutations.first.original.encoding
     assert_predicate euc_mutations.first.original, :valid_encoding?
 
@@ -3496,7 +3496,7 @@ class TestMutators < Minitest::Test
     assert_equal 1, sjis_mutations.size
     sjis_mutated = sjis_mutations.first.apply(sjis_source.b)
     assert_equal sjis_source.sub('履歴 << "項目"'.encode("Shift_JIS"), "".encode("Shift_JIS")).b, sjis_mutated
-    assert Prism.parse(sjis_mutated, version: "current").success?
+    assert Prism.parse(sjis_mutated, version: Rbymtnts::Generator::PRISM_VERSION).success?
     assert_equal Encoding::UTF_8, sjis_mutations.first.original.encoding
     assert_predicate sjis_mutations.first.original, :valid_encoding?
 
@@ -3675,7 +3675,7 @@ class TestMutators < Minitest::Test
       assert_includes applied, source.sub(from, to), "Expected mutation #{from.inspect} -> #{to.inspect}"
     end
     applied.each do |code|
-      assert Prism.parse(code, version: "current").success?, "Expected valid Ruby:\n#{code}"
+      assert Prism.parse(code, version: Rbymtnts::Generator::PRISM_VERSION).success?, "Expected valid Ruby:\n#{code}"
     end
   end
 
@@ -3701,12 +3701,12 @@ class TestMutators < Minitest::Test
       target_muts = muts.select { |m| m.start_offset == target_offset }
       assert_equal expected_exprs, target_muts.map { |m| m.apply(expr) }, "For #{expr.inspect}"
       expected_exprs.each do |mut_expr|
-        assert Prism.parse(mut_expr, version: "current").success?, "Expected valid Ruby: #{mut_expr.inspect}"
+        assert Prism.parse(mut_expr, version: Rbymtnts::Generator::PRISM_VERSION).success?, "Expected valid Ruby: #{mut_expr.inspect}"
       end
     end
 
     # Verify AST binding directly: `(-1)**2` is `CallNode(:**)` with `ParenthesesNode(-1)` receiver, NOT `-@` outside `**`
-    pow_ast = Prism.parse("(-1)**2", version: "current").value.statements.body.first
+    pow_ast = Prism.parse("(-1)**2", version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first
     assert_instance_of Prism::CallNode, pow_ast
     assert_equal :**, pow_ast.name
     assert_instance_of Prism::ParenthesesNode, pow_ast.receiver
@@ -3731,12 +3731,12 @@ class TestMutators < Minitest::Test
       first_muts = muts.first(2)
       assert_equal expected_exprs, first_muts.map { |m| m.apply(expr) }, "For #{expr.inspect}"
       expected_exprs.each do |mut_expr|
-        assert Prism.parse(mut_expr, version: "current").success?, "Expected valid Ruby: #{mut_expr.inspect}"
+        assert Prism.parse(mut_expr, version: Rbymtnts::Generator::PRISM_VERSION).success?, "Expected valid Ruby: #{mut_expr.inspect}"
       end
     end
 
     # Verify AST binding directly: `-(2).abs` keeps unary `-@` outside `.abs`
-    unary_ast = Prism.parse("-(2).abs", version: "current").value.statements.body.first
+    unary_ast = Prism.parse("-(2).abs", version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first
     assert_instance_of Prism::CallNode, unary_ast
     assert_equal :-@, unary_ast.name
     assert_instance_of Prism::CallNode, unary_ast.receiver
@@ -3772,7 +3772,7 @@ class TestMutators < Minitest::Test
       muts = generator.generate("lib/non_postfix.rb", expr)
       assert_equal expected_exprs, muts.first(2).map { |m| m.apply(expr) }, "For #{expr.inspect}"
       expected_exprs.each do |mut_expr|
-        assert Prism.parse(mut_expr, version: "current").success?, "Expected valid Ruby: #{mut_expr.inspect}"
+        assert Prism.parse(mut_expr, version: Rbymtnts::Generator::PRISM_VERSION).success?, "Expected valid Ruby: #{mut_expr.inspect}"
       end
     end
 
@@ -3791,7 +3791,7 @@ class TestMutators < Minitest::Test
       muts = generator.generate("lib/kw_boundary.rb", expr)
       assert_equal expected_exprs, muts.first(2).map { |m| m.apply(expr) }, "For #{expr.inspect}"
       expected_exprs.each do |mut_expr|
-        assert Prism.parse(mut_expr, version: "current").success?, "Expected valid Ruby: #{mut_expr.inspect}"
+        assert Prism.parse(mut_expr, version: Rbymtnts::Generator::PRISM_VERSION).success?, "Expected valid Ruby: #{mut_expr.inspect}"
       end
     end
 
@@ -3845,7 +3845,7 @@ class TestMutators < Minitest::Test
 
     # Direct mutate on non-IntegerNode returns []
     ["1.5", "1r", "1i", "__LINE__", '"1"'].each do |snippet|
-      node = Prism.parse(snippet, version: "current").value.statements.body.first
+      node = Prism.parse(snippet, version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first
       assert_equal [], Rbymtnts::Mutators::NumericBoundary.new.mutate(node), "Expected [] for #{snippet}"
     end
   end
@@ -3942,7 +3942,7 @@ class TestMutators < Minitest::Test
       expected_val = (idx == 0) ? "99" : "101"
       mutated = m.apply(euc_source.b)
       assert_equal euc_source.sub("100".encode("EUC-JP"), expected_val.encode("EUC-JP")).b, mutated
-      assert Prism.parse(mutated, version: "current").success?
+      assert Prism.parse(mutated, version: Rbymtnts::Generator::PRISM_VERSION).success?
       assert_equal Encoding::UTF_8, m.original.encoding
       assert_predicate m.original, :valid_encoding?
     end
@@ -3954,7 +3954,7 @@ class TestMutators < Minitest::Test
       expected_val = (idx == 0) ? "-2" : "0"
       mutated = m.apply(sjis_source.b)
       assert_equal sjis_source.sub("-1".encode("Shift_JIS"), expected_val.encode("Shift_JIS")).b, mutated
-      assert Prism.parse(mutated, version: "current").success?
+      assert Prism.parse(mutated, version: Rbymtnts::Generator::PRISM_VERSION).success?
       assert_equal Encoding::UTF_8, m.original.encoding
       assert_predicate m.original, :valid_encoding?
     end
@@ -4060,7 +4060,7 @@ class TestMutators < Minitest::Test
       mutations.map { |m| [m.start_line, m.apply(source)] }
     )
     assert mutations.all? { |m| m.mutator == "visibility_removal" && m.method_scope.nil? }
-    mutations.each { |m| assert Prism.parse(m.apply(source), version: "current").success? }
+    mutations.each { |m| assert Prism.parse(m.apply(source), version: Rbymtnts::Generator::PRISM_VERSION).success? }
   end
 
   def test_visibility_removal_changes_only_the_removed_names_line_in_multiline_lists
@@ -4151,16 +4151,16 @@ class TestMutators < Minitest::Test
       mutations.map { |m| (m.start_line == m.end_line) ? m.start_line : [m.start_line, m.end_line] }
     )
     # Mutants parse without new warnings, so suites run with -w and strict warnings do not detect them spuriously.
-    assert_empty Prism.parse(source, version: "current").warnings
+    assert_empty Prism.parse(source, version: Rbymtnts::Generator::PRISM_VERSION).warnings
     mutations.each do |m|
-      result = Prism.parse(m.apply(source), version: "current")
+      result = Prism.parse(m.apply(source), version: Rbymtnts::Generator::PRISM_VERSION)
       assert result.success?
       assert_empty result.warnings.map(&:message), "Unexpected warning in:\n#{m.apply(source)}"
     end
 
     # Each remaining name stays inside the original call (no statement split leaves a bare `private`).
     mutations.each do |m|
-      body = Prism.parse(m.apply(source), version: "current").value.statements.body.first.body.body
+      body = Prism.parse(m.apply(source), version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first.body.body
       bare = body.select { |stmt| stmt.is_a?(Prism::CallNode) && stmt.arguments.nil? }
       assert_empty bare, "Unexpected bare visibility call in:\n#{m.apply(source)}"
     end
@@ -4231,7 +4231,7 @@ class TestMutators < Minitest::Test
       ["private((def w; end),)", "(def w; end)"]
     ]
     assert_equal expected.map { |from, to| replace_once(source, from, to) }, mutations.map { |m| m.apply(source) }
-    mutations.each { |m| assert Prism.parse(m.apply(source), version: "current").success? }
+    mutations.each { |m| assert Prism.parse(m.apply(source), version: Rbymtnts::Generator::PRISM_VERSION).success? }
   end
 
   def test_visibility_removal_excludes_non_targets
@@ -4423,7 +4423,7 @@ class TestMutators < Minitest::Test
       euc_expected.map { |from, to| replace_once(euc_source.b, from.encode("EUC-JP").b, to.encode("EUC-JP").b) },
       euc_mutations.map { |m| m.apply(euc_source.b) }
     )
-    euc_mutations.each { |m| assert Prism.parse(m.apply(euc_source.b), version: "current").success? }
+    euc_mutations.each { |m| assert Prism.parse(m.apply(euc_source.b), version: Rbymtnts::Generator::PRISM_VERSION).success? }
     assert_equal "def 明細; \"明細\"; end # 金額\n  ", euc_mutations.fetch(2).replacement
 
     sjis_source = "# encoding: shift_jis\nclass Account口座\n  public :残高, :暗証\nend\n".encode("Shift_JIS")
@@ -4503,7 +4503,7 @@ class TestMutators < Minitest::Test
 
     probe = RailsContextProbe.new
     kinds = {}
-    each_namespace_node(Prism.parse(source, version: "current").value) do |node|
+    each_namespace_node(Prism.parse(source, version: Rbymtnts::Generator::PRISM_VERSION).value) do |node|
       name = node.is_a?(Prism::SingletonClassNode) ? "<< self" : node.constant_path.slice
       kinds[name] = [probe.rails_model_class?(node), probe.rails_controller_class?(node)]
     end
@@ -4543,14 +4543,14 @@ class TestMutators < Minitest::Test
     RUBY
 
     probe = RailsContextProbe.new
-    concern = Prism.parse(source, version: "current").value.statements.body.first
+    concern = Prism.parse(source, version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first
     calls = probe.concern_block_calls(concern)
     assert_equal [[:included, 4], [:class_methods, 9], [:included, 13]], calls.map { |call| [call.name, call.location.start_line] }
     assert_equal [["include First", "include Rescued"], ["attr_reader :second"], []],
       calls.map { |call| probe.block_statements(call).map(&:slice) }
-    other_calls = Prism.parse("included(&block)\nincluded\n", version: "current").value.statements.body
+    other_calls = Prism.parse("included(&block)\nincluded\n", version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body
     assert_equal [[], []], other_calls.map { |call| probe.block_statements(call) }
-    assert_empty probe.concern_block_calls(Prism.parse("class Host\n  extend ActiveSupport::Concern\n  included { include A }\nend\n", version: "current").value.statements.body.first)
+    assert_empty probe.concern_block_calls(Prism.parse("class Host\n  extend ActiveSupport::Concern\n  included { include A }\nend\n", version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first)
   end
 
   def test_concern_included_and_class_methods_declarations_are_mutated_like_class_body_declarations
@@ -4644,7 +4644,7 @@ class TestMutators < Minitest::Test
       mutations.map { |m| [m.start_line, m.mutator, m.original, m.replacement] }
     )
     assert mutations.all? { |m| m.method_scope.nil? }
-    mutations.each { |m| assert Prism.parse(m.apply(source), version: "current").success?, "Expected valid Ruby:\n#{m.apply(source)}" }
+    mutations.each { |m| assert Prism.parse(m.apply(source), version: Rbymtnts::Generator::PRISM_VERSION).success?, "Expected valid Ruby:\n#{m.apply(source)}" }
     assert_includes mutations.map { |m| m.apply(source) }, source.sub("    include Auditable\n", "    \n")
     assert_includes mutations.map { |m| m.apply(source) }, source.sub("included { include BracedMixin }", "included {  }")
   end
@@ -4851,7 +4851,7 @@ class TestMutators < Minitest::Test
     summaries = wrappers.transform_values do |source|
       generator.generate("lib/wrapper.rb", source).reject { |m| m.start_line == 2 }.map do |m|
         mutated = m.apply(source)
-        assert Prism.parse(mutated, version: "current").success?, "Expected valid Ruby:\n#{mutated}"
+        assert Prism.parse(mutated, version: Rbymtnts::Generator::PRISM_VERSION).success?, "Expected valid Ruby:\n#{mutated}"
         # Compare the declaration lines only; the wrapper lines differ by design.
         body = mutated.lines[3...-2].join
         [m.mutator, m.start_line, m.end_line, m.original, m.replacement, m.before_lines, m.after_lines, m.method_scope, body]
@@ -5014,7 +5014,7 @@ class TestMutators < Minitest::Test
       assert_equal "", mutation.replacement
       assert_nil mutation.method_scope
       assert_equal source.sub(original) { "" }, mutation.apply(source)
-      assert Prism.parse(mutation.apply(source), version: "current").success?
+      assert Prism.parse(mutation.apply(source), version: Rbymtnts::Generator::PRISM_VERSION).success?
     end
     pair = mutations.select { |m| m.start_line == 33 }.map { |m| m.after_lines }
     assert_equal [["  ; validates :b, presence: true # pair"], ["  validates :a, presence: true;  # pair"]], pair
@@ -5245,7 +5245,7 @@ class TestMutators < Minitest::Test
     assert_equal ["  def name_must_be_titlecase"], mutations.fetch(0).after_lines
     assert_equal ["  (def paren_check = nil)"], mutations.fetch(-4).after_lines
     assert_equal ["  ((def double_paren_check = nil))"], mutations.fetch(-3).after_lines
-    mutations.each { |m| assert Prism.parse(m.apply(source), version: "current").success?, "Expected valid Ruby:\n#{m.apply(source)}" }
+    mutations.each { |m| assert Prism.parse(m.apply(source), version: Rbymtnts::Generator::PRISM_VERSION).success?, "Expected valid Ruby:\n#{m.apply(source)}" }
   end
 
   def test_rails_validation_removal_preserves_bom_crlf_and_non_utf8_encodings
@@ -5455,7 +5455,7 @@ class TestMutators < Minitest::Test
       assert_equal "", mutation.replacement
       assert_nil mutation.method_scope
       assert_equal source.sub(original) { "" }, mutation.apply(source)
-      assert Prism.parse(mutation.apply(source), version: "current").success?
+      assert Prism.parse(mutation.apply(source), version: Rbymtnts::Generator::PRISM_VERSION).success?
     end
     pair = mutations.select { |m| m.start_line == 27 }.map { |m| m.after_lines }
     assert_equal [["  ; after_action :pair_two # pair"], ["  before_action :pair_one;  # pair"]], pair
@@ -5657,7 +5657,7 @@ class TestMutators < Minitest::Test
     assert_equal ["  def normalize_name"], mutations.fetch(0).after_lines
     assert_equal ["  (def publish_later = nil)"], mutations.fetch(1).after_lines
     assert_equal ["  def authenticate"], mutations.fetch(6).after_lines
-    mutations.each { |m| assert Prism.parse(m.apply(source), version: "current").success?, "Expected valid Ruby:\n#{m.apply(source)}" }
+    mutations.each { |m| assert Prism.parse(m.apply(source), version: Rbymtnts::Generator::PRISM_VERSION).success?, "Expected valid Ruby:\n#{m.apply(source)}" }
   end
 
   def test_rails_callback_removal_preserves_bom_crlf_and_non_utf8_encodings
@@ -5791,7 +5791,7 @@ class TestMutators < Minitest::Test
       assert_equal "", mutation.replacement
       assert_nil mutation.method_scope
       assert_equal source.sub(original) { "" }, mutation.apply(source)
-      assert Prism.parse(mutation.apply(source), version: "current").success?
+      assert Prism.parse(mutation.apply(source), version: Rbymtnts::Generator::PRISM_VERSION).success?
     end
     pair = mutations.select { |m| m.start_line == 15 }.map { |m| m.after_lines }
     assert_equal [["  ; scope :pair_two, -> { none } # pair"], ["  scope :pair_one, -> { all };  # pair"]], pair
@@ -5964,7 +5964,7 @@ class TestMutators < Minitest::Test
       ],
       mutations.map { |m| [m.start_line, m.original] }
     )
-    mutations.each { |m| assert Prism.parse(m.apply(source), version: "current").success?, "Expected valid Ruby:\n#{m.apply(source)}" }
+    mutations.each { |m| assert Prism.parse(m.apply(source), version: Rbymtnts::Generator::PRISM_VERSION).success?, "Expected valid Ruby:\n#{m.apply(source)}" }
   end
 
   def test_rails_scope_removal_preserves_bom_crlf_and_non_utf8_encodings
@@ -8927,7 +8927,9 @@ class TestMutators < Minitest::Test
     assert_equal ["/a\r^\n/i"], regexp_results("/a\r^\n/")
     assert_equal ['/(?<=[[:alpha:]]\W)id/'], regexp_results('/(?<=[[:alpha:]]\W)id$/')
     assert_equal ['/(?<=[[:alpha:]]\W)id+/i', '/\A(?<=[[:alpha:]]\W)id*/i', '/\A(?<=[[:alpha:]]\W)id+/'], regexp_results('/\A(?<=[[:alpha:]]\W)id+/i')
-    assert_equal [], regexp_results("/[]a]^b+/")
+    assert_equal [], regexp_results("/[^]a]^b+/")
+    bracket = Prism.parse("x = /[]a]^b+/\n", version: "3.3").value.statements.body.first.value
+    assert_equal [], Rbymtnts::Mutators::RegexpLiteral.new.mutate(bracket)
     nested = Prism.parse("x = /[x[]a]^b+]/\n", version: "3.3").value.statements.body.first.value
     assert_equal [], Rbymtnts::Mutators::RegexpLiteral.new.mutate(nested)
   end
@@ -9015,6 +9017,8 @@ class TestMutators < Minitest::Test
     assert_equal ['\A', '\z'], Rbymtnts::Generator.for_mutators(["regexp"]).generate("lib/binary.rb", binary_source).map(&:original)
     binary_source = "# encoding: ascii-8bit\nNAME = /\\Aé\\xFF+/\n".b
     assert_equal ['\A', "+"], Rbymtnts::Generator.for_mutators(["regexp"]).generate("lib/binary.rb", binary_source).map(&:original)
+    us_ascii_forced_binary = "# encoding: us-ascii\nNAME = /\\xFF+/\n".b
+    assert_equal ["*"], Rbymtnts::Generator.for_mutators(["regexp"]).generate("lib/us_ascii.rb", us_ascii_forced_binary).map(&:replacement)
   end
 
   def test_regexp_flips_the_case_flag_only_when_the_pattern_matches_another_character_with_it
@@ -9178,6 +9182,86 @@ class TestMutators < Minitest::Test
     assert_equal ["判定 = /\\A表a+\\z/"], euc_mutations.fetch(3).after_lines
   end
 
+  def test_call_name_swap_mutators_handle_hash_and_keyword_shorthand_consistently
+    source = <<~RUBY
+      def run
+        { map:, find:, count:, saved: save! }
+        fetch(first:, map:, find:, size:, created: create!(name: "x"))
+        { map: map }
+      end
+    RUBY
+
+    expected_by_mutator = {
+      "method_call" => [
+        replace_once(source, "{ map:,", "{ map: each,"),
+        replace_once(source, "fetch(first:,", "fetch(first: last,"),
+        replace_once(source, "first:, map:,", "first:, map: each,"),
+        replace_once(source, "{ map: map }", "{ map: each }")
+      ],
+      "alias_swap" => [
+        replace_once(source, "{ map:,", "{ map: collect,"),
+        replace_once(source, "find:, count:", "find: detect, count:"),
+        replace_once(source, "first:, map:,", "first:, map: collect,"),
+        replace_once(source, "find:, size:", "find: detect, size:"),
+        replace_once(source, "{ map: map }", "{ map: collect }")
+      ],
+      "cardinality_swap" => [
+        replace_once(source, "count:, saved:", "count: size, saved:"),
+        replace_once(source, "count:, saved:", "count: length, saved:"),
+        replace_once(source, "size:, created:", "size: count, created:"),
+        replace_once(source, "size:, created:", "size: length, created:")
+      ],
+      "rails_persistence" => [
+        replace_once(source, "saved: save!", "saved: self.save"),
+        replace_once(source, 'created: create!(name: "x")', 'created: create(name: "x")')
+      ]
+    }
+
+    expected_by_mutator.each do |mutator_name, expected|
+      generator = Rbymtnts::Generator.for_mutators([mutator_name])
+      # Run a second file through the same generator to verify per-ProgramNode state resets cleanly.
+      generator.generate("lib/first.rb", "def a; { map:, find:, count: }; end\n")
+      actual = generator.generate("lib/second.rb", source).map { |m| m.apply(source) }
+      assert_equal expected, actual, "Unexpected mutations for #{mutator_name}"
+      actual.each do |mutated|
+        assert Prism.parse(mutated, version: Rbymtnts::Generator::PRISM_VERSION).success?,
+          "Expected valid Ruby for #{mutator_name}:\n#{mutated}"
+      end
+    end
+
+    # Direct mutate(call_node) without a preceding ProgramNode still mutates ordinary calls cleanly.
+    direct_call = Prism.parse("xs.map(&:to_s)\n", version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first
+    assert_equal [[direct_call.message_loc, "each"]], Rbymtnts::Mutators::MethodCall.new.mutate(direct_call)
+  end
+
+  def test_generator_resolve_prism_version_falls_back_when_versions_are_unsupported
+    with_prism_parse_success_stub = lambda do |accepted, &block|
+      original = Prism.method(:parse_success?)
+      Prism.singleton_class.send(:remove_method, :parse_success?)
+      Prism.define_singleton_method(:parse_success?) do |_source, version: nil, **_kwargs|
+        raise ArgumentError, "invalid version: #{version}" unless accepted.include?(version)
+
+        true
+      end
+      block.call
+    ensure
+      if original
+        Prism.singleton_class.send(:remove_method, :parse_success?) if Prism.singleton_class.method_defined?(:parse_success?, false)
+        Prism.define_singleton_method(:parse_success?, original)
+      end
+    end
+
+    with_prism_parse_success_stub.call(["current", "3.4", "latest"]) do
+      assert_equal "current", Rbymtnts::Generator.resolve_prism_version("3.4.10")
+    end
+    with_prism_parse_success_stub.call(["3.4", "latest"]) do
+      assert_equal "3.4", Rbymtnts::Generator.resolve_prism_version("3.4.10")
+    end
+    with_prism_parse_success_stub.call(["latest"]) do
+      assert_equal "latest", Rbymtnts::Generator.resolve_prism_version("4.0.10")
+    end
+  end
+
   private
 
   def regexp_results(code)
@@ -9207,7 +9291,7 @@ class TestMutators < Minitest::Test
 
   def compiled_regexp(code)
     node = Prism.parse(code).value.statements.body.first
-    Regexp.new(node.unescaped.b.force_encoding(node.encoding), node.options)
+    Regexp.new(node.unescaped, node.options)
   end
 
   def ruby_compile_warnings(source)
@@ -9231,7 +9315,7 @@ class TestMutators < Minitest::Test
   # Kind, receiver, name, arguments (keyword arguments one by one, then a block argument) and literal
   # block of every call, `super` and `yield`, in source order.
   def argument_calls(code)
-    parsed = Prism.parse(code, version: "current")
+    parsed = Prism.parse(code, version: Rbymtnts::Generator::PRISM_VERSION)
     assert_predicate parsed, :success?, "Expected valid Ruby:\n#{code}"
     calls = []
     visit = lambda do |node|
@@ -9256,7 +9340,7 @@ class TestMutators < Minitest::Test
   # Receiver, call operator, name, arguments and block of every call whose name is a persistence name, in source order.
   def persistence_calls(code)
     names = Rbymtnts::Mutators::RailsPersistence::REPLACEMENTS.flat_map { |bang, plain| [bang, plain.to_sym] }
-    parsed = Prism.parse(code, version: "current")
+    parsed = Prism.parse(code, version: Rbymtnts::Generator::PRISM_VERSION)
     assert_predicate parsed, :success?, "Expected valid Ruby:\n#{code}"
     calls = []
     visit = lambda do |node|
@@ -9274,7 +9358,7 @@ class TestMutators < Minitest::Test
 
   # Class and name of every node in the program, in pre-order.
   def node_shape(code)
-    parsed = Prism.parse(code, version: "current")
+    parsed = Prism.parse(code, version: Rbymtnts::Generator::PRISM_VERSION)
     assert_predicate parsed, :success?, "Expected valid Ruby:\n#{code}"
     names = []
     visit = lambda do |node|
@@ -9307,7 +9391,7 @@ class TestMutators < Minitest::Test
   end
 
   def assert_conditional_ast(code, expected_bool_class)
-    parsed = Prism.parse(code, version: "current")
+    parsed = Prism.parse(code, version: Rbymtnts::Generator::PRISM_VERSION)
     assert_predicate parsed, :success?, "Expected valid Ruby:\n#{code}"
     node = yield(parsed.value.statements.body)
     predicate = unwrap_parens(node.predicate)

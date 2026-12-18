@@ -5,3 +5,4 @@
 /doc/
 /.yardoc/
 /.gem_rbs_collection/
+/gemfiles/*.gemfile.lock

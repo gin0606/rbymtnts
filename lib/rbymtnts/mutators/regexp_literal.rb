@@ -349,10 +349,11 @@ module Rbymtnts
 
       def mutate_literal(node)
         source_encoding = node.unescaped.encoding
-        pattern = node.unescaped.b.force_encoding(node.encoding)
+        node_encoding = regexp_encoding(node)
+        pattern = node.unescaped.b.force_encoding(node_encoding)
         return [] unless pattern.valid_encoding?
 
-        original_regexp, original_warnings = compile(pattern, node.encoding, node.options)
+        original_regexp, original_warnings = compile(pattern, node_encoding, node.options)
         return [] unless original_regexp && original_warnings
 
         content_loc = node.content_loc
@@ -467,7 +468,7 @@ module Rbymtnts
         return false if division_start?(node, location, edited_code) && !keeps_literal_in_context?(node, edited_code)
 
         expected_regexp_options = original_regexp.options ^ (expected_node_options ^ node.options)
-        compiles_like?(expected_pattern, node.encoding, expected_regexp_options, original_regexp, original_warnings)
+        compiles_like?(expected_pattern, regexp_encoding(node), expected_regexp_options, original_regexp, original_warnings)
       end
 
       def valid_snippet?(node, edited_code, expected_pattern, expected_node_options, source_encoding)
@@ -483,7 +484,21 @@ module Rbymtnts
         edited.unescaped.b == expected_pattern.b &&
           edited.options == expected_node_options &&
           edited.once? == node.once? &&
-          edited.encoding == node.encoding
+          regexp_encoding(edited) == regexp_encoding(node)
+      end
+
+      def regexp_encoding(node)
+        if node.forced_utf8_encoding? || node.utf_8?
+          Encoding::UTF_8
+        elsif node.forced_binary_encoding? || node.ascii_8bit?
+          Encoding::ASCII_8BIT
+        elsif node.euc_jp?
+          Encoding::EUC_JP
+        elsif node.windows_31j?
+          Encoding::Windows_31J
+        else
+          node.unescaped.encoding
+        end
       end
 
       def division_start?(node, location, edited_code)

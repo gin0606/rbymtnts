@@ -71,12 +71,16 @@ module Rbymtnts
     end
 
     module CallNameSwap
+      @implicit_calls: Set[Prism::Node]?
+
       private
 
       def mutate_call_name: (
         Prism::Node node,
         (Hash[Symbol, String] | Hash[Symbol, Array[String]]) replacements
       ) -> Array[[Prism::Location, String]]
+      def record_implicit_calls: (Prism::ProgramNode program) -> Set[Prism::Node]
+      def implicit_shorthand_call?: (Prism::CallNode node) -> bool
     end
 
     module HeredocGuard
@@ -386,6 +390,7 @@ module Rbymtnts
       def escaped_source_index: (Array[Integer] starts, Scanner escapes, Integer index, String following, String pattern_bytes, Array[Integer] offsets) -> Integer
       def valid_mutation?: (literal node, Prism::Location location, String replacement, String expected_pattern, Integer expected_node_options, Regexp original_regexp, Array[String] original_warnings, Encoding source_encoding) -> bool
       def valid_snippet?: (literal node, String edited_code, String expected_pattern, Integer expected_node_options, Encoding source_encoding) -> bool
+      def regexp_encoding: (literal node) -> Encoding
       def division_start?: (literal node, Prism::Location location, String edited_code) -> bool
       def keeps_literal_in_context?: (literal node, String edited_code) -> bool
       def compiles_like?: (String pattern, Encoding encoding, Integer options, Regexp original_regexp, Array[String] original_warnings) -> bool
@@ -867,6 +872,7 @@ module Rbymtnts
     def self.default_mutators: () -> Array[Mutators::_Mutator]
     def self.for_mutators: (Array[String] names) -> Generator
     def self.parse_source: (String binary, ?file_path: String?) -> Prism::ParseResult
+    def self.resolve_prism_version: (?String ruby_version) -> String
 
     def initialize: (?mutators: Array[Mutators::_Mutator]) -> void
     def generate: (String file_path, String source_bytes) -> Array[Mutation]

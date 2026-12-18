@@ -26,9 +26,10 @@ module Rbymtnts
       end
 
       def mutate(node)
+        candidates = mutate_call_name(node, REPLACEMENTS)
         return [] unless node.is_a?(Prism::CallNode)
 
-        mutate_call_name(node, REPLACEMENTS).map do |location, replacement|
+        candidates.map do |location, replacement|
           # Unlike the bang name, a bare non-bang name reads a local variable of that name when one is
           # in scope (`def a(save) = save!` -> `save`, `save! -1` -> `save - 1`), so the call keeps an
           # explicit receiver unless parentheses already make it a call.
