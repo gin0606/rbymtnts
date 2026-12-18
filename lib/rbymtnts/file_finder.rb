@@ -5,6 +5,159 @@ require "pathname"
 module Rbymtnts
   class FileFinder
     GLOB_CHARS = /[*?\[\]{}]/
+    LINE_RANGE_SPEC = /\A(\d+)(?:-(\d+))?\z/
+
+    def self.has_line_range_syntax?(entry)
+      !find_line_range_colon(entry).nil?
+    end
+
+    def self.parse_path_entry(entry)
+      colon_idx = find_line_range_colon(entry)
+      return [entry, nil] if colon_idx.nil?
+
+      base_path = entry[0...colon_idx] || ""
+      spec = entry[(colon_idx + 1)..] || ""
+
+      if base_path.strip.empty?
+        raise ConfigError, "Invalid path with line range (missing file path): #{entry}"
+      end
+
+      range = parse_line_range_spec(spec, entry)
+
+      if !Pathname.new(base_path).absolute? && base_path.match?(GLOB_CHARS)
+        raise ConfigError, "Line ranges cannot be specified on glob patterns: #{entry}"
+      end
+
+      [base_path, range]
+    end
+
+    def self.parse_line_range_spec(spec, entry)
+      match = LINE_RANGE_SPEC.match(spec)
+      unless match
+        raise ConfigError, "Invalid line range in path: #{entry}"
+      end
+
+      start_line = Integer(match[1], 10)
+      end_line = match[2] ? Integer(match[2], 10) : start_line
+
+      if start_line < 1 || end_line < 1
+        raise ConfigError, "Invalid line range (line numbers must be >= 1) in path: #{entry}"
+      end
+
+      if start_line > end_line
+        raise ConfigError, "Invalid line range (start line > end line) in path: #{entry}"
+      end
+
+      start_line..end_line
+    end
+    private_class_method :parse_line_range_spec
+
+    def self.merge_ranges(ranges)
+      merge_intervals(normalized_intervals(ranges)).map { |r_begin, r_end| r_begin..r_end }.freeze
+    end
+
+    def self.intersect_ranges(left, right)
+      validate_line_ranges!(left)
+      validate_line_ranges!(right)
+
+      return right.is_a?(Array) ? merge_ranges(right) : :all unless left.is_a?(Array)
+      return merge_ranges(left) unless right.is_a?(Array)
+
+      left_intervals = merge_intervals(normalized_intervals(left))
+      right_intervals = merge_intervals(normalized_intervals(right))
+      intersections = [] #: Array[[Integer, Integer]]
+
+      left_intervals.each do |a_begin, a_end|
+        right_intervals.each do |b_begin, b_end|
+          lo = [a_begin, b_begin].max
+          hi = [a_end, b_end].min
+          intersections << [lo, hi] if lo <= hi
+        end
+      end
+
+      merge_intervals(intersections).map { |r_begin, r_end| r_begin..r_end }.freeze
+    end
+
+    def self.validate_line_ranges!(value)
+      return if value == :all || value.is_a?(Array)
+
+      raise ArgumentError, "Expected :all or Array of line ranges, got #{value.inspect}"
+    end
+    private_class_method :validate_line_ranges!
+
+    def self.normalized_intervals(ranges)
+      ranges.filter_map do |range|
+        r_begin = range.begin
+        r_end = range.end
+        next nil if r_begin.nil? || r_end.nil?
+
+        inclusive_end = range.exclude_end? ? r_end - 1 : r_end
+        next nil if r_begin < 1 || inclusive_end < r_begin
+
+        [r_begin, inclusive_end]
+      end
+    end
+    private_class_method :normalized_intervals
+
+    def self.merge_intervals(intervals)
+      return [] if intervals.empty?
+
+      sorted = intervals.sort
+      merged = [sorted[0]]
+      sorted[1..]&.each do |r_begin, r_end|
+        last_begin, last_end = merged[-1]
+        if r_begin <= last_end + 1
+          merged[-1] = [last_begin, [last_end, r_end].max]
+        else
+          merged << [r_begin, r_end]
+        end
+      end
+      merged
+    end
+    private_class_method :merge_intervals
+
+    def self.find_line_range_colon(entry)
+      slash_idx = entry.rindex("/")
+      basename_start = slash_idx ? slash_idx + 1 : 0
+      basename = entry[basename_start..] || ""
+
+      idx = 0
+      len = basename.length
+      while idx < len
+        char = basename[idx]
+        if char == ":"
+          return basename_start + idx
+        elsif char == "["
+          close_idx = find_matching_bracket(basename, idx)
+          if close_idx
+            idx = close_idx + 1
+            next
+          end
+        end
+        idx += 1
+      end
+
+      nil
+    end
+    private_class_method :find_line_range_colon
+
+    def self.find_matching_bracket(str, open_idx)
+      depth = 1
+      idx = open_idx + 1
+      len = str.length
+      while idx < len
+        case str[idx]
+        when "["
+          depth += 1
+        when "]"
+          depth -= 1
+          return idx if depth == 0
+        end
+        idx += 1
+      end
+      nil
+    end
+    private_class_method :find_matching_bracket
 
     def initialize(root:, paths:, exclude: [], copy_exclude: [])
       @root = File.expand_path(root)
@@ -19,23 +172,62 @@ module Rbymtnts
     end
 
     def find
-      resolved = @paths.flat_map { |entry| resolve_entry(entry) }
-      resolved.uniq.reject { |rel_path| excluded?(rel_path) }.sort
+      find_with_ranges.keys
+    end
+
+    def find_with_ranges
+      targets = {} #: Hash[String, :all | Array[Range[Integer]]]
+
+      @paths.each do |entry|
+        raw_path, line_range = self.class.parse_path_entry(entry)
+        resolve_entry(raw_path, entry, line_range: line_range).each do |rel_path|
+          record_target_range(targets, rel_path, line_range)
+        end
+      end
+
+      result = {} #: Hash[String, :all | Array[Range[Integer]]]
+      targets.keys.sort.each do |rel_path|
+        next if excluded?(rel_path)
+
+        value = targets.fetch(rel_path)
+        result[rel_path] = value.is_a?(Array) ? self.class.merge_ranges(value) : :all
+      end
+      result
     end
 
     private
 
-    def resolve_entry(entry)
-      pattern = normalize_entry(entry)
+    def record_target_range(targets, rel_path, line_range)
+      if line_range.nil?
+        targets[rel_path] = :all
+        return
+      end
 
-      if pattern.match?(GLOB_CHARS)
-        resolve_glob(pattern, entry)
+      existing = targets[rel_path]
+      return if existing == :all
+
+      if existing.is_a?(Array)
+        existing << line_range
       else
-        resolve_literal(pattern, entry)
+        targets[rel_path] = [line_range]
       end
     end
 
-    def normalize_entry(entry)
+    def resolve_entry(raw_path, original_entry, line_range: nil)
+      pattern = normalize_entry(raw_path, original_entry)
+
+      if pattern.match?(GLOB_CHARS)
+        if line_range
+          raise ConfigError, "Line ranges cannot be specified on glob patterns: #{original_entry}"
+        end
+
+        resolve_glob(pattern, original_entry)
+      else
+        resolve_literal(pattern, original_entry, line_range: line_range)
+      end
+    end
+
+    def normalize_entry(entry, original_entry = entry)
       pathname = Pathname.new(entry)
       return PathMatcher.normalize(entry) unless pathname.absolute?
 
@@ -45,9 +237,9 @@ module Rbymtnts
         return PathMatcher.normalize(relative)
       end
 
-      real_clean = resolve_absolute_path(clean, entry)
+      real_clean = resolve_absolute_path(clean, original_entry)
       unless lexical_inside?(real_clean, @real_root)
-        raise ConfigError, "Path is outside project root: #{entry}"
+        raise ConfigError, "Path is outside project root: #{original_entry}"
       end
 
       relative = Pathname.new(real_clean).relative_path_from(Pathname.new(@real_root)).to_s
@@ -89,7 +281,7 @@ module Rbymtnts
       end
     end
 
-    def resolve_literal(pattern, original_entry)
+    def resolve_literal(pattern, original_entry, line_range: nil)
       full = File.expand_path(pattern, @root)
       ensure_lexical_inside_root(full, original_entry)
 
@@ -100,6 +292,10 @@ module Rbymtnts
       real = resolve_real_inside_root(full, original_entry)
 
       if File.directory?(real)
+        if line_range
+          raise ConfigError, "Line ranges cannot be specified on directories: #{original_entry}"
+        end
+
         Dir.glob("**/*.rb", base: real).filter_map do |rel|
           file_full = File.join(real, rel)
           next if File.symlink?(file_full)

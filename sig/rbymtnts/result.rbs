@@ -46,8 +46,9 @@ module Rbymtnts
   class ListResult
     attr_reader mutations: Array[Mutation]
     attr_reader ignored_count: Integer
+    attr_reader unmatched_id_count: Integer
 
-    def initialize: (mutations: Array[Mutation], ?ignored_count: Integer) -> void
+    def initialize: (mutations: Array[Mutation], ?ignored_count: Integer, ?unmatched_id_count: Integer) -> void
   end
 
   class RunResult
@@ -56,13 +57,15 @@ module Rbymtnts
     attr_reader baseline_duration: Float?
     attr_reader timeout: Float?
     attr_reader file_digests: Hash[String, String]
+    attr_reader unmatched_id_count: Integer
 
     def initialize: (
       results: Array[MutationResult],
       ?ignored_count: Integer,
       ?baseline_duration: Float?,
       ?timeout: Float?,
-      ?file_digests: Hash[String, String]
+      ?file_digests: Hash[String, String],
+      ?unmatched_id_count: Integer
     ) -> void
 
     def summary: () -> Summary

@@ -1685,6 +1685,368 @@ class TestConfig < Minitest::Test
     end
   end
 
+  def test_file_finder_line_range_parsing_merging_intersection_and_validation
+    assert_equal ["lib/a.rb", nil], Rbymtnts::FileFinder.parse_path_entry("lib/a.rb")
+    assert_equal ["lib/a.rb", 1..1], Rbymtnts::FileFinder.parse_path_entry("lib/a.rb:1")
+    assert_equal ["lib/a.rb", 10..10], Rbymtnts::FileFinder.parse_path_entry("lib/a.rb:10")
+    assert_equal ["lib/a.rb", 8..8], Rbymtnts::FileFinder.parse_path_entry("lib/a.rb:08")
+    assert_equal ["lib/a.rb", 1..8], Rbymtnts::FileFinder.parse_path_entry("lib/a.rb:1-08")
+    assert_equal ["lib/a.rb", 10..20], Rbymtnts::FileFinder.parse_path_entry("lib/a.rb:10-20")
+    assert_equal ["lib/a.rb", 5..5], Rbymtnts::FileFinder.parse_path_entry("lib/a.rb:5-5")
+    assert_equal ["lib/dir:1/a.rb", nil], Rbymtnts::FileFinder.parse_path_entry("lib/dir:1/a.rb")
+    assert_equal ["lib/dir:/a.rb", nil], Rbymtnts::FileFinder.parse_path_entry("lib/dir:/a.rb")
+    assert_equal ["lib/dir:1/a.rb", 3..7], Rbymtnts::FileFinder.parse_path_entry("lib/dir:1/a.rb:3-7")
+    assert_equal ["lib/[[:alpha:]]*.rb", nil], Rbymtnts::FileFinder.parse_path_entry("lib/[[:alpha:]]*.rb")
+    assert_equal ["lib/[[:alpha:]:]*.rb", nil], Rbymtnts::FileFinder.parse_path_entry("lib/[[:alpha:]:]*.rb")
+    assert_equal ["lib/[a:b].rb", nil], Rbymtnts::FileFinder.parse_path_entry("lib/[a:b].rb")
+
+    refute Rbymtnts::FileFinder.has_line_range_syntax?("lib/a.rb")
+    refute Rbymtnts::FileFinder.has_line_range_syntax?("lib/dir:1/a.rb")
+    refute Rbymtnts::FileFinder.has_line_range_syntax?("lib/dir:/a.rb")
+    refute Rbymtnts::FileFinder.has_line_range_syntax?("lib/[[:alpha:]]*.rb")
+    refute Rbymtnts::FileFinder.has_line_range_syntax?("lib/[a:b].rb")
+    assert Rbymtnts::FileFinder.has_line_range_syntax?("lib/a.rb:10")
+    assert Rbymtnts::FileFinder.has_line_range_syntax?("lib/a.rb:10-20")
+    assert Rbymtnts::FileFinder.has_line_range_syntax?("lib/a.rb:[10-20]")
+    assert Rbymtnts::FileFinder.has_line_range_syntax?("lib/[[:alpha:]]*.rb:10")
+    assert Rbymtnts::FileFinder.has_line_range_syntax?("lib/[a:b]:10")
+
+    invalid_specs = [
+      [":10", /missing file path/],
+      ["   :10", /missing file path/],
+      ["lib/a.rb:", /Invalid line range in path/],
+      ["lib/a.rb:abc", /Invalid line range in path/],
+      ["lib/a.rb:[1-5]", /Invalid line range in path/],
+      ["lib/a.rb:[10-20]", /Invalid line range in path/],
+      ["lib/a.rb:1-5[x]", /Invalid line range in path/],
+      ["lib/[a]b.rb:10[x]", /Invalid line range in path/],
+      ["lib/a:10]b.rb", /Invalid line range in path/],
+      ["lib/a.rb:10-", /Invalid line range in path/],
+      ["lib/a.rb:10-abc", /Invalid line range in path/],
+      ["lib/a.rb:10-20-30", /Invalid line range in path/],
+      ["lib/a.rb:10:20", /Invalid line range in path/],
+      ["lib/a.rb:-1", /Invalid line range in path/],
+      ["lib/a.rb:-5-10", /Invalid line range in path/],
+      ["lib/a.rb:1--5", /Invalid line range in path/],
+      ["lib/a.rb: 10", /Invalid line range in path/],
+      ["lib/a.rb:10 ", /Invalid line range in path/],
+      ["lib/a.rb:10\n", /Invalid line range in path/],
+      ["lib/a.rb:0", /line numbers must be >= 1/],
+      ["lib/a.rb:00", /line numbers must be >= 1/],
+      ["lib/a.rb:0-10", /line numbers must be >= 1/],
+      ["lib/a.rb:5-0", /line numbers must be >= 1/],
+      ["lib/a.rb:20-10", /start line > end line/],
+      ["lib/*.rb:10", /Line ranges cannot be specified on glob patterns/],
+      ["lib/**/*.rb:1-5", /Line ranges cannot be specified on glob patterns/],
+      ["lib/[[:alpha:]]*.rb:10", /Line ranges cannot be specified on glob patterns/],
+      ["lib/[a:b]:10", /Line ranges cannot be specified on glob patterns/],
+      ["lib/a[b.rb:10", /Line ranges cannot be specified on glob patterns/]
+    ]
+    invalid_specs.each do |spec, pattern|
+      err = assert_raises(Rbymtnts::ConfigError, "Expected ConfigError for #{spec.inspect}") do
+        Rbymtnts::FileFinder.parse_path_entry(spec)
+      end
+      assert_match pattern, err.message
+    end
+
+    assert_equal [], Rbymtnts::FileFinder.merge_ranges([])
+    assert_equal [], Rbymtnts::FileFinder.merge_ranges([0..0, 5..3, (1..), (..5), 5...5])
+    assert_equal [1..2], Rbymtnts::FileFinder.merge_ranges([1..2])
+    assert_equal [2..6, 8..9], Rbymtnts::FileFinder.merge_ranges([8..9, 4..6, 2..3, 3..5])
+    assert_equal [2..10], Rbymtnts::FileFinder.merge_ranges([2..10, 4..6])
+    assert_equal [2..4], Rbymtnts::FileFinder.merge_ranges([2...5])
+    assert_predicate Rbymtnts::FileFinder.merge_ranges([1..2]), :frozen?
+
+    assert_equal :all, Rbymtnts::FileFinder.intersect_ranges(:all, :all)
+    assert_equal [2..5], Rbymtnts::FileFinder.intersect_ranges(:all, [4..5, 2..3])
+    assert_equal [2..5], Rbymtnts::FileFinder.intersect_ranges([4..5, 2..3], :all)
+    assert_equal [4..6, 10..10], Rbymtnts::FileFinder.intersect_ranges([2..6, 10..15], [4..10])
+    assert_equal [], Rbymtnts::FileFinder.intersect_ranges([1..3], [5..8])
+    [
+      [:all, nil],
+      [nil, :all],
+      [[1..5], nil],
+      [nil, [1..5]],
+      [1..5, 3..7],
+      [:none, [1..5]],
+      [[1..5], :none]
+    ].each do |left, right|
+      assert_raises(ArgumentError, "Expected ArgumentError for intersect_ranges(#{left.inspect}, #{right.inspect})") do
+        Rbymtnts::FileFinder.intersect_ranges(left, right)
+      end
+    end
+
+    Dir.mktmpdir do |dir|
+      %w[lib/a.rb lib/b.rb lib/excluded.rb lib/dir:1/c.rb].each do |rel|
+        full = File.join(dir, rel)
+        FileUtils.mkdir_p(File.dirname(full))
+        File.write(full, "true\n")
+      end
+      File.symlink(File.join(dir, "lib"), File.join(dir, "lib_link"))
+
+      union_finder = Rbymtnts::FileFinder.new(
+        root: dir,
+        paths: [
+          "lib/a.rb:2",
+          "./lib/a.rb:6-8",
+          File.join(dir, "lib/a.rb:7-10"),
+          "lib/dir:1/c.rb:3",
+          "lib/excluded.rb:2"
+        ],
+        exclude: ["lib/excluded.rb"]
+      )
+      assert_equal(
+        {"lib/a.rb" => [2..2, 6..10], "lib/dir:1/c.rb" => [3..3]},
+        union_finder.find_with_ranges
+      )
+      assert_equal ["lib/a.rb", "lib/dir:1/c.rb"], union_finder.find
+
+      all_after_range = Rbymtnts::FileFinder.new(root: dir, paths: ["lib/a.rb:2", "lib/a.rb"])
+      assert_equal({"lib/a.rb" => :all}, all_after_range.find_with_ranges)
+
+      range_after_all = Rbymtnts::FileFinder.new(root: dir, paths: ["lib/a.rb", "lib/a.rb:2"])
+      assert_equal({"lib/a.rb" => :all}, range_after_all.find_with_ranges)
+
+      dir_and_range = Rbymtnts::FileFinder.new(root: dir, paths: ["lib/a.rb:2", "lib"])
+      assert_equal({"lib/a.rb" => :all, "lib/b.rb" => :all, "lib/dir:1/c.rb" => :all, "lib/excluded.rb" => :all}, dir_and_range.find_with_ranges)
+
+      %w[lib:10 lib/:10-20 lib_link:5].each do |dir_spec|
+        err = assert_raises(Rbymtnts::ConfigError, "Expected directory range rejection for #{dir_spec}") do
+          Rbymtnts::FileFinder.new(root: dir, paths: [dir_spec]).find_with_ranges
+        end
+        assert_match(/Line ranges cannot be specified on directories/, err.message)
+        assert_includes err.message, dir_spec
+      end
+
+      abs_glob = File.join(dir, "lib/*.rb:10")
+      glob_err = assert_raises(Rbymtnts::ConfigError) do
+        Rbymtnts::FileFinder.new(root: dir, paths: [abs_glob]).find_with_ranges
+      end
+      assert_match(/Line ranges cannot be specified on glob patterns/, glob_err.message)
+      assert_includes glob_err.message, abs_glob
+
+      missing_err = assert_raises(Rbymtnts::ConfigError) do
+        Rbymtnts::FileFinder.new(root: dir, paths: ["lib/missing.rb:10"]).find_with_ranges
+      end
+      assert_match(/Path not found: lib\/missing\.rb:10/, missing_err.message)
+
+      outside_err = assert_raises(Rbymtnts::ConfigError) do
+        Rbymtnts::FileFinder.new(root: dir, paths: ["../outside.rb:10"]).find_with_ranges
+      end
+      assert_match(/Path is outside project root: \.\.\/outside\.rb:10/, outside_err.message)
+
+      abs_outside = File.expand_path("../outside.rb:10", dir)
+      abs_outside_err = assert_raises(Rbymtnts::ConfigError) do
+        Rbymtnts::FileFinder.new(root: dir, paths: [abs_outside]).find_with_ranges
+      end
+      assert_match(/Path is outside project root/, abs_outside_err.message)
+      assert_includes abs_outside_err.message, abs_outside
+
+      # Absolute path under a project root whose directory contains glob metacharacters
+      bracket_root = File.join(dir, "proj[1]")
+      FileUtils.mkdir_p(File.join(bracket_root, "lib"))
+      File.write(File.join(bracket_root, "lib/a.rb"), "true\n")
+      bracket_finder = Rbymtnts::FileFinder.new(root: bracket_root, paths: [File.join(bracket_root, "lib/a.rb:10")])
+      assert_equal({"lib/a.rb" => [10..10]}, bracket_finder.find_with_ranges)
+
+      bracket_glob_err = assert_raises(Rbymtnts::ConfigError) do
+        Rbymtnts::FileFinder.new(root: bracket_root, paths: [File.join(bracket_root, "lib/*.rb:10")]).find_with_ranges
+      end
+      assert_match(/Line ranges cannot be specified on glob patterns/, bracket_glob_err.message)
+    end
+  end
+
+  def test_rejects_line_range_syntax_in_yaml_paths_and_unknown_only_ids_keys
+    Dir.mktmpdir do |dir|
+      %w[lib/a.rb:10 lib/a.rb:10-20 lib/a.rb:20-10 lib/a.rb:0 lib/a.rb:abc lib/a.rb:[1-5]].each do |spec|
+        File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+          test_command: ruby -e true
+          paths:
+            - "#{spec}"
+        YAML
+
+        err = assert_raises(Rbymtnts::ConfigError, "Expected YAML paths rejection for #{spec}") do
+          Rbymtnts::Config.load(root: dir)
+        end
+        assert_match(/Line range syntax is not supported in configuration paths/, err.message)
+        assert_includes err.message, spec
+
+        override_err = assert_raises(Rbymtnts::ConfigError) do
+          Rbymtnts::Config.load(root: dir, paths: ["lib/b.rb"])
+        end
+        assert_match(/Line range syntax is not supported in configuration paths/, override_err.message)
+      end
+
+      File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+        test_command: ruby -e true
+        only_ids_file: ids.txt
+      YAML
+      unknown_err = assert_raises(Rbymtnts::ConfigError) { Rbymtnts::Config.load(root: dir) }
+      assert_match(/Unknown configuration key\(s\): only_ids_file/, unknown_err.message)
+    end
+  end
+
+  def test_validates_and_loads_only_ids_and_only_ids_file_including_stdin
+    id1 = "a" * 64
+    id2 = "0123456789abcdef" * 4
+
+    Dir.mktmpdir do |dir|
+      ids_path = File.join(dir, "ids.txt")
+      File.binwrite(ids_path, "\n  # 日本語コメント\r\n#{id1}\r\n\t#{id2}  \n#{id1}\n  \n# trailing\n")
+
+      config = Rbymtnts::Config.load(root: dir, list: true, only_ids_file: "ids.txt")
+      assert_equal [id1, id2], config.only_ids
+      assert_predicate config.only_ids, :frozen?
+      assert_predicate config.only_ids.first, :frozen?
+
+      # Empty or comments-only IDs file produces [] (filter active, 0 IDs), distinct from nil
+      File.write(File.join(dir, "empty.ids"), "\n# only comments\n   \n")
+      empty_config = Rbymtnts::Config.load(root: dir, list: true, only_ids_file: "empty.ids")
+      assert_equal [], empty_config.only_ids
+
+      # Stdin ('-') support
+      stdin_config = Rbymtnts::Config.load(
+        root: dir,
+        list: true,
+        only_ids_file: "-",
+        stdin: StringIO.new("# from stdin\n#{id2}\n\n")
+      )
+      assert_equal [id2], stdin_config.only_ids
+
+      # Empty stdin (read returns nil/empty) yields []
+      eof_stdin = Object.new
+      eof_stdin.define_singleton_method(:read) { nil }
+      eof_config = Rbymtnts::Config.load(root: dir, list: true, only_ids_file: "-", stdin: eof_stdin)
+      assert_equal [], eof_config.only_ids
+
+      # Stdin must NOT be read when other config validation fails (e.g. missing test_command)
+      read_called = false
+      bomb_stdin = Object.new
+      bomb_stdin.define_singleton_method(:read) do
+        read_called = true
+        raise "should not read stdin"
+      end
+      missing_cmd_err = assert_raises(Rbymtnts::ConfigError) do
+        Rbymtnts::Config.load(root: dir, only_ids_file: "-", stdin: bomb_stdin)
+      end
+      assert_match(/test_command/, missing_cmd_err.message)
+      refute read_called
+
+      # Broken stdin raises ConfigError
+      failing_stdin = Object.new
+      failing_stdin.define_singleton_method(:read) { raise IOError, "closed stream" }
+      stdin_err = assert_raises(Rbymtnts::ConfigError) do
+        Rbymtnts::Config.load(root: dir, list: true, only_ids_file: "-", stdin: failing_stdin)
+      end
+      assert_match(/Failed to read IDs from stdin: closed stream/, stdin_err.message)
+
+      # Both only_ids and only_ids_file rejected
+      both_err = assert_raises(Rbymtnts::ConfigError) do
+        Rbymtnts::Config.load(root: dir, list: true, only_ids: [id1], only_ids_file: "ids.txt")
+      end
+      assert_match(/Cannot specify both only_ids and only_ids_file/, both_err.message)
+
+      # Empty/whitespace/non-string only_ids_file rejected
+      ["", "   ", 123, :ids].each do |bad|
+        err = assert_raises(Rbymtnts::ConfigError) do
+          Rbymtnts::Config.load(root: dir, list: true, only_ids_file: bad)
+        end
+        assert_match(/only_ids_file must be a non-empty string/, err.message)
+      end
+
+      nil_err = assert_raises(Rbymtnts::ConfigError) { Rbymtnts::Config.load_only_ids(nil, root: dir) }
+      assert_match(/only_ids_file must be a non-empty string/, nil_err.message)
+
+      # Missing file, directory, unexpandable ~user
+      missing_err = assert_raises(Rbymtnts::ConfigError) do
+        Rbymtnts::Config.load(root: dir, list: true, only_ids_file: "missing.ids")
+      end
+      assert_match(/IDs file not found: missing\.ids/, missing_err.message)
+
+      FileUtils.mkdir_p(File.join(dir, "ids_dir"))
+      dir_err = assert_raises(Rbymtnts::ConfigError) do
+        Rbymtnts::Config.load(root: dir, list: true, only_ids_file: "ids_dir")
+      end
+      assert_match(/IDs file is a directory: ids_dir/, dir_err.message)
+
+      tilde_err = assert_raises(Rbymtnts::ConfigError) do
+        Rbymtnts::Config.load(root: dir, list: true, only_ids_file: "~nonexistent_rbymtnts_user_xyz/ids.txt")
+      end
+      assert_match(/Failed to read IDs file/, tilde_err.message)
+
+      if Process.euid != 0
+        unreadable = File.join(dir, "unreadable.ids")
+        File.write(unreadable, "#{id1}\n")
+        File.chmod(0o000, unreadable)
+        begin
+          unreadable_err = assert_raises(Rbymtnts::ConfigError) do
+            Rbymtnts::Config.load(root: dir, list: true, only_ids_file: "unreadable.ids")
+          end
+          assert_match(/Failed to read IDs file unreadable\.ids:/, unreadable_err.message)
+        ensure
+          File.chmod(0o600, unreadable)
+        end
+      end
+
+      # Invalid ID formats (file and stdin)
+      invalid_id_lines = [
+        "a" * 63,
+        "a" * 65,
+        "A" * 64,
+        "g" * 64,
+        "#{"a" * 32} #{"a" * 32}",
+        "#{id1} # inline comment",
+        "\xff\xfe".b
+      ]
+      invalid_id_lines.each do |bad_line|
+        File.binwrite(File.join(dir, "bad.ids"), "# header\n".b + bad_line.b + "\n".b)
+        err = assert_raises(Rbymtnts::ConfigError, "Expected ConfigError for #{bad_line.inspect}") do
+          Rbymtnts::Config.load(root: dir, list: true, only_ids_file: "bad.ids")
+        end
+        assert_match(/Invalid mutation ID at bad\.ids:2:/, err.message)
+
+        stdin_bad_err = assert_raises(Rbymtnts::ConfigError) do
+          Rbymtnts::Config.load(root: dir, list: true, only_ids_file: "-", stdin: StringIO.new(bad_line.b))
+        end
+        assert_match(/Invalid mutation ID at -:1:/, stdin_bad_err.message)
+      end
+
+      # Direct Config.new only_ids validation (normalizes ASCII-8BIT to UTF-8 and rejects UTF-16LE as ConfigError)
+      raw_id = id1.dup.b
+      direct = Rbymtnts::Config.new(
+        test_command: "ok",
+        paths: ["lib/a.rb:1-5"],
+        exclude: [],
+        jobs: 1,
+        timeout: nil,
+        copy_exclude: [],
+        only_ids: [raw_id, id1]
+      )
+      raw_id << "x"
+      assert_equal [id1], direct.only_ids
+      assert_equal Encoding::UTF_8, direct.only_ids.first.encoding
+      assert_predicate direct.only_ids, :frozen?
+      assert_predicate direct.only_ids.first, :frozen?
+
+      non_array_err = assert_raises(Rbymtnts::ConfigError) do
+        Rbymtnts::Config.new(test_command: "ok", paths: [], exclude: [], jobs: 1, timeout: nil, copy_exclude: [], only_ids: id1)
+      end
+      assert_match(/only_ids must be an array/, non_array_err.message)
+
+      [("A" * 64), "short", "x#{id1}", "#{id1}x", id1.encode(Encoding::UTF_16LE), "\xff".dup.force_encoding(Encoding::UTF_8), 123, "\xff".b].each do |bad_id|
+        bad_direct_err = assert_raises(Rbymtnts::ConfigError) do
+          Rbymtnts::Config.new(test_command: "ok", paths: [], exclude: [], jobs: 1, timeout: nil, copy_exclude: [], only_ids: [bad_id])
+        end
+        assert_match(/Invalid mutation ID/, bad_direct_err.message)
+      end
+
+      bad_range_direct_err = assert_raises(Rbymtnts::ConfigError) do
+        Rbymtnts::Config.new(test_command: "ok", paths: ["lib/a.rb:20-10"], exclude: [], jobs: 1, timeout: nil, copy_exclude: [])
+      end
+      assert_match(/start line > end line/, bad_range_direct_err.message)
+    end
+  end
+
   private
 
   def build_mutation(file_path:, mutator:, method_scope:)

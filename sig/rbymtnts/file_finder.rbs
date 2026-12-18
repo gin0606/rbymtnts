@@ -1,6 +1,21 @@
 module Rbymtnts
   class FileFinder
     GLOB_CHARS: Regexp
+    LINE_RANGE_SPEC: Regexp
+
+    type line_ranges = :all | Array[Range[Integer]]
+
+    def self.has_line_range_syntax?: (String entry) -> bool
+    def self.parse_path_entry: (String entry) -> [String, Range[Integer]?]
+    def self.merge_ranges: (Array[Range[Integer]] ranges) -> Array[Range[Integer]]
+    def self.intersect_ranges: (line_ranges left, line_ranges right) -> line_ranges
+
+    private def self.parse_line_range_spec: (String spec, String entry) -> Range[Integer]
+    private def self.validate_line_ranges!: (untyped value) -> void
+    private def self.normalized_intervals: (Array[Range[Integer]] ranges) -> Array[[Integer, Integer]]
+    private def self.merge_intervals: (Array[[Integer, Integer]] intervals) -> Array[[Integer, Integer]]
+    private def self.find_line_range_colon: (String entry) -> Integer?
+    private def self.find_matching_bracket: (String str, Integer open_idx) -> Integer?
 
     @root: String
     @real_root: String
@@ -15,14 +30,16 @@ module Rbymtnts
       ?copy_exclude: Array[String]
     ) -> void
     def find: () -> Array[String]
+    def find_with_ranges: () -> Hash[String, line_ranges]
 
     private
 
-    def resolve_entry: (String entry) -> Array[String]
-    def normalize_entry: (String entry) -> String
+    def record_target_range: (Hash[String, line_ranges] targets, String rel_path, Range[Integer]? line_range) -> void
+    def resolve_entry: (String raw_path, String original_entry, ?line_range: Range[Integer]?) -> Array[String]
+    def normalize_entry: (String entry, ?String original_entry) -> String
     def resolve_absolute_path: (String clean, String original_entry) -> String
     def resolve_glob: (String pattern, String original_entry) -> Array[String]
-    def resolve_literal: (String pattern, String original_entry) -> Array[String]
+    def resolve_literal: (String pattern, String original_entry, ?line_range: Range[Integer]?) -> Array[String]
     def ensure_lexical_inside_root: (String full_path, String original_entry) -> void
     def lexical_inside?: (String path, String base) -> bool
     def resolve_real_inside_root: (String full_path, String original_entry) -> String

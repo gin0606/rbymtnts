@@ -6,6 +6,11 @@ module Rbymtnts
     VALID_FORMATS: Array[String]
     DEFAULT_COPY_EXCLUDE: Array[String]
     ALLOWED_KEYS: Array[String]
+    MUTATION_ID_PATTERN: Regexp
+
+    interface _Input
+      def read: () -> String?
+    end
 
     attr_reader test_command: String?
     attr_reader paths: Array[String]
@@ -22,6 +27,7 @@ module Rbymtnts
     attr_reader format: String
     attr_reader include_output: bool
     attr_reader output_jsonl: String?
+    attr_reader only_ids: Array[String]?
 
     def self.default_paths: (String root) -> Array[String]
     def self.load: (
@@ -36,12 +42,20 @@ module Rbymtnts
       ?uncommitted: bool,
       ?format: String,
       ?include_output: bool,
-      ?output_jsonl: String?
+      ?output_jsonl: String?,
+      ?only_ids: Array[String]?,
+      ?only_ids_file: String?,
+      ?stdin: _Input
     ) -> Config
 
     def self.validate_boolean: (untyped value, String name) -> bool
     def self.validate_base: (untyped value) -> String?
     def self.validate_output_jsonl: (untyped value) -> String?
+    def self.validate_only_ids_file: (untyped value) -> String?
+    def self.validate_only_ids: (untyped value) -> Array[String]?
+    def self.load_only_ids: (untyped path, ?root: String, ?stdin: _Input) -> Array[String]
+    def self.parse_only_ids: (String raw, label: String) -> Array[String]
+    def self.validate_paths: (untyped value, allow_line_ranges: bool) -> Array[String]
     def self.validate_option_combinations: (base: String?, uncommitted: bool, list: bool, output_jsonl: String?) -> void
     def self.validate_test_command: (untyped value, list: bool) -> String?
     def self.validate_timeout: (untyped value) -> Float?
@@ -51,6 +65,8 @@ module Rbymtnts
     def self.validate_mutator_names: (untyped value, String name, ?allow_empty: bool, ?default: Array[String]?) -> Array[String]
     def self.validate_ignore_rules: (untyped value, ?default: Array[IgnoreRule]?) -> Array[IgnoreRule]
 
+    private def self.read_only_ids_stdin: (_Input stdin) -> String
+    private def self.read_only_ids_file: (String validated, String root) -> String
     private def self.load_yaml: (root: String, config_path: String?) -> Hash[untyped, untyped]
     private def self.validate_keys: (Hash[untyped, untyped] raw) -> void
     private def self.resolve_paths: (Hash[untyped, untyped] data, Array[String]? override_paths, root: String) -> untyped
@@ -70,7 +86,8 @@ module Rbymtnts
       ?uncommitted: bool,
       ?format: String,
       ?include_output: bool,
-      ?output_jsonl: String?
+      ?output_jsonl: String?,
+      ?only_ids: Array[String]?
     ) -> void
 
     def list?: () -> bool

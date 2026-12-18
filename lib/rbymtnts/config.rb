@@ -10,9 +10,10 @@ module Rbymtnts
     VALID_FORMATS = %w[text json].freeze
     DEFAULT_COPY_EXCLUDE = %w[.git tmp log node_modules .bundle vendor/bundle .axon].freeze
     ALLOWED_KEYS = %w[test_command paths exclude jobs timeout copy_exclude enabled_mutators disabled_mutators ignore].freeze
+    MUTATION_ID_PATTERN = /\A[0-9a-f]{64}\z/
 
     attr_reader :test_command, :paths, :exclude, :jobs, :timeout, :copy_exclude, :enabled_mutators, :disabled_mutators,
-      :ignore, :list, :base, :uncommitted, :format, :include_output, :output_jsonl
+      :ignore, :list, :base, :uncommitted, :format, :include_output, :output_jsonl, :only_ids
 
     def self.default_paths(root)
       %w[lib app].filter_map do |dir|
@@ -32,9 +33,18 @@ module Rbymtnts
       uncommitted: false,
       format: DEFAULT_FORMAT,
       include_output: false,
-      output_jsonl: nil
+      output_jsonl: nil,
+      only_ids: nil,
+      only_ids_file: nil,
+      stdin: $stdin
     )
+      if !only_ids.nil? && !only_ids_file.nil?
+        raise ConfigError, "Cannot specify both only_ids and only_ids_file"
+      end
+      validated_only_ids_file = validate_only_ids_file(only_ids_file)
+
       data = load_yaml(root: root, config_path: config_path)
+      validate_paths(data["paths"], allow_line_ranges: false) if data.key?("paths")
 
       resolved_test_command = test_command.nil? ? data["test_command"] : test_command
       resolved_paths = resolve_paths(data, paths, root: root)
@@ -51,23 +61,31 @@ module Rbymtnts
       disabled_mutators = validate_mutator_names(data["disabled_mutators"], "disabled_mutators", default: [])
       ignore = validate_ignore_rules(data["ignore"], default: [])
 
-      new(
-        test_command: resolved_test_command,
-        paths: resolved_paths,
-        exclude: exclude,
-        jobs: resolved_jobs,
-        timeout: resolved_timeout,
-        copy_exclude: copy_exclude,
-        enabled_mutators: enabled_mutators,
-        disabled_mutators: disabled_mutators,
-        ignore: ignore,
-        list: list,
-        base: base,
-        uncommitted: uncommitted,
-        format: format,
-        include_output: include_output,
-        output_jsonl: output_jsonl
-      )
+      build_config = lambda do |resolved_only_ids|
+        new(
+          test_command: resolved_test_command,
+          paths: resolved_paths,
+          exclude: exclude,
+          jobs: resolved_jobs,
+          timeout: resolved_timeout,
+          copy_exclude: copy_exclude,
+          enabled_mutators: enabled_mutators,
+          disabled_mutators: disabled_mutators,
+          ignore: ignore,
+          list: list,
+          base: base,
+          uncommitted: uncommitted,
+          format: format,
+          include_output: include_output,
+          output_jsonl: output_jsonl,
+          only_ids: resolved_only_ids
+        )
+      end
+
+      config = build_config.call(only_ids)
+      return config if validated_only_ids_file.nil?
+
+      build_config.call(load_only_ids(validated_only_ids_file, root: root, stdin: stdin))
     end
 
     def self.validate_boolean(value, name)
@@ -96,6 +114,101 @@ module Rbymtnts
       end
 
       value.dup.freeze
+    end
+
+    def self.validate_only_ids_file(value)
+      return nil if value.nil?
+
+      unless value.is_a?(String) && !value.strip.empty?
+        raise ConfigError, "only_ids_file must be a non-empty string"
+      end
+
+      value.dup.freeze
+    end
+
+    def self.validate_only_ids(value)
+      return nil if value.nil?
+
+      unless value.is_a?(Array)
+        raise ConfigError, "only_ids must be an array of 64-character lowercase hex mutation IDs"
+      end
+
+      value.map do |item|
+        unless item.is_a?(String) && item.valid_encoding? && item.encoding.ascii_compatible? && item.match?(MUTATION_ID_PATTERN)
+          raise ConfigError, "Invalid mutation ID: #{Mutation.utf8_display(item.to_s).inspect}"
+        end
+
+        item.encode(Encoding::UTF_8).freeze
+      end.uniq.freeze
+    end
+
+    def self.load_only_ids(path, root: Dir.pwd, stdin: $stdin)
+      validated = validate_only_ids_file(path)
+      raise ConfigError, "only_ids_file must be a non-empty string" if validated.nil?
+
+      raw = if validated == "-"
+        read_only_ids_stdin(stdin)
+      else
+        read_only_ids_file(validated, root)
+      end
+
+      parse_only_ids(raw, label: validated)
+    end
+
+    def self.read_only_ids_stdin(stdin)
+      stdin.read || ""
+    rescue IOError, SystemCallError => e
+      raise ConfigError, "Failed to read IDs from stdin: #{e.message}"
+    end
+    private_class_method :read_only_ids_stdin
+
+    def self.read_only_ids_file(validated, root)
+      resolved = begin
+        File.expand_path(validated, root)
+      rescue ArgumentError => e
+        raise ConfigError, "Failed to read IDs file #{validated}: #{e.message}"
+      end
+
+      unless File.exist?(resolved)
+        raise ConfigError, "IDs file not found: #{validated}"
+      end
+
+      if File.directory?(resolved)
+        raise ConfigError, "IDs file is a directory: #{validated}"
+      end
+
+      File.binread(resolved)
+    rescue SystemCallError, IOError => e
+      raise ConfigError, "Failed to read IDs file #{validated}: #{e.message}"
+    end
+    private_class_method :read_only_ids_file
+
+    def self.parse_only_ids(raw, label:)
+      ids = [] #: Array[String]
+      raw.b.split("\n".b).each_with_index do |raw_line, idx|
+        stripped = raw_line.sub(/\A[ \t\r]+/n, "".b).sub(/[ \t\r]+\z/n, "".b)
+        next if stripped.empty?
+        next if stripped.start_with?("#".b)
+
+        unless stripped.match?(/\A[0-9a-f]{64}\z/n)
+          raise ConfigError, "Invalid mutation ID at #{label}:#{idx + 1}: #{Mutation.utf8_display(stripped).inspect}"
+        end
+
+        ids << stripped.encode(Encoding::UTF_8).freeze
+      end
+      ids.uniq.freeze
+    end
+
+    def self.validate_paths(value, allow_line_ranges:)
+      validated = validate_string_array(value, "paths")
+      validated.each do |entry|
+        if allow_line_ranges
+          FileFinder.parse_path_entry(entry)
+        elsif FileFinder.has_line_range_syntax?(entry)
+          raise ConfigError, "Line range syntax is not supported in configuration paths: #{entry}"
+        end
+      end
+      validated
     end
 
     def self.validate_option_combinations(base:, uncommitted:, list:, output_jsonl:)
@@ -248,7 +361,8 @@ module Rbymtnts
       uncommitted: false,
       format: DEFAULT_FORMAT,
       include_output: false,
-      output_jsonl: nil
+      output_jsonl: nil,
+      only_ids: nil
     )
       @list = self.class.validate_boolean(list, "list")
       @uncommitted = self.class.validate_boolean(uncommitted, "uncommitted")
@@ -267,7 +381,7 @@ module Rbymtnts
       @output_jsonl = validated_output_jsonl
       @format = self.class.validate_format(format)
       @test_command = self.class.validate_test_command(test_command, list: list)
-      @paths = self.class.validate_string_array(paths, "paths")
+      @paths = self.class.validate_paths(paths, allow_line_ranges: true)
       @exclude = self.class.validate_string_array(exclude, "exclude")
       @jobs = self.class.validate_jobs(jobs)
       @timeout = self.class.validate_timeout(timeout)
@@ -279,6 +393,7 @@ module Rbymtnts
         raise ConfigError, "Mutator(s) cannot be in both enabled_mutators and disabled_mutators: #{overlap.join(", ")}"
       end
       @ignore = self.class.validate_ignore_rules(ignore)
+      @only_ids = self.class.validate_only_ids(only_ids)
     end
 
     def list?

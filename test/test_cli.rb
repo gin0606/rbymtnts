@@ -20,6 +20,7 @@ class TestCLI < Minitest::Test
                 --format FORMAT              Output format: text or json (default: text)
                 --include-output             Include truncated stdout/stderr excerpts in JSON/JSONL output
                 --output-jsonl PATH          Write streaming JSONL mutation results to PATH
+                --only-ids-file PATH         Filter mutations to IDs listed in PATH (one per line, '-' for stdin)
                 --base REF                   Mutate only lines changed since merge-base with REF (including uncommitted and untracked)
                 --uncommitted                Mutate only uncommitted changes (staged, unstaged, untracked)
                 --list                       List generated mutations without running tests
@@ -36,15 +37,23 @@ class TestCLI < Minitest::Test
 
       out = StringIO.new
       err = StringIO.new
-      argv = ["--help", "--version", "--jobs", "0", "--format", "invalid"]
+      argv = ["--help", "--version", "--jobs", "0", "--format", "invalid", "--only-ids-file", "-"]
       original_argv = argv.dup
 
-      code = Rbymtnts::CLI.run(argv, stdout: out, stderr: err, root: dir)
+      stdin_read = false
+      guard_stdin = Object.new
+      guard_stdin.define_singleton_method(:read) do
+        stdin_read = true
+        raise "help must not read stdin"
+      end
+
+      code = Rbymtnts::CLI.run(argv, stdin: guard_stdin, stdout: out, stderr: err, root: dir)
 
       assert_equal 0, code
       assert_equal original_argv, argv
       assert_equal "", err.string
       assert_equal expected_help, out.string
+      refute stdin_read
 
       out_v = StringIO.new
       err_v = StringIO.new
@@ -934,6 +943,313 @@ class TestCLI < Minitest::Test
       assert_match(/Cannot specify both --list and --output-jsonl/, err_list.string)
       assert_equal "keep me\n", File.read(preserved_path)
       refute File.exist?(marker)
+    end
+  end
+
+  def test_line_range_filtering_in_list_and_run_including_base_mode
+    with_clean_git_env do
+      Dir.mktmpdir do |dir|
+        init_git_repo(dir)
+        write_file(dir, "lib/calc.rb", <<~RUBY)
+          class Calc
+            def self.alpha
+              true
+            end
+
+            def self.beta
+              false
+            end
+          end
+        RUBY
+        write_file(dir, "test_calc.rb", <<~RUBY)
+          require_relative "lib/calc"
+          abort unless Calc.alpha == true
+        RUBY
+        run_git!(dir, "add", ".")
+        run_git!(dir, "commit", "-m", "initial")
+
+        test_cmd = "#{RbConfig.ruby} --disable-gems test_calc.rb"
+
+        # Single line targeting line 3 (Calc.alpha): tested -> all killed (exit 0)
+        out_single = StringIO.new
+        err_single = StringIO.new
+        code_single = Rbymtnts::CLI.run(
+          ["--test-command", test_cmd, "--format", "json", "lib/calc.rb:3"],
+          stdout: out_single,
+          stderr: err_single,
+          root: dir
+        )
+        assert_equal 0, code_single, "stderr: #{err_single.string}"
+        parsed_single = JSON.parse(out_single.string)
+        assert_equal 2, parsed_single.dig("summary", "total")
+        assert_equal 2, parsed_single.dig("summary", "killed")
+        assert_equal [3], parsed_single["mutations"].map { |m| m["start_line"] }.uniq
+
+        # Multiple ranges (line 3 and line 7) in --list --format json
+        out_multi = StringIO.new
+        err_multi = StringIO.new
+        code_multi = Rbymtnts::CLI.run(
+          ["--list", "--format", "json", "lib/calc.rb:3", "lib/calc.rb:7-7"],
+          stdout: out_multi,
+          stderr: err_multi,
+          root: dir
+        )
+        assert_equal 0, code_multi
+        assert_equal "", err_multi.string
+        parsed_multi = JSON.parse(out_multi.string)
+        assert_equal [3, 7], parsed_multi["mutations"].map { |m| m["start_line"] }.uniq.sort
+
+        # Full-file + range mix executes both methods -> beta survives (exit 1)
+        out_mix = StringIO.new
+        err_mix = StringIO.new
+        code_mix = Rbymtnts::CLI.run(
+          ["--test-command", test_cmd, "--format", "json", "lib/calc.rb:3", "lib/calc.rb"],
+          stdout: out_mix,
+          stderr: err_mix,
+          root: dir
+        )
+        assert_equal 1, code_mix
+        parsed_mix = JSON.parse(out_mix.string)
+        assert_equal 4, parsed_mix.dig("summary", "total")
+        assert_equal 2, parsed_mix.dig("summary", "survived")
+
+        # --base intersection: modify line 7 only and add untracked file
+        write_file(dir, "lib/calc.rb", <<~RUBY)
+          class Calc
+            def self.alpha
+              true
+            end
+
+            def self.beta
+              true
+            end
+          end
+        RUBY
+        write_file(dir, "lib/new_file.rb", "def a\n  true\nend\ndef b\n  false\nend\n")
+
+        # Overlapping --base + range (line 7) -> only line 7 mutations
+        out_ov = StringIO.new
+        err_ov = StringIO.new
+        code_ov = Rbymtnts::CLI.run(
+          ["--list", "--format", "json", "--base", "main", "lib/calc.rb:6-8"],
+          stdout: out_ov,
+          stderr: err_ov,
+          root: dir
+        )
+        assert_equal 0, code_ov
+        assert_equal [7], JSON.parse(out_ov.string)["mutations"].map { |m| m["start_line"] }.uniq
+
+        # Disjoint --base + range (line 3) -> 0 mutations, exit 0, baseline skipped
+        out_dis = StringIO.new
+        err_dis = StringIO.new
+        code_dis = Rbymtnts::CLI.run(
+          ["--test-command", "#{RbConfig.ruby} -e 'exit 1'", "--base", "main", "lib/calc.rb:3"],
+          stdout: out_dis,
+          stderr: err_dis,
+          root: dir
+        )
+        assert_equal 0, code_dis
+        assert_includes out_dis.string, "Summary: total=0"
+        assert_equal "", err_dis.string
+
+        # Untracked file with --base and line range -> only specified line
+        out_untracked = StringIO.new
+        err_untracked = StringIO.new
+        code_untracked = Rbymtnts::CLI.run(
+          ["--list", "--format", "json", "--base", "main", "lib/new_file.rb:5"],
+          stdout: out_untracked,
+          stderr: err_untracked,
+          root: dir
+        )
+        assert_equal 0, code_untracked
+        assert_equal [5], JSON.parse(out_untracked.string)["mutations"].map { |m| m["start_line"] }.uniq
+      end
+    end
+  end
+
+  def test_only_ids_file_and_stdin_filtering_with_unmatched_warnings
+    Dir.mktmpdir do |dir|
+      write_file(dir, "lib/pair.rb", <<~RUBY)
+        class Pair
+          def self.first_flag
+            true
+          end
+
+          def self.second_flag
+            false
+          end
+        end
+      RUBY
+      write_file(dir, "test_pair.rb", <<~RUBY)
+        require_relative "lib/pair"
+        abort unless Pair.first_flag == true
+      RUBY
+      test_cmd = "#{RbConfig.ruby} --disable-gems test_pair.rb"
+
+      # Discover stable IDs via --list --format json
+      out_all = StringIO.new
+      err_all = StringIO.new
+      assert_equal 0, Rbymtnts::CLI.run(["--list", "--format", "json", "lib/pair.rb"], stdout: out_all, stderr: err_all, root: dir)
+      all_mutations = JSON.parse(out_all.string)["mutations"]
+      first_bool = all_mutations.find { |m| m["method_scope"] == "Pair.first_flag" && m["mutator"] == "boolean" }
+      second_bool = all_mutations.find { |m| m["method_scope"] == "Pair.second_flag" && m["mutator"] == "boolean" }
+      unknown_id_1 = "1" * 64
+      unknown_id_2 = "2" * 64
+
+      # 1. File input with comment/blank lines + 1 unmatched ID in --list --format json
+      ids_file = File.join(dir, "only.ids")
+      File.write(ids_file, "\n# select first boolean only\n#{first_bool["id"]}\n#{unknown_id_1}\n")
+      out_list = StringIO.new
+      err_list = StringIO.new
+      code_list = Rbymtnts::CLI.run(
+        ["--list", "--format", "json", "--only-ids-file", "only.ids", "lib/pair.rb"],
+        stdout: out_list,
+        stderr: err_list,
+        root: dir
+      )
+      assert_equal 0, code_list
+      parsed_list = JSON.parse(out_list.string)
+      assert_equal [first_bool["id"]], parsed_list["mutations"].map { |m| m["id"] }
+      refute_includes out_list.string, "Warning:"
+      assert_equal "Warning: 1 mutation ID from --only-ids-file did not match any active mutation.\n", err_list.string
+
+      # 2. Normal execution with real file: only tested first_bool runs -> exit 0, no warning when all match
+      File.write(ids_file, "#{first_bool["id"]}\n")
+      out_run_ok = StringIO.new
+      err_run_ok = StringIO.new
+      code_run_ok = Rbymtnts::CLI.run(
+        ["--test-command", test_cmd, "--format", "json", "--only-ids-file", "only.ids", "lib/pair.rb"],
+        stdout: out_run_ok,
+        stderr: err_run_ok,
+        root: dir
+      )
+      assert_equal 0, code_run_ok, "stderr: #{err_run_ok.string}"
+      parsed_ok = JSON.parse(out_run_ok.string)
+      assert_equal [first_bool["id"]], parsed_ok["mutations"].map { |m| m["id"] }
+      assert_equal 1, parsed_ok.dig("summary", "killed")
+      refute_includes err_run_ok.string, "Warning:"
+
+      # 3. Stdin ('-') input with 1 survived ID + 2 unmatched IDs -> exit 1, plural warning on stderr, clean JSON stdout
+      out_stdin = StringIO.new
+      err_stdin = StringIO.new
+      code_stdin = Rbymtnts::CLI.run(
+        ["--test-command", test_cmd, "--format", "json", "--only-ids-file", "-", "lib/pair.rb"],
+        stdin: StringIO.new("# rerun survived\n#{second_bool["id"]}\n#{unknown_id_1}\n#{unknown_id_2}\n"),
+        stdout: out_stdin,
+        stderr: err_stdin,
+        root: dir
+      )
+      assert_equal 1, code_stdin
+      parsed_stdin = JSON.parse(out_stdin.string)
+      assert_equal [second_bool["id"]], parsed_stdin["mutations"].map { |m| m["id"] }
+      assert_equal 1, parsed_stdin.dig("summary", "survived")
+      refute_includes out_stdin.string, "Warning:"
+      assert_equal(
+        "Warning: 2 mutation IDs from --only-ids-file did not match any active mutation.",
+        err_stdin.string.lines.last&.chomp
+      )
+
+      # 4. Normal execution when 0 requested IDs match: skips baseline, exits 0, emits stderr warning, keeps JSON stdout clean
+      out_zero = StringIO.new
+      err_zero = StringIO.new
+      code_zero = Rbymtnts::CLI.run(
+        ["--test-command", "#{RbConfig.ruby} -e 'exit 1'", "--format", "json", "--only-ids-file", "-", "lib/pair.rb"],
+        stdin: StringIO.new("#{unknown_id_1}\n#{unknown_id_2}\n"),
+        stdout: out_zero,
+        stderr: err_zero,
+        root: dir
+      )
+      assert_equal 0, code_zero
+      parsed_zero = JSON.parse(out_zero.string)
+      assert_equal 0, parsed_zero.dig("summary", "total")
+      refute_includes out_zero.string, "Warning:"
+      assert_equal(
+        "Warning: 2 mutation IDs from --only-ids-file did not match any active mutation.\n",
+        err_zero.string
+      )
+
+      # 5. Closed stderr must not turn a passing --list with unmatched IDs into an error
+      closed_err = StringIO.new
+      closed_err.close
+      out_closed = StringIO.new
+      code_closed = Rbymtnts::CLI.run(
+        ["--list", "--format", "json", "--only-ids-file", "-", "lib/pair.rb"],
+        stdin: StringIO.new("#{unknown_id_1}\n"),
+        stdout: out_closed,
+        stderr: closed_err,
+        root: dir
+      )
+      assert_equal 0, code_closed
+      assert_equal 0, JSON.parse(out_closed.string)["total"]
+    end
+  end
+
+  def test_line_range_and_only_ids_file_errors_return_exit_error
+    Dir.mktmpdir do |dir|
+      write_file(dir, "lib/a.rb", "def a\n  true\nend\n")
+      jsonl_path = File.join(dir, "should_not_exist.jsonl")
+
+      # 1. YAML paths with :line notation
+      write_file(dir, ".rbymtnts.yml", "test_command: ruby -e true\npaths:\n  - lib/a.rb:2\n")
+      out = StringIO.new
+      err = StringIO.new
+      assert_equal 2, Rbymtnts::CLI.run(["--list"], stdout: out, stderr: err, root: dir)
+      assert_equal "", out.string
+      assert_match(/Line range syntax is not supported in configuration paths/, err.string)
+      File.delete(File.join(dir, ".rbymtnts.yml"))
+
+      # 2. Invalid line range formats, directories, and globs
+      [
+        "lib/a.rb:20-10",
+        "lib/a.rb:0",
+        "lib/a.rb:-1",
+        "lib/a.rb:abc",
+        "lib/a.rb:[1-5]",
+        "lib:1",
+        "lib/*.rb:1"
+      ].each do |bad_path|
+        out = StringIO.new
+        err = StringIO.new
+        assert_equal 2, Rbymtnts::CLI.run(["--list", bad_path], stdout: out, stderr: err, root: dir),
+          "Expected EXIT_ERROR for #{bad_path}"
+        assert_equal "", out.string
+        assert_match(/\AError:/, err.string)
+      end
+
+      # 3. Missing, empty, directory, and malformed --only-ids-file (and JSONL untouched)
+      [
+        ["--test-command", "ruby -e true", "--output-jsonl", jsonl_path, "--only-ids-file", "missing.ids"],
+        ["--test-command", "ruby -e true", "--output-jsonl", jsonl_path, "--only-ids-file", ""],
+        ["--test-command", "ruby -e true", "--output-jsonl", jsonl_path, "--only-ids-file", "   "],
+        ["--test-command", "ruby -e true", "--output-jsonl", jsonl_path, "--only-ids-file", "lib"]
+      ].each do |argv|
+        out = StringIO.new
+        err = StringIO.new
+        assert_equal 2, Rbymtnts::CLI.run(argv, stdout: out, stderr: err, root: dir)
+        assert_equal "", out.string
+        assert_match(/\AError:/, err.string)
+        refute File.exist?(jsonl_path)
+      end
+
+      # 4. Invalid ID format in real file and stdin
+      write_file(dir, "bad.ids", "NOT_A_VALID_SHA256\n")
+      out_bad_file = StringIO.new
+      err_bad_file = StringIO.new
+      assert_equal 2, Rbymtnts::CLI.run(["--list", "--only-ids-file", "bad.ids", "lib/a.rb"], stdout: out_bad_file, stderr: err_bad_file, root: dir)
+      assert_equal "", out_bad_file.string
+      assert_match(/Invalid mutation ID at bad\.ids:1:/, err_bad_file.string)
+
+      out_bad_stdin = StringIO.new
+      err_bad_stdin = StringIO.new
+      assert_equal 2, Rbymtnts::CLI.run(
+        ["--list", "--only-ids-file", "-", "lib/a.rb"],
+        stdin: StringIO.new("#{"A" * 64}\n"),
+        stdout: out_bad_stdin,
+        stderr: err_bad_stdin,
+        root: dir
+      )
+      assert_equal "", out_bad_stdin.string
+      assert_match(/Invalid mutation ID at -:1:/, err_bad_stdin.string)
     end
   end
 

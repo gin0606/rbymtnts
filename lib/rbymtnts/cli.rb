@@ -9,10 +9,10 @@ module Rbymtnts
     EXIT_ERROR = 2
 
     class Options
-      attr_reader :config_path, :test_command, :jobs, :timeout, :format, :include_output, :output_jsonl, :list, :base,
-        :uncommitted, :paths, :early_output
+      attr_reader :config_path, :test_command, :jobs, :timeout, :format, :include_output, :output_jsonl,
+        :only_ids_file, :list, :base, :uncommitted, :paths, :early_output
 
-      def initialize(config_path:, test_command:, jobs:, timeout:, format:, include_output:, output_jsonl:, list:, base:, uncommitted:, paths:, early_output:)
+      def initialize(config_path:, test_command:, jobs:, timeout:, format:, include_output:, output_jsonl:, only_ids_file:, list:, base:, uncommitted:, paths:, early_output:)
         @config_path = config_path
         @test_command = test_command
         @jobs = jobs
@@ -20,6 +20,7 @@ module Rbymtnts
         @format = format
         @include_output = include_output
         @output_jsonl = output_jsonl
+        @only_ids_file = only_ids_file
         @list = list
         @base = base
         @uncommitted = uncommitted
@@ -28,11 +29,12 @@ module Rbymtnts
       end
     end
 
-    def self.run(argv, stdout: $stdout, stderr: $stderr, root: Dir.pwd)
-      new(stdout: stdout, stderr: stderr, root: root).run(argv)
+    def self.run(argv, stdin: $stdin, stdout: $stdout, stderr: $stderr, root: Dir.pwd)
+      new(stdin: stdin, stdout: stdout, stderr: stderr, root: root).run(argv)
     end
 
-    def initialize(stdout: $stdout, stderr: $stderr, root: Dir.pwd)
+    def initialize(stdin: $stdin, stdout: $stdout, stderr: $stderr, root: Dir.pwd)
+      @stdin = stdin
       @stdout = stdout
       @stderr = stderr
       @root = root
@@ -54,6 +56,8 @@ module Rbymtnts
         format: parsed.format || Config::DEFAULT_FORMAT,
         include_output: parsed.include_output,
         output_jsonl: parsed.output_jsonl,
+        only_ids_file: parsed.only_ids_file,
+        stdin: @stdin,
         paths: parsed.paths.empty? ? nil : parsed.paths, # rbymtnts:disable conditional -- false branch equivalent: Config.resolve_paths treats [] and nil identically
         list: parsed.list,
         base: parsed.base,
@@ -77,13 +81,24 @@ module Rbymtnts
       if config.list?
         list_result = runner.list
         @stdout.write(reporter.format_list(list_result.mutations, ignored_count: list_result.ignored_count))
+        emit_unmatched_ids_warning(list_result.unmatched_id_count)
         return EXIT_OK
       end
 
       run_result = runner.run
       @stdout.write(reporter.format(run_result))
+      emit_unmatched_ids_warning(run_result.unmatched_id_count)
       emit_timeout_warning(run_result.summary.timeout)
       run_result.passed? ? EXIT_OK : EXIT_UNRESOLVED
+    end
+
+    def emit_unmatched_ids_warning(unmatched_count)
+      return if unmatched_count.zero?
+
+      noun = (unmatched_count == 1) ? "1 mutation ID" : "#{unmatched_count} mutation IDs"
+      @stderr.puts("Warning: #{noun} from --only-ids-file did not match any active mutation.")
+    rescue IOError, SystemCallError
+      nil
     end
 
     def emit_timeout_warning(timeout_count)
@@ -115,6 +130,7 @@ module Rbymtnts
       raw_format = nil #: String?
       include_output = false
       output_jsonl = nil #: String?
+      raw_only_ids_file = nil #: String?
       list = false
       base = nil #: String?
       uncommitted = false
@@ -151,6 +167,10 @@ module Rbymtnts
           output_jsonl = path
         end
 
+        opts.on("--only-ids-file PATH", "Filter mutations to IDs listed in PATH (one per line, '-' for stdin)") do |path|
+          raw_only_ids_file = path
+        end
+
         opts.on("--base REF", "Mutate only lines changed since merge-base with REF (including uncommitted and untracked)") do |ref|
           base = ref
         end
@@ -175,6 +195,7 @@ module Rbymtnts
       paths = parser.parse(argv.dup)
       jobs = nil #: Integer?
       format = nil #: String?
+      only_ids_file = nil #: String?
       if early_output.nil?
         Config.validate_option_combinations(
           base: base,
@@ -184,6 +205,7 @@ module Rbymtnts
         )
         jobs = parse_jobs(raw_jobs) unless raw_jobs.nil?
         format = Config.validate_format(raw_format) unless raw_format.nil?
+        only_ids_file = Config.validate_only_ids_file(raw_only_ids_file)
       end
 
       Options.new(
@@ -194,6 +216,7 @@ module Rbymtnts
         format: format,
         include_output: include_output,
         output_jsonl: output_jsonl,
+        only_ids_file: only_ids_file,
         list: list,
         base: base,
         uncommitted: uncommitted,

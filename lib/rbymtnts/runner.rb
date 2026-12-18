@@ -25,8 +25,8 @@ module Rbymtnts
     end
 
     def list
-      _sources, mutations, ignored_count = discover_mutations
-      ListResult.new(mutations: mutations, ignored_count: ignored_count)
+      _sources, mutations, ignored_count, unmatched_id_count = discover_mutations
+      ListResult.new(mutations: mutations, ignored_count: ignored_count, unmatched_id_count: unmatched_id_count)
     end
 
     def run
@@ -35,7 +35,7 @@ module Rbymtnts
 
       with_jsonl_writer do |jsonl|
         with_signal_handling do
-          sources, mutations, ignored_count = discover_mutations
+          sources, mutations, ignored_count, unmatched_id_count = discover_mutations
           check_cancelled!
           file_digests = build_file_digests(sources)
           jsonl&.write_header(file_digests: file_digests)
@@ -46,10 +46,11 @@ module Rbymtnts
               ignored_count: ignored_count,
               baseline_duration: nil,
               timeout: @config.timeout,
-              file_digests: file_digests
+              file_digests: file_digests,
+              unmatched_id_count: unmatched_id_count
             )
           else
-            run_with_workspaces(test_command, sources, mutations, ignored_count, file_digests, jsonl)
+            run_with_workspaces(test_command, sources, mutations, ignored_count, file_digests, unmatched_id_count, jsonl)
           end
 
           check_cancelled!
@@ -72,7 +73,7 @@ module Rbymtnts
       end
     end
 
-    def run_with_workspaces(test_command, sources, mutations, ignored_count, file_digests, jsonl)
+    def run_with_workspaces(test_command, sources, mutations, ignored_count, file_digests, unmatched_id_count, jsonl)
       worker_count = [@config.jobs, mutations.size].min
       workspaces = [] #: Array[Workspace]
       begin
@@ -98,7 +99,8 @@ module Rbymtnts
           ignored_count: ignored_count,
           baseline_duration: baseline_duration,
           timeout: effective_timeout,
-          file_digests: file_digests
+          file_digests: file_digests,
+          unmatched_id_count: unmatched_id_count
         )
       ensure
         cleanup_workspaces(workspaces)
@@ -107,25 +109,29 @@ module Rbymtnts
 
     def discover_mutations
       diff = collect_git_diff
-      files = FileFinder.new(
+      target_ranges = FileFinder.new(
         root: @root,
         paths: @config.paths,
         exclude: @config.exclude,
         copy_exclude: @config.copy_exclude
-      ).find
-      files = files.select { |rel_path| diff.include_file?(rel_path) } if diff
+      ).find_with_ranges
+      target_ranges = target_ranges.select { |rel_path, _| diff.include_file?(rel_path) } if diff
 
       sources = {} #: Hash[String, String]
       mutations = [] #: Array[Mutation]
       ignored_count = 0
 
-      files.each do |rel_path|
+      target_ranges.each do |rel_path, path_ranges|
         check_cancelled!
         source_bytes = File.binread(File.join(@root, rel_path))
         sources[rel_path] = source_bytes
         directives = CommentDirectives.parse(source_bytes, file_path: rel_path)
-        ranges = diff&.ranges_for(rel_path)
-        line_ranges = ranges.is_a?(Array) ? ranges : nil
+        effective_ranges = if diff && (diff_ranges = diff.ranges_for(rel_path))
+          FileFinder.intersect_ranges(path_ranges, diff_ranges)
+        else
+          path_ranges
+        end
+        line_ranges = effective_ranges.is_a?(Array) ? effective_ranges : nil
 
         active, file_ignored = @generator.generate_filtered(rel_path, source_bytes, line_ranges: line_ranges) do |mutation|
           @config.ignored?(mutation) || directives.ignored?(mutation)
@@ -135,7 +141,18 @@ module Rbymtnts
         ignored_count += file_ignored
       end
 
-      [sources, mutations, ignored_count]
+      mutations, unmatched_id_count = filter_by_only_ids(mutations)
+      [sources, mutations, ignored_count, unmatched_id_count]
+    end
+
+    def filter_by_only_ids(mutations)
+      only_ids = @config.only_ids
+      return [mutations, 0] if only_ids.nil?
+
+      requested = only_ids.to_set
+      filtered = mutations.select { |mutation| requested.include?(mutation.id) }
+      matched = filtered.map(&:id).to_set
+      [filtered, (requested - matched).size]
     end
 
     def collect_git_diff

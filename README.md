@@ -58,14 +58,19 @@ Each worker executes `test_command` inside an isolated temporary copy of your pr
 # Run all mutations configured in .rbymtnts.yml
 bundle exec rbymtnts
 
-# Target specific files, directories (recursively **/*.rb), or glob patterns
+# Target specific files, line ranges, directories (recursively **/*.rb), or glob patterns
 bundle exec rbymtnts lib/my_gem/parser.rb lib/my_gem/models
+bundle exec rbymtnts lib/my_gem/parser.rb:10-40 lib/my_gem/parser.rb:85
 
 # Diff mode: mutate only lines changed since merge-base with main (including uncommitted and untracked files)
 bundle exec rbymtnts --base main
 
 # Diff mode: mutate only uncommitted changes (staged, unstaged, and untracked files)
 bundle exec rbymtnts --uncommitted
+
+# Re-run only specific mutation IDs (from a file or stdin)
+bundle exec rbymtnts --only-ids-file survived_ids.txt
+jq -r 'select(.type == "mutation" and .status == "survived") | .id' results.jsonl | bundle exec rbymtnts --only-ids-file -
 
 # List generated mutations without running tests (test_command not required)
 bundle exec rbymtnts --list
@@ -91,7 +96,7 @@ bundle exec rbymtnts -j 4 --timeout 15
 Usage: rbymtnts [options] [PATH ...]
 ```
 
-Positional `[PATH ...]` arguments accept files, directories (searched recursively for `**/*.rb`), or glob patterns within the project root, overriding `paths` from `.rbymtnts.yml`.
+Positional `[PATH ...]` arguments accept files (optionally with `:LINE` or `:START-END` line ranges), directories (searched recursively for `**/*.rb`), or glob patterns within the project root, overriding `paths` from `.rbymtnts.yml`.
 
 | Option | Default | Description |
 | --- | --- | --- |
@@ -102,11 +107,23 @@ Positional `[PATH ...]` arguments accept files, directories (searched recursivel
 | `--format FORMAT` | `text` | Output format: `text` or `json`. |
 | `--include-output` | `false` | Include truncated `stdout_excerpt` and `stderr_excerpt` (up to 4,096 bytes each) per mutation in `--format json` and `--output-jsonl` output. |
 | `--output-jsonl PATH` | — | Stream per-mutation results as JSON Lines (`.jsonl`) to `PATH`, overwriting any existing file. Independent of `--format text\|json`; cannot be combined with `--list`. |
+| `--only-ids-file PATH` | — | Filter active mutations (after ignore rules) to the 64-character lowercase hex IDs listed in `PATH` (one per line; blank and `#` comment lines ignored; `-` reads `stdin`). Works with both `--list` and normal execution. |
 | `--base REF` | — | Mutate only lines changed since `merge-base` with `REF` (including staged, unstaged, and untracked files). Cannot be combined with `--uncommitted`. |
 | `--uncommitted` | `false` | Mutate only uncommitted changes (staged, unstaged, and untracked files). Cannot be combined with `--base`. |
 | `--list` | `false` | List generated mutations without running tests. |
 | `-v, --version` | — | Show version. |
 | `-h, --help` | — | Show help message. |
+
+### Targeting Line Ranges & Mutation IDs
+
+- **Line ranges (`PATH:LINE` / `PATH:START-END`)**: Accepted only in CLI positional `[PATH ...]` arguments (rejected with exit code `2` in `.rbymtnts.yml` `paths`).
+  - Multiple ranges for the same file are unioned; mixing a full-file path (or directory/glob covering that file) with a line range targets the entire file.
+  - Combined with `--base` or `--uncommitted`, the effective range is the intersection with changed lines (untracked files match all lines, so `untracked.rb:10-20` targets lines `10-20`; disjoint ranges yield `0` mutations).
+  - Attaching `:LINE` to a directory or glob, reversed ranges (`20-10`), line numbers `<= 0`, or malformed syntax fails with exit code `2`.
+- **Mutation ID filtering (`--only-ids-file PATH`)**: Applies to active mutations after ignore rules (`disabled_mutators`, `ignore`, and inline `# rbymtnts:` directives), in both `--list` and normal runs.
+  - Each non-blank, non-`#`-comment line must match `/^[0-9a-f]{64}$/` (duplicate IDs are deduplicated; an empty or comment-only file selects `0` mutations).
+  - Missing files, directories, unreadable inputs, or invalid IDs fail with exit code `2`.
+  - If any requested ID does not match an active mutation, `rbymtnts` prints a warning with the unmatched count to `stderr` while keeping `stdout` clean.
 
 ## Exit Codes
 
@@ -173,7 +190,7 @@ Unknown configuration keys are rejected with exit code `2`.
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `test_command` | String | — | Shell command run in each worker workspace to execute tests. Required unless `--test-command` or `--list` is given. |
-| `paths` | Array of Strings | `lib/**/*.rb`, `app/**/*.rb` (whichever of `lib/` and `app/` exist) | Target files, directories, or glob patterns to mutate. Overridden by positional `[PATH ...]` arguments. |
+| `paths` | Array of Strings | `lib/**/*.rb`, `app/**/*.rb` (whichever of `lib/` and `app/` exist) | Target files, directories, or glob patterns to mutate. Overridden by positional `[PATH ...]` arguments. `:LINE` / `:START-END` line-range syntax is not supported in `.rbymtnts.yml`. |
 | `exclude` | Array of Strings | `[]` | Path or glob patterns excluded from mutation generation. Excluded files are still copied into worker workspaces. |
 | `jobs` | Integer (`>= 1`) | `1` | Number of parallel worker workspaces/threads (capped at the number of active mutations). Overridden by `-j` / `--jobs`. |
 | `timeout` | Positive Number | auto (`max(baseline * 5.0, 30.0)`) | Timeout in seconds per test command invocation (also applied to baseline runs when explicitly set). Overridden by `--timeout`. |

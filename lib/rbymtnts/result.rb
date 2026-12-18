@@ -55,23 +55,25 @@ module Rbymtnts
   end
 
   class ListResult
-    attr_reader :mutations, :ignored_count
+    attr_reader :mutations, :ignored_count, :unmatched_id_count
 
-    def initialize(mutations:, ignored_count: 0)
+    def initialize(mutations:, ignored_count: 0, unmatched_id_count: 0)
       @mutations = mutations.dup.freeze
       @ignored_count = ignored_count
+      @unmatched_id_count = unmatched_id_count
     end
   end
 
   class RunResult
-    attr_reader :results, :ignored_count, :baseline_duration, :timeout, :file_digests
+    attr_reader :results, :ignored_count, :baseline_duration, :timeout, :file_digests, :unmatched_id_count
 
-    def initialize(results:, ignored_count: 0, baseline_duration: nil, timeout: nil, file_digests: {})
+    def initialize(results:, ignored_count: 0, baseline_duration: nil, timeout: nil, file_digests: {}, unmatched_id_count: 0)
       @results = results.dup.freeze
       @ignored_count = ignored_count
       @baseline_duration = baseline_duration
       @timeout = timeout
       @file_digests = file_digests.dup.freeze
+      @unmatched_id_count = unmatched_id_count
     end
 
     def summary

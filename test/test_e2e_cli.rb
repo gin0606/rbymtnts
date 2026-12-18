@@ -4559,6 +4559,58 @@ class TestE2ECLI < Minitest::Test
     end
   end
 
+  def test_e2e_line_range_and_only_ids_file_via_stdin_and_errors
+    with_sample_project(include_untested_flag: true) do |dir|
+      # 1. List only lines 1-8 (Sample.classify, excluding untested_flag on lines 10-12)
+      list_out, list_err, list_status = run_cli(["--list", "--format", "json", "lib/sample.rb:1-8"], chdir: dir)
+      assert_equal 0, list_status.exitstatus, "stderr: #{list_err}"
+      assert_equal "", list_err
+      listed = JSON.parse(list_out)["mutations"]
+      assert listed.any?
+      assert_equal ["Sample.classify"], listed.map { |m| m["method_scope"] }.uniq
+
+      # 2. Re-run one specific mutation ID via real subprocess stdin ('--only-ids-file -') plus an unmatched ID
+      picked = listed.first
+      unmatched_id = "f" * 64
+      stdin_payload = "# pinpoint rerun\n#{picked["id"]}\n#{unmatched_id}\n"
+      run_out, run_err, run_status = Open3.capture3(
+        RbConfig.ruby,
+        EXE_PATH,
+        "--format",
+        "json",
+        "--only-ids-file",
+        "-",
+        "lib/sample.rb:1-8",
+        chdir: dir,
+        stdin_data: stdin_payload
+      )
+      assert_equal 0, run_status.exitstatus, "stderr: #{run_err}\nstdout: #{run_out}"
+      parsed_run = JSON.parse(run_out)
+      assert_equal [picked["id"]], parsed_run["mutations"].map { |m| m["id"] }
+      assert_equal 1, parsed_run.dig("summary", "killed")
+      assert_includes run_err, "Warning: 1 mutation ID from --only-ids-file did not match any active mutation."
+
+      # 3. Invalid line range and invalid stdin ID exit with status 2
+      bad_range_out, bad_range_err, bad_range_status = run_cli(["--list", "lib/sample.rb:10-5"], chdir: dir)
+      assert_equal 2, bad_range_status.exitstatus
+      assert_equal "", bad_range_out
+      assert_match(/Error:.*start line > end line/, bad_range_err)
+
+      bad_stdin_out, bad_stdin_err, bad_stdin_status = Open3.capture3(
+        RbConfig.ruby,
+        EXE_PATH,
+        "--list",
+        "--only-ids-file",
+        "-",
+        chdir: dir,
+        stdin_data: "not-a-valid-id\n"
+      )
+      assert_equal 2, bad_stdin_status.exitstatus
+      assert_equal "", bad_stdin_out
+      assert_match(/Error:.*Invalid mutation ID at -:1:/, bad_stdin_err)
+    end
+  end
+
   private
 
   def run_cli(args, chdir:, env: {})

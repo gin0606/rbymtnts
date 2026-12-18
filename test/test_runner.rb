@@ -124,6 +124,11 @@ class TestRunner < Minitest::Test
     assert_equal mutations, result.mutations
     assert_predicate result.mutations, :frozen?
     assert_equal 0, result.ignored_count
+    assert_equal 0, result.unmatched_id_count
+
+    run_result = Rbymtnts::RunResult.new(results: [])
+    assert_equal 0, run_result.ignored_count
+    assert_equal 0, run_result.unmatched_id_count
   end
 
   def test_run_requires_test_command
@@ -2443,6 +2448,225 @@ class TestRunner < Minitest::Test
 
       records = io.string.lines.map { |line| JSON.parse(line) }
       assert_equal %w[header mutation mutation], records.map { |rec| rec["type"] }
+    end
+  end
+
+  def test_line_range_filtering_union_full_file_mix_and_diff_intersection
+    with_clean_git_env do
+      Dir.mktmpdir do |dir|
+        init_git_repo(dir)
+        FileUtils.mkdir_p(File.join(dir, "lib"))
+        File.write(File.join(dir, "lib/sample.rb"), <<~RUBY)
+          class Sample
+            def compute(a, b)
+              x = a + 1
+              y = b + 2
+              x + y
+            end
+
+            def flag
+              true
+            end
+          end
+        RUBY
+        run_git!(dir, "add", ".")
+        run_git!(dir, "commit", "-m", "initial")
+
+        # 1. Single line (line 9: `true`)
+        single_cfg = Rbymtnts::Config.load(root: dir, list: true, paths: ["lib/sample.rb:9"])
+        single_list = Rbymtnts::Runner.new(config: single_cfg, root: dir).list
+        assert_equal 0, single_list.unmatched_id_count
+        assert_equal(
+          [["lib/sample.rb", 9, 9, "method_body"], ["lib/sample.rb", 9, 9, "boolean"]],
+          single_list.mutations.map { |m| [m.file_path, m.start_line, m.end_line, m.mutator] }
+        )
+
+        # 2. Range + union across multiple specs for the same file (lines 3-3 and line 9)
+        union_cfg = Rbymtnts::Config.load(root: dir, list: true, paths: ["lib/sample.rb:3", "./lib/sample.rb:9-9"])
+        union_list = Rbymtnts::Runner.new(config: union_cfg, root: dir).list
+        assert_equal(
+          [
+            ["lib/sample.rb", 3, 5, "method_body"],
+            ["lib/sample.rb", 3, 3, "arithmetic"],
+            ["lib/sample.rb", 3, 3, "numeric_literal"],
+            ["lib/sample.rb", 3, 3, "numeric_boundary"],
+            ["lib/sample.rb", 9, 9, "method_body"],
+            ["lib/sample.rb", 9, 9, "boolean"]
+          ],
+          union_list.mutations.map { |m| [m.file_path, m.start_line, m.end_line, m.mutator] }
+        )
+
+        # 3. Full-file path mixed with range resolves to :all
+        all_cfg = Rbymtnts::Config.load(root: dir, list: true, paths: ["lib/sample.rb:9", "lib/sample.rb"])
+        plain_cfg = Rbymtnts::Config.load(root: dir, list: true, paths: ["lib/sample.rb"])
+        assert_equal(
+          Rbymtnts::Runner.new(config: plain_cfg, root: dir).list.mutations.map(&:id),
+          Rbymtnts::Runner.new(config: all_cfg, root: dir).list.mutations.map(&:id)
+        )
+
+        # 4. --base intersection: modify line 4 (`b + 20`) and line 9 (`false`), add untracked file
+        File.write(File.join(dir, "lib/sample.rb"), <<~RUBY)
+          class Sample
+            def compute(a, b)
+              x = a + 1
+              y = b + 20
+              x + y
+            end
+
+            def flag
+              false
+            end
+          end
+        RUBY
+        File.write(File.join(dir, "lib/untracked.rb"), "def u\n  a = true\n  b = false\n  a\nend\n")
+
+        # Overlap on line 4 only (range 3-4 intersects diff {4, 9} -> {4})
+        overlap_cfg = Rbymtnts::Config.load(root: dir, list: true, base: "main", paths: ["lib/sample.rb:3-4"])
+        overlap_list = Rbymtnts::Runner.new(config: overlap_cfg, root: dir).list
+        assert_equal(
+          [
+            ["lib/sample.rb", 3, 5, "method_body"],
+            ["lib/sample.rb", 4, 4, "arithmetic"],
+            ["lib/sample.rb", 4, 4, "numeric_literal"],
+            ["lib/sample.rb", 4, 4, "numeric_boundary"],
+            ["lib/sample.rb", 4, 4, "numeric_boundary"]
+          ],
+          overlap_list.mutations.map { |m| [m.file_path, m.start_line, m.end_line, m.mutator] }
+        )
+
+        # Disjoint range on line 3 (diff is {4, 9}): even though method_body spans 3..5,
+        # intersection of [3..3] and [4..4, 9..9] is [] -> 0 mutations and skips baseline!
+        disjoint_cfg = Rbymtnts::Config.load(
+          root: dir,
+          test_command: "rake test",
+          base: "main",
+          paths: ["lib/sample.rb:3"]
+        )
+        stub = StubCommandRunner.new([])
+        disjoint_list = Rbymtnts::Runner.new(config: disjoint_cfg, root: dir).list
+        assert_equal [], disjoint_list.mutations
+        disjoint_run = Rbymtnts::Runner.new(config: disjoint_cfg, root: dir, command_runner: stub).run
+        assert_equal 0, stub.calls.size
+        assert_equal 0, disjoint_run.summary.total
+        assert_equal 0, disjoint_run.unmatched_id_count
+        assert_predicate disjoint_run, :passed?
+
+        # Untracked file with line range intersects :all with [2..2] -> only line 2
+        untracked_range_cfg = Rbymtnts::Config.load(
+          root: dir,
+          list: true,
+          base: "main",
+          paths: ["lib/untracked.rb:2"]
+        )
+        untracked_range_list = Rbymtnts::Runner.new(config: untracked_range_cfg, root: dir).list
+        assert_equal(
+          [
+            ["lib/untracked.rb", 2, 4, "method_body"],
+            ["lib/untracked.rb", 2, 2, "boolean"]
+          ],
+          untracked_range_list.mutations.map { |m| [m.file_path, m.start_line, m.end_line, m.mutator] }
+        )
+
+        # Untracked file without line range -> all lines
+        untracked_all_cfg = Rbymtnts::Config.load(
+          root: dir,
+          list: true,
+          base: "main",
+          paths: ["lib/untracked.rb"]
+        )
+        untracked_all_list = Rbymtnts::Runner.new(config: untracked_all_cfg, root: dir).list
+        assert_equal(
+          [
+            ["lib/untracked.rb", 2, 4, "method_body"],
+            ["lib/untracked.rb", 2, 2, "boolean"],
+            ["lib/untracked.rb", 3, 3, "boolean"]
+          ],
+          untracked_all_list.mutations.map { |m| [m.file_path, m.start_line, m.end_line, m.mutator] }
+        )
+      end
+    end
+  end
+
+  def test_only_ids_filters_after_ignores_tracks_unmatched_and_handles_empty_filter
+    Dir.mktmpdir do |dir|
+      FileUtils.mkdir_p(File.join(dir, "lib"))
+      source = <<~RUBY
+        def work
+          a = true
+          b = false # rbymtnts:disable boolean
+          a || b
+        end
+      RUBY
+      File.write(File.join(dir, "lib/work.rb"), source)
+
+      # Collect all mutations without ignores to grab the ignored mutation's ID too
+      raw_mutations = Rbymtnts::Generator.new.generate("lib/work.rb", source)
+      ignored_bool = raw_mutations.find { |m| m.start_line == 3 && m.mutator == "boolean" }
+      active_bool = raw_mutations.find { |m| m.start_line == 2 && m.mutator == "boolean" }
+      logical_mut = raw_mutations.find { |m| m.start_line == 4 && m.mutator == "logical" }
+      missing_id = "0" * 64
+
+      # Filter requesting 2 active IDs + 1 ignored ID + 1 nonexistent ID
+      list_cfg = Rbymtnts::Config.load(
+        root: dir,
+        list: true,
+        paths: ["lib/work.rb"],
+        only_ids: [logical_mut.id, active_bool.id, ignored_bool.id, missing_id]
+      )
+      list_result = Rbymtnts::Runner.new(config: list_cfg, root: dir).list
+      # Discovery order preserved (line 2 before line 4), ignored_count preserved (1), unmatched = 2
+      assert_equal [active_bool.id, logical_mut.id], list_result.mutations.map(&:id)
+      assert_equal 1, list_result.ignored_count
+      assert_equal 2, list_result.unmatched_id_count
+
+      # Run mode executes only matched IDs (parallel jobs: 2) and preserves file_digests & unmatched_id_count
+      stub = StubCommandRunner.new([
+        cmd_result(exit_status: 0, duration: 0.1),
+        cmd_result(exit_status: 0, duration: 0.1),
+        cmd_result(exit_status: 1, duration: 0.1),
+        cmd_result(exit_status: 0, duration: 0.1)
+      ])
+      run_cfg = Rbymtnts::Config.load(
+        root: dir,
+        test_command: "rake test",
+        jobs: 2,
+        paths: ["lib/work.rb"],
+        only_ids: [logical_mut.id, active_bool.id, ignored_bool.id]
+      )
+      run_result = Rbymtnts::Runner.new(config: run_cfg, root: dir, command_runner: stub).run
+      assert_equal [active_bool.id, logical_mut.id], run_result.results.map { |r| r.mutation.id }
+      assert_equal 1, run_result.ignored_count
+      assert_equal 1, run_result.unmatched_id_count
+      assert_equal({"lib/work.rb" => Digest::SHA256.hexdigest(source)}, run_result.file_digests)
+
+      # Empty only_ids: [] produces 0 active mutations, skips baseline, unmatched = 0
+      empty_stub = StubCommandRunner.new([])
+      empty_cfg = Rbymtnts::Config.load(
+        root: dir,
+        test_command: "rake test",
+        paths: ["lib/work.rb"],
+        only_ids: []
+      )
+      empty_result = Rbymtnts::Runner.new(config: empty_cfg, root: dir, command_runner: empty_stub).run
+      assert_equal 0, empty_stub.calls.size
+      assert_equal 0, empty_result.summary.total
+      assert_equal 1, empty_result.ignored_count
+      assert_equal 0, empty_result.unmatched_id_count
+
+      # All requested IDs unmatched (0 active mutations) skips baseline while propagating unmatched_id_count
+      unmatched_stub = StubCommandRunner.new([])
+      unmatched_cfg = Rbymtnts::Config.load(
+        root: dir,
+        test_command: "rake test",
+        paths: ["lib/work.rb"],
+        only_ids: [ignored_bool.id, missing_id]
+      )
+      unmatched_result = Rbymtnts::Runner.new(config: unmatched_cfg, root: dir, command_runner: unmatched_stub).run
+      assert_equal 0, unmatched_stub.calls.size
+      assert_equal 0, unmatched_result.summary.total
+      assert_equal 1, unmatched_result.ignored_count
+      assert_equal 2, unmatched_result.unmatched_id_count
+      assert_predicate unmatched_result, :passed?
     end
   end
 
