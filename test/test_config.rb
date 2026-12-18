@@ -31,6 +31,7 @@ class TestConfig < Minitest::Test
       assert_equal Rbymtnts::Config::DEFAULT_COPY_EXCLUDE + ["coverage"], config.copy_exclude
       refute_predicate config, :list?
       refute_predicate config, :include_output?
+      assert_nil config.output_jsonl
     end
   end
 
@@ -98,6 +99,33 @@ class TestConfig < Minitest::Test
       assert_predicate config.format, :frozen?
       assert_predicate config, :include_output?
       assert_equal true, config.include_output
+      assert_nil config.output_jsonl
+    end
+  end
+
+  def test_validates_output_jsonl_option
+    Dir.mktmpdir do |dir|
+      raw_path = +"results.jsonl"
+      config = Rbymtnts::Config.load(root: dir, test_command: "ruby -e true", output_jsonl: raw_path)
+      raw_path << ".mutated"
+      assert_equal "results.jsonl", config.output_jsonl
+      assert_predicate config.output_jsonl, :frozen?
+
+      ["", "   ", 123, :path, true].each do |bad_path|
+        err = assert_raises(Rbymtnts::ConfigError, "Expected ConfigError for output_jsonl=#{bad_path.inspect}") do
+          Rbymtnts::Config.load(root: dir, test_command: "ruby -e true", output_jsonl: bad_path)
+        end
+        assert_match(/output_jsonl must be a non-empty string/, err.message)
+      end
+
+      combo_err = assert_raises(Rbymtnts::ConfigError) do
+        Rbymtnts::Config.load(root: dir, list: true, output_jsonl: "results.jsonl")
+      end
+      assert_match(/Cannot specify both --list and --output-jsonl/, combo_err.message)
+
+      File.write(File.join(dir, ".rbymtnts.yml"), "test_command: ruby -e true\noutput_jsonl: out.jsonl\n")
+      yaml_err = assert_raises(Rbymtnts::ConfigError) { Rbymtnts::Config.load(root: dir) }
+      assert_match(/Unknown configuration key\(s\): output_jsonl/, yaml_err.message)
     end
   end
 

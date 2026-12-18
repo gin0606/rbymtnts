@@ -21,6 +21,7 @@ module Rbymtnts
     attr_reader uncommitted: bool
     attr_reader format: String
     attr_reader include_output: bool
+    attr_reader output_jsonl: String?
 
     def self.default_paths: (String root) -> Array[String]
     def self.load: (
@@ -34,11 +35,14 @@ module Rbymtnts
       ?base: String?,
       ?uncommitted: bool,
       ?format: String,
-      ?include_output: bool
+      ?include_output: bool,
+      ?output_jsonl: String?
     ) -> Config
 
     def self.validate_boolean: (untyped value, String name) -> bool
     def self.validate_base: (untyped value) -> String?
+    def self.validate_output_jsonl: (untyped value) -> String?
+    def self.validate_option_combinations: (base: String?, uncommitted: bool, list: bool, output_jsonl: String?) -> void
     def self.validate_test_command: (untyped value, list: bool) -> String?
     def self.validate_timeout: (untyped value) -> Float?
     def self.validate_jobs: (untyped value) -> Integer
@@ -65,7 +69,8 @@ module Rbymtnts
       ?base: String?,
       ?uncommitted: bool,
       ?format: String,
-      ?include_output: bool
+      ?include_output: bool,
+      ?output_jsonl: String?
     ) -> void
 
     def list?: () -> bool

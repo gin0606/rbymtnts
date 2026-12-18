@@ -367,6 +367,7 @@ class TestE2ECLI < Minitest::Test
       assert_includes out_help, "--jobs"
       assert_includes out_help, "--format"
       assert_includes out_help, "--include-output"
+      assert_includes out_help, "--output-jsonl"
       assert_includes out_help, "--base"
       assert_includes out_help, "--uncommitted"
 
@@ -4409,6 +4410,152 @@ class TestE2ECLI < Minitest::Test
       end
 
       assert_equal before, snapshot_tree(dir), "Original vendor/bundle and .bundle/config must remain unchanged"
+    end
+  end
+
+  def test_output_jsonl_preserves_completed_mutations_on_sigint_and_sigterm
+    [
+      {signal: "INT", jobs: 1},
+      {signal: "TERM", jobs: 2}
+    ].each do |scenario|
+      signal_name = scenario[:signal]
+      jobs = scenario[:jobs]
+
+      Dir.mktmpdir do |dir|
+        target_source = <<~RUBY
+          class Target
+            def self.fast_one
+              true
+            end
+
+            def self.slow_one
+              true
+            end
+
+            def self.slow_two
+              true
+            end
+          end
+        RUBY
+        write_file(dir, "lib/target.rb", target_source)
+        write_file(dir, ".rbymtnts.yml", <<~YAML)
+          disabled_mutators:
+            - method_body
+        YAML
+
+        ready_marker = File.join(dir, "slow_started.marker")
+        jsonl_path = File.join(dir, "results.jsonl")
+        write_file(dir, "check.rb", <<~RUBY)
+          require_relative "lib/target"
+
+          exit 1 unless Target.fast_one
+
+          if !Target.slow_one || !Target.slow_two
+            File.write(#{ready_marker.inspect}, Process.pid.to_s)
+            sleep 15.0
+            exit 1
+          end
+
+          exit 0
+        RUBY
+
+        test_cmd = "#{RbConfig.ruby} --disable-gems check.rb"
+        out_r, out_w = IO.pipe
+        err_r, err_w = IO.pipe
+        pid = nil
+        wait_thread = nil
+
+        begin
+          pid = Process.spawn(
+            RbConfig.ruby,
+            EXE_PATH,
+            "--test-command",
+            test_cmd,
+            "-j",
+            jobs.to_s,
+            "--timeout",
+            "20",
+            "--output-jsonl",
+            jsonl_path,
+            chdir: dir,
+            in: File::NULL,
+            out: out_w,
+            err: err_w
+          )
+          wait_thread = Process.detach(pid)
+          out_w.close
+          err_w.close
+
+          stdout_thread = Thread.new { out_r.read }
+          stderr_thread = Thread.new { err_r.read }
+
+          deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 10.0
+          ready = false
+          while Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
+            if File.exist?(ready_marker) && File.exist?(jsonl_path)
+              content = File.binread(jsonl_path)
+              parsed_so_far = content.lines.select { |l| l.end_with?("\n") }.map { |l| JSON.parse(l) }
+              if parsed_so_far.any? { |r| r["type"] == "mutation" && r["method_scope"] == "Target.fast_one" }
+                ready = true
+                break
+              end
+            end
+            sleep 0.02
+          end
+
+          assert ready, "Expected fast_one mutation to flush to JSONL and slow mutation to start before SIG#{signal_name}"
+
+          Process.kill(signal_name, pid)
+          assert wait_thread.join(10.0), "CLI process must exit promptly after SIG#{signal_name}"
+          status = wait_thread.value
+          stdout_text = stdout_thread.value
+          stderr_text = stderr_thread.value
+
+          assert_equal(
+            128 + Signal.list.fetch(signal_name),
+            status.exitstatus,
+            "stderr: #{stderr_text}\nstdout: #{stdout_text}"
+          )
+          assert_equal "", stdout_text
+
+          raw = File.binread(jsonl_path)
+          assert raw.end_with?("\n"), "JSONL file must end with a newline after SIG#{signal_name}"
+          records = raw.lines.map { |line| JSON.parse(line) }
+
+          assert_equal(
+            {
+              "type" => "header",
+              "schema_version" => 1,
+              "rbymtnts_version" => Rbymtnts::VERSION,
+              "file_digests" => {"lib/target.rb" => Digest::SHA256.hexdigest(target_source)}
+            },
+            records.first
+          )
+          refute records.any? { |r| r["type"] == "summary" }, "Interrupted run must not emit summary"
+
+          mutation_records = records[1..]
+          assert_equal ["Target.fast_one"], mutation_records.map { |r| r["method_scope"] }
+          fast_record = mutation_records.first
+          assert_equal "mutation", fast_record["type"]
+          assert_match(/\A[0-9a-f]{64}\z/, fast_record["id"])
+          assert_equal "lib/target.rb", fast_record["file_path"]
+          assert_equal "boolean", fast_record["mutator"]
+          assert_equal "killed", fast_record["status"]
+          assert_equal 1, fast_record["exit_status"]
+          assert_nil fast_record["termsig"]
+          assert_kind_of Float, fast_record["duration"]
+        ensure
+          if pid && wait_thread&.alive?
+            begin
+              Process.kill("KILL", pid)
+            rescue Errno::ESRCH
+              nil
+            end
+            wait_thread.join(2.0)
+          end
+          [out_r, out_w, err_r, err_w].each { |io| io.close unless io.closed? }
+        end
+      end
     end
   end
 

@@ -2193,6 +2193,250 @@ class TestRunner < Minitest::Test
     end
   end
 
+  def test_jsonl_reporter_flushes_every_record_protects_concurrent_writes_and_handles_close_errors
+    # 1. Immediate flush after every header, mutation, and summary write + UTF-8 scrubbing
+    events = []
+    tracking_io = Object.new
+    tracking_io.define_singleton_method(:write) do |str|
+      events << [:write, str]
+      str.bytesize
+    end
+    tracking_io.define_singleton_method(:flush) do
+      events << [:flush]
+      self
+    end
+
+    mutation = Rbymtnts::Mutation.new(
+      file_path: "lib/bad_\xFF.rb".b,
+      mutator: "boolean",
+      start_offset: 0,
+      end_offset: 4,
+      start_line: 1,
+      end_line: 1,
+      original: "true",
+      replacement: "false",
+      before_lines: ["true"],
+      after_lines: ["false"],
+      method_scope: "Foo#bar"
+    )
+    mutation_result = Rbymtnts::MutationResult.new(
+      mutation: mutation,
+      status: :killed,
+      duration: 0.25,
+      exit_status: 1,
+      termsig: nil,
+      stdout_excerpt: "line1\nline2",
+      stderr_excerpt: "err1"
+    )
+    run_result = Rbymtnts::RunResult.new(
+      results: [mutation_result],
+      ignored_count: 2,
+      baseline_duration: 0.5,
+      timeout: 30.0,
+      file_digests: {"lib/bad_\xFF.rb".b => "a" * 64}
+    )
+
+    writer = Rbymtnts::Reporter::Jsonl.new(tracking_io)
+    writer.write_header(file_digests: run_result.file_digests)
+    writer.write_mutation(mutation_result)
+    writer.write_summary(run_result)
+
+    assert_equal %i[write flush write flush write flush], events.map(&:first)
+    lines = events.select { |e| e.first == :write }.map(&:last)
+    lines.each do |line|
+      assert line.end_with?("\n")
+      assert_equal 1, line.count("\n")
+    end
+
+    parsed_header, parsed_mutation, parsed_summary = lines.map { |l| JSON.parse(l) }
+    assert_equal(
+      {
+        "type" => "header",
+        "schema_version" => 1,
+        "rbymtnts_version" => Rbymtnts::VERSION,
+        "file_digests" => {"lib/bad_\uFFFD.rb" => "a" * 64}
+      },
+      parsed_header
+    )
+    assert_equal "mutation", parsed_mutation["type"]
+    assert_equal mutation.id, parsed_mutation["id"]
+    assert_equal "lib/bad_\uFFFD.rb", parsed_mutation["file_path"]
+    assert_equal "line1\nline2", parsed_mutation["stdout_excerpt"]
+    assert_equal "err1", parsed_mutation["stderr_excerpt"]
+    assert_equal(
+      {
+        "type" => "summary",
+        "total" => 1,
+        "killed" => 1,
+        "survived" => 0,
+        "timeout" => 0,
+        "ignored" => 2,
+        "score" => 100.0,
+        "baseline_duration" => 0.5,
+        "timeout_seconds" => 30.0
+      },
+      parsed_summary
+    )
+
+    # 2. Mutex protection under concurrent writes to a non-atomic IO
+    chunked_buffer = +""
+    chunked_io = Object.new
+    chunked_io.define_singleton_method(:write) do |str|
+      mid = str.bytesize / 2
+      chunked_buffer << str.byteslice(0, mid)
+      Thread.pass
+      chunked_buffer << str.byteslice(mid, str.bytesize - mid)
+      str.bytesize
+    end
+    chunked_io.define_singleton_method(:flush) { self }
+
+    concurrent_writer = Rbymtnts::Reporter::Jsonl.new(chunked_io)
+    threads = 8.times.map do |t|
+      Thread.new do
+        15.times do |i|
+          res = Rbymtnts::MutationResult.new(
+            mutation: mutation,
+            status: :killed,
+            duration: (t * 100 + i).to_f,
+            exit_status: t,
+            termsig: nil,
+            stdout_excerpt: "t#{t}-i#{i}-#{"あ" * 100}"
+          )
+          concurrent_writer.write_mutation(res)
+        end
+      end
+    end
+    threads.each(&:join)
+
+    parsed_concurrent = chunked_buffer.lines.map { |l| JSON.parse(l) }
+    assert_equal 120, parsed_concurrent.size
+    parsed_concurrent.each { |rec| assert_equal "mutation", rec["type"] }
+
+    # 3. Jsonl.open closes file, propagates close errors on normal exit, and preserves original errors on failure
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, "out.jsonl")
+      opened_mode = nil
+      close_called = false
+
+      fake_io_ok = Object.new
+      fake_io_ok.define_singleton_method(:closed?) { close_called }
+      fake_io_ok.define_singleton_method(:write) { |s| s.bytesize }
+      fake_io_ok.define_singleton_method(:flush) { self }
+      fake_io_ok.define_singleton_method(:close) do
+        close_called = true
+        raise Errno::ENOSPC, "disk full on close"
+      end
+
+      with_singleton_override(File, :open, ->(_orig, p, mode = "r", **kwargs) {
+        opened_mode = [p, mode]
+        fake_io_ok
+      }) do
+        assert_raises(Errno::ENOSPC) do
+          Rbymtnts::Reporter::Jsonl.open(path) { |_w| :ok }
+        end
+      end
+      assert_equal [path, "wb"], opened_mode
+      assert close_called
+
+      close_called_on_err = false
+      fake_io_err = Object.new
+      fake_io_err.define_singleton_method(:closed?) { close_called_on_err }
+      fake_io_err.define_singleton_method(:close) do
+        close_called_on_err = true
+        raise IOError, "secondary close failure"
+      end
+
+      with_singleton_override(File, :open, ->(_orig, _p, _mode = "r", **kwargs) { fake_io_err }) do
+        err = assert_raises(Rbymtnts::BaselineError) do
+          Rbymtnts::Reporter::Jsonl.open(path) { |_w| raise Rbymtnts::BaselineError, "primary failure" }
+        end
+        assert_equal "primary failure", err.message
+      end
+      assert close_called_on_err
+    end
+  end
+
+  def test_runner_propagates_jsonl_write_io_and_system_call_errors_in_sequential_and_parallel_modes
+    [1, 2].each do |jobs|
+      [
+        [:write, IOError.new("closed stream")],
+        [:write, Errno::ENOSPC.new("No space left on device")],
+        [:flush, IOError.new("broken pipe on flush")],
+        [:flush, Errno::ENOSPC.new("No space left on flush")]
+      ].each do |fail_stage, write_error|
+        Dir.mktmpdir do |dir|
+          FileUtils.mkdir_p(File.join(dir, "lib"))
+          File.write(File.join(dir, "lib/sample.rb"), "def a\n  true\nend\ndef b\n  false\nend\n")
+
+          workspaces_created = []
+          stub = StubCommandRunner.new([])
+          stub.define_singleton_method(:run) do |_command, chdir:, timeout: nil, env: {}|
+            @calls << chdir
+            workspaces_created << chdir unless workspaces_created.include?(chdir)
+            status = (@calls.size <= jobs) ? 0 : 1
+            Rbymtnts::CommandRunner::Result.new(exit_status: status, termsig: nil, timed_out: false, duration: 0.01, stdout: "", stderr: "")
+          end
+
+          records = []
+          write_calls = 0
+          failing_io = Object.new
+          failing_io.define_singleton_method(:write) do |line|
+            write_calls += 1
+            raise write_error if fail_stage == :write && write_calls >= 2
+
+            records << line
+            line.bytesize
+          end
+          failing_io.define_singleton_method(:flush) do
+            raise write_error if fail_stage == :flush && write_calls >= 2
+
+            self
+          end
+
+          jsonl_writer = Rbymtnts::Reporter::Jsonl.new(failing_io)
+          config = Rbymtnts::Config.load(root: dir, test_command: "rake test", jobs: jobs)
+          runner = Rbymtnts::Runner.new(config: config, root: dir, command_runner: stub, jsonl: jsonl_writer)
+
+          raised = assert_raises(write_error.class) { runner.run }
+          assert_equal write_error.message, raised.message
+          parsed = records.map { |line| JSON.parse(line) }
+          assert_equal "header", parsed.first["type"]
+          refute parsed.any? { |rec| rec["type"] == "summary" }
+          refute_empty workspaces_created
+          workspaces_created.each do |ws_dir|
+            refute Dir.exist?(ws_dir), "Workspace #{ws_dir} must be cleaned up after JSONL write error"
+          end
+        end
+      end
+    end
+  end
+
+  def test_runner_skips_jsonl_summary_when_interrupted_during_workspace_cleanup
+    Dir.mktmpdir do |dir|
+      create_sample_file(dir)
+      stub = StubCommandRunner.new([
+        cmd_result(exit_status: 0, duration: 0.01),
+        cmd_result(exit_status: 1, duration: 0.01),
+        cmd_result(exit_status: 1, duration: 0.01)
+      ])
+      io = StringIO.new
+      jsonl_writer = Rbymtnts::Reporter::Jsonl.new(io)
+      config = Rbymtnts::Config.load(root: dir, test_command: "rake test", jobs: 1)
+      runner = Rbymtnts::Runner.new(config: config, root: dir, command_runner: stub, jsonl: jsonl_writer)
+
+      original_cleanup = runner.method(:cleanup_workspaces)
+      runner.define_singleton_method(:cleanup_workspaces) do |workspaces|
+        original_cleanup.call(workspaces)
+        @signal_mutex.synchronize { @interrupted_signal = "INT" }
+      end
+
+      assert_raises(Rbymtnts::InterruptedError) { runner.run }
+
+      records = io.string.lines.map { |line| JSON.parse(line) }
+      assert_equal %w[header mutation mutation], records.map { |rec| rec["type"] }
+    end
+  end
+
   private
 
   def create_sample_file(dir)
@@ -2213,7 +2457,8 @@ class TestRunner < Minitest::Test
 
   def with_singleton_override(klass, method_name, wrapper)
     original = klass.method(method_name)
-    klass.singleton_class.send(:remove_method, method_name)
+    owned = klass.singleton_class.method_defined?(method_name, false)
+    klass.singleton_class.send(:remove_method, method_name) if owned
     klass.define_singleton_method(method_name) do |*args, **kwargs, &block|
       wrapper.call(original, *args, **kwargs, &block)
     end
@@ -2221,7 +2466,7 @@ class TestRunner < Minitest::Test
   ensure
     if original
       klass.singleton_class.send(:remove_method, method_name) if klass.singleton_class.method_defined?(method_name, false)
-      klass.define_singleton_method(method_name, original)
+      klass.define_singleton_method(method_name, original) if owned
     end
   end
 end

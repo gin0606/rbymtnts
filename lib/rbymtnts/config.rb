@@ -12,7 +12,7 @@ module Rbymtnts
     ALLOWED_KEYS = %w[test_command paths exclude jobs timeout copy_exclude enabled_mutators disabled_mutators ignore].freeze
 
     attr_reader :test_command, :paths, :exclude, :jobs, :timeout, :copy_exclude, :enabled_mutators, :disabled_mutators,
-      :ignore, :list, :base, :uncommitted, :format, :include_output
+      :ignore, :list, :base, :uncommitted, :format, :include_output, :output_jsonl
 
     def self.default_paths(root)
       %w[lib app].filter_map do |dir|
@@ -31,7 +31,8 @@ module Rbymtnts
       base: nil,
       uncommitted: false,
       format: DEFAULT_FORMAT,
-      include_output: false
+      include_output: false,
+      output_jsonl: nil
     )
       data = load_yaml(root: root, config_path: config_path)
 
@@ -64,7 +65,8 @@ module Rbymtnts
         base: base,
         uncommitted: uncommitted,
         format: format,
-        include_output: include_output
+        include_output: include_output,
+        output_jsonl: output_jsonl
       )
     end
 
@@ -84,6 +86,25 @@ module Rbymtnts
       end
 
       value.dup.freeze
+    end
+
+    def self.validate_output_jsonl(value)
+      return nil if value.nil?
+
+      unless value.is_a?(String) && !value.strip.empty?
+        raise ConfigError, "output_jsonl must be a non-empty string"
+      end
+
+      value.dup.freeze
+    end
+
+    def self.validate_option_combinations(base:, uncommitted:, list:, output_jsonl:)
+      if !base.nil? && uncommitted
+        raise ConfigError, "Cannot specify both --base and --uncommitted"
+      end
+      if list && !output_jsonl.nil?
+        raise ConfigError, "Cannot specify both --list and --output-jsonl"
+      end
     end
 
     def self.validate_test_command(value, list:)
@@ -226,18 +247,24 @@ module Rbymtnts
       base: nil,
       uncommitted: false,
       format: DEFAULT_FORMAT,
-      include_output: false
+      include_output: false,
+      output_jsonl: nil
     )
       @list = self.class.validate_boolean(list, "list")
       @uncommitted = self.class.validate_boolean(uncommitted, "uncommitted")
       @include_output = self.class.validate_boolean(include_output, "include_output")
 
       validated_base = self.class.validate_base(base)
-      if !validated_base.nil? && @uncommitted
-        raise ConfigError, "Cannot specify both --base and --uncommitted"
-      end
+      validated_output_jsonl = self.class.validate_output_jsonl(output_jsonl)
+      self.class.validate_option_combinations(
+        base: validated_base,
+        uncommitted: @uncommitted,
+        list: @list,
+        output_jsonl: validated_output_jsonl
+      )
 
       @base = validated_base
+      @output_jsonl = validated_output_jsonl
       @format = self.class.validate_format(format)
       @test_command = self.class.validate_test_command(test_command, list: list)
       @paths = self.class.validate_string_array(paths, "paths")

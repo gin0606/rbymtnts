@@ -12,12 +12,13 @@ module Rbymtnts
     end
     private_constant :CloneAborted
 
-    def initialize(config:, root: Dir.pwd, generator: nil, command_runner: CommandRunner.new, progress: nil)
+    def initialize(config:, root: Dir.pwd, generator: nil, command_runner: CommandRunner.new, progress: nil, jsonl: nil)
       @config = config
       @root = File.expand_path(root)
       @generator = generator || Generator.for_mutators(config.generator_mutators)
       @command_runner = command_runner
       @progress = progress
+      @jsonl = jsonl
       @signal_mutex = Mutex.new
       @interrupted_signal = nil #: String?
       @pending_signal = nil #: String?
@@ -32,54 +33,77 @@ module Rbymtnts
       test_command = @config.test_command
       raise ConfigError, "test_command is required" if test_command.nil?
 
-      with_signal_handling do
-        sources, mutations, ignored_count = discover_mutations
-        check_cancelled!
-        file_digests = build_file_digests(sources)
-        if mutations.empty?
-          return RunResult.new(
-            results: [],
-            ignored_count: ignored_count,
-            baseline_duration: nil,
-            timeout: @config.timeout,
-            file_digests: file_digests
-          )
-        end
-
-        worker_count = [@config.jobs, mutations.size].min
-        workspaces = [] #: Array[Workspace]
-        begin
-          workspaces = prepare_workspaces(worker_count)
-
-          @progress&.baseline_started
-          baseline_duration = run_baselines(test_command, workspaces)
+      with_jsonl_writer do |jsonl|
+        with_signal_handling do
+          sources, mutations, ignored_count = discover_mutations
           check_cancelled!
+          file_digests = build_file_digests(sources)
+          jsonl&.write_header(file_digests: file_digests)
 
-          effective_timeout = compute_timeout(baseline_duration)
-          @progress&.baseline_finished(
-            duration: baseline_duration,
-            timeout: effective_timeout,
-            total_mutations: mutations.size,
-            workers: worker_count
-          )
+          run_result = if mutations.empty?
+            RunResult.new(
+              results: [],
+              ignored_count: ignored_count,
+              baseline_duration: nil,
+              timeout: @config.timeout,
+              file_digests: file_digests
+            )
+          else
+            run_with_workspaces(test_command, sources, mutations, ignored_count, file_digests, jsonl)
+          end
 
-          results = execute_mutations(mutations, sources, test_command, workspaces, effective_timeout)
           check_cancelled!
-
-          RunResult.new(
-            results: results,
-            ignored_count: ignored_count,
-            baseline_duration: baseline_duration,
-            timeout: effective_timeout,
-            file_digests: file_digests
-          )
-        ensure
-          cleanup_workspaces(workspaces)
+          jsonl&.write_summary(run_result)
+          run_result
         end
       end
     end
 
     private
+
+    def with_jsonl_writer
+      return yield(@jsonl) if @jsonl
+
+      output_jsonl = @config.output_jsonl
+      return yield(nil) if output_jsonl.nil?
+
+      Reporter::Jsonl.open(File.expand_path(output_jsonl, @root)) do |writer|
+        yield(writer)
+      end
+    end
+
+    def run_with_workspaces(test_command, sources, mutations, ignored_count, file_digests, jsonl)
+      worker_count = [@config.jobs, mutations.size].min
+      workspaces = [] #: Array[Workspace]
+      begin
+        workspaces = prepare_workspaces(worker_count)
+
+        @progress&.baseline_started
+        baseline_duration = run_baselines(test_command, workspaces)
+        check_cancelled!
+
+        effective_timeout = compute_timeout(baseline_duration)
+        @progress&.baseline_finished(
+          duration: baseline_duration,
+          timeout: effective_timeout,
+          total_mutations: mutations.size,
+          workers: worker_count
+        )
+
+        results = execute_mutations(mutations, sources, test_command, workspaces, effective_timeout, jsonl)
+        check_cancelled!
+
+        RunResult.new(
+          results: results,
+          ignored_count: ignored_count,
+          baseline_duration: baseline_duration,
+          timeout: effective_timeout,
+          file_digests: file_digests
+        )
+      ensure
+        cleanup_workspaces(workspaces)
+      end
+    end
 
     def discover_mutations
       diff = collect_git_diff
@@ -382,26 +406,27 @@ module Rbymtnts
       env
     end
 
-    def execute_mutations(mutations, sources, test_command, workspaces, timeout)
+    def execute_mutations(mutations, sources, test_command, workspaces, timeout, jsonl = nil)
       if workspaces.size == 1 # rbymtnts:disable conditional, numeric_literal -- false branch equivalent: single-worker fast path matches execute_parallel
-        execute_sequential(mutations, sources, test_command, workspaces[0], timeout)
+        execute_sequential(mutations, sources, test_command, workspaces[0], timeout, jsonl)
       else
-        execute_parallel(mutations, sources, test_command, workspaces, timeout)
+        execute_parallel(mutations, sources, test_command, workspaces, timeout, jsonl)
       end
     end
 
-    def execute_sequential(mutations, sources, test_command, workspace, timeout)
+    def execute_sequential(mutations, sources, test_command, workspace, timeout, jsonl = nil)
       env = worker_env(1)
       total = mutations.size
       mutations.each_with_index.map do |mutation, index|
         check_cancelled!
         result = run_mutation(mutation, sources.fetch(mutation.file_path), test_command, workspace, timeout, env)
+        jsonl&.write_mutation(result)
         @progress&.mutation_finished(completed: index + 1, total: total, result: result)
         result
       end
     end
 
-    def execute_parallel(mutations, sources, test_command, workspaces, timeout)
+    def execute_parallel(mutations, sources, test_command, workspaces, timeout, jsonl = nil)
       queue = Thread::Queue.new #: Thread::Queue[[Integer, Mutation]]
       mutations.each_with_index { |mutation, index| queue << [index, mutation] }
       queue.close
@@ -427,6 +452,7 @@ module Rbymtnts
 
                 index, mutation = item
                 result = run_mutation(mutation, sources.fetch(mutation.file_path), test_command, workspace, timeout, env)
+                jsonl&.write_mutation(result)
                 state_mutex.synchronize do
                   results[index] = result
                   completed += 1

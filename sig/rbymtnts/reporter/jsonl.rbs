@@ -1,0 +1,26 @@
+module Rbymtnts
+  module Reporter
+    class Jsonl
+      SCHEMA_VERSION: Integer
+
+      interface _Output
+        def write: (*_ToS) -> Integer
+        def flush: () -> untyped
+      end
+
+      @io: _Output
+      @mutex: Thread::Mutex
+
+      def self.open: [T] (String path) { (Jsonl writer) -> T } -> T
+
+      def initialize: (_Output io) -> void
+      def write_header: (file_digests: Hash[String, String]) -> void
+      def write_mutation: (MutationResult result) -> void
+      def write_summary: (RunResult run_result) -> void
+
+      private
+
+      def write_record: (Hash[String, untyped] payload) -> void
+    end
+  end
+end

@@ -21,6 +21,7 @@ module Rbymtnts
       attr_reader timeout: Float?
       attr_reader format: String?
       attr_reader include_output: bool
+      attr_reader output_jsonl: String?
       attr_reader list: bool
       attr_reader base: String?
       attr_reader uncommitted: bool
@@ -34,6 +35,7 @@ module Rbymtnts
         timeout: Float?,
         format: String?,
         include_output: bool,
+        output_jsonl: String?,
         list: bool,
         base: String?,
         uncommitted: bool,

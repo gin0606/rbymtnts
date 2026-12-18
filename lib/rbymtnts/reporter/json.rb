@@ -5,38 +5,22 @@ require "json"
 module Rbymtnts
   module Reporter
     class Json
-      def format(run_result)
-        summary = run_result.summary
-        payload = {
-          "rbymtnts_version" => Rbymtnts::VERSION,
-          "summary" => {
-            "total" => summary.total,
-            "killed" => summary.killed,
-            "survived" => summary.survived,
-            "timeout" => summary.timeout,
-            "ignored" => summary.ignored,
-            "score" => summary.score
-          },
-          "baseline_duration" => run_result.baseline_duration,
-          "timeout_seconds" => run_result.timeout,
-          "file_digests" => run_result.file_digests.transform_keys { |path| Mutation.utf8_display(path) },
-          "mutations" => run_result.results.map { |result| serialize_result(result) }
+      def self.serialize_summary(summary)
+        {
+          "total" => summary.total,
+          "killed" => summary.killed,
+          "survived" => summary.survived,
+          "timeout" => summary.timeout,
+          "ignored" => summary.ignored,
+          "score" => summary.score
         }
-        "#{JSON.pretty_generate(payload)}\n"
       end
 
-      def format_list(mutations, ignored_count: 0)
-        payload = {
-          "total" => mutations.size,
-          "ignored" => ignored_count,
-          "mutations" => mutations.map { |mutation| serialize_mutation(mutation) }
-        }
-        "#{JSON.pretty_generate(payload)}\n"
+      def self.serialize_file_digests(file_digests)
+        file_digests.transform_keys { |path| Mutation.utf8_display(path) }
       end
 
-      private
-
-      def serialize_result(result)
+      def self.serialize_result(result)
         data = serialize_mutation(result.mutation).merge(
           "status" => result.status.to_s,
           "duration" => result.duration,
@@ -48,7 +32,7 @@ module Rbymtnts
         data
       end
 
-      def serialize_mutation(mutation)
+      def self.serialize_mutation(mutation)
         {
           "id" => mutation.id,
           "file_path" => Mutation.utf8_display(mutation.file_path),
@@ -61,6 +45,27 @@ module Rbymtnts
           "before_lines" => mutation.before_lines,
           "after_lines" => mutation.after_lines
         }
+      end
+
+      def format(run_result)
+        payload = {
+          "rbymtnts_version" => Rbymtnts::VERSION,
+          "summary" => self.class.serialize_summary(run_result.summary),
+          "baseline_duration" => run_result.baseline_duration,
+          "timeout_seconds" => run_result.timeout,
+          "file_digests" => self.class.serialize_file_digests(run_result.file_digests),
+          "mutations" => run_result.results.map { |result| self.class.serialize_result(result) }
+        }
+        "#{JSON.pretty_generate(payload)}\n"
+      end
+
+      def format_list(mutations, ignored_count: 0)
+        payload = {
+          "total" => mutations.size,
+          "ignored" => ignored_count,
+          "mutations" => mutations.map { |mutation| self.class.serialize_mutation(mutation) }
+        }
+        "#{JSON.pretty_generate(payload)}\n"
       end
     end
   end

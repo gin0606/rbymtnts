@@ -18,11 +18,18 @@ module Rbymtnts
       def interrupted: (String signal_name) -> void
     end
 
+    interface _JsonlWriter
+      def write_header: (file_digests: Hash[String, String]) -> void
+      def write_mutation: (MutationResult result) -> void
+      def write_summary: (RunResult run_result) -> void
+    end
+
     @config: Config
     @root: String
     @generator: Generator
     @command_runner: _CommandRunner
     @progress: _Progress?
+    @jsonl: _JsonlWriter?
     @signal_mutex: Thread::Mutex
     @interrupted_signal: String?
     @pending_signal: String?
@@ -32,7 +39,8 @@ module Rbymtnts
       ?root: String,
       ?generator: Generator?,
       ?command_runner: _CommandRunner,
-      ?progress: _Progress?
+      ?progress: _Progress?,
+      ?jsonl: _JsonlWriter?
     ) -> void
 
     def list: () -> ListResult
@@ -40,6 +48,15 @@ module Rbymtnts
 
     private
 
+    def with_jsonl_writer: [T] () { (_JsonlWriter?) -> T } -> T
+    def run_with_workspaces: (
+      String test_command,
+      Hash[String, String] sources,
+      Array[Mutation] mutations,
+      Integer ignored_count,
+      Hash[String, String] file_digests,
+      _JsonlWriter? jsonl
+    ) -> RunResult
     def discover_mutations: () -> [Hash[String, String], Array[Mutation], Integer]
     def collect_git_diff: () -> GitDiff::Changes?
     def build_file_digests: (Hash[String, String] sources) -> Hash[String, String]
@@ -58,21 +75,24 @@ module Rbymtnts
       Hash[String, String] sources,
       String test_command,
       Array[Workspace] workspaces,
-      Float timeout
+      Float timeout,
+      ?_JsonlWriter? jsonl
     ) -> Array[MutationResult]
     def execute_sequential: (
       Array[Mutation] mutations,
       Hash[String, String] sources,
       String test_command,
       Workspace workspace,
-      Float timeout
+      Float timeout,
+      ?_JsonlWriter? jsonl
     ) -> Array[MutationResult]
     def execute_parallel: (
       Array[Mutation] mutations,
       Hash[String, String] sources,
       String test_command,
       Array[Workspace] workspaces,
-      Float timeout
+      Float timeout,
+      ?_JsonlWriter? jsonl
     ) -> Array[MutationResult]
     def cleanup_aborted_threads: (Array[Thread] threads, ?queue: Thread::Queue[[Integer, Mutation]]?) -> void
     def run_mutation: (

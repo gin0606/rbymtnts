@@ -18,7 +18,8 @@ class TestCLI < Minitest::Test
             -j, --jobs N                     Number of parallel workers (default: 1)
                 --timeout SECONDS            Timeout in seconds per mutant
                 --format FORMAT              Output format: text or json (default: text)
-                --include-output             Include truncated stdout/stderr excerpts in JSON output
+                --include-output             Include truncated stdout/stderr excerpts in JSON/JSONL output
+                --output-jsonl PATH          Write streaming JSONL mutation results to PATH
                 --base REF                   Mutate only lines changed since merge-base with REF (including uncommitted and untracked)
                 --uncommitted                Mutate only uncommitted changes (staged, unstaged, untracked)
                 --list                       List generated mutations without running tests
@@ -349,6 +350,33 @@ class TestCLI < Minitest::Test
       assert_equal 2, Rbymtnts::CLI.run(["--format", "yaml", "--list"], stdout: out_fmt, stderr: err_fmt, root: dir)
       assert_equal "", out_fmt.string
       assert_match(/format must be one of text, json/, err_fmt.string)
+
+      # Mutually exclusive --list and --output-jsonl must fail before loading missing config
+      out_list_jsonl = StringIO.new
+      err_list_jsonl = StringIO.new
+      assert_equal 2, Rbymtnts::CLI.run(
+        ["--list", "--output-jsonl", "out.jsonl", "-c", "missing.yml"],
+        stdout: out_list_jsonl,
+        stderr: err_list_jsonl,
+        root: dir
+      )
+      assert_equal "", out_list_jsonl.string
+      assert_match(/Cannot specify both --list and --output-jsonl/, err_list_jsonl.string)
+      refute File.exist?(File.join(dir, "out.jsonl"))
+
+      # Empty or whitespace --output-jsonl fails with ConfigError
+      ["", "   "].each do |bad_jsonl|
+        out_bad = StringIO.new
+        err_bad = StringIO.new
+        assert_equal 2, Rbymtnts::CLI.run(
+          ["--test-command", "ruby -e true", "--output-jsonl", bad_jsonl],
+          stdout: out_bad,
+          stderr: err_bad,
+          root: dir
+        )
+        assert_equal "", out_bad.string
+        assert_match(/output_jsonl must be a non-empty string/, err_bad.string)
+      end
     end
   end
 
@@ -592,6 +620,320 @@ class TestCLI < Minitest::Test
       zero_to_parsed = JSON.parse(out_zero_to.string)
       assert_nil zero_to_parsed["baseline_duration"]
       assert_in_delta 10.0, zero_to_parsed["timeout_seconds"], 0.001
+    end
+  end
+
+  def test_output_jsonl_sequential_and_parallel_with_text_json_and_include_output
+    Dir.mktmpdir do |dir|
+      sample_source = <<~RUBY
+        class Sample
+          def self.alpha
+            true
+          end
+
+          def self.beta
+            true
+          end
+
+          def self.untested
+            true
+          end
+        end
+      RUBY
+      write_file(dir, "lib/sample.rb", sample_source)
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        disabled_mutators:
+          - method_body
+      YAML
+      write_file(dir, "check.rb", <<~'RUBY')
+        require_relative "lib/sample"
+
+        unless Sample.alpha
+          $stdout.write("ALPHA_LINE1\nALPHA_LINE2")
+          $stderr.write("ALPHA_ERR1\nALPHA_ERR2")
+          exit 5
+        end
+
+        unless Sample.beta
+          $stdout.write("BETA_OUT")
+          $stderr.write("BETA_ERR")
+          Process.kill("KILL", Process.pid)
+        end
+
+        $stdout.write("OK_OUT")
+        $stderr.write("OK_ERR")
+        exit 0
+      RUBY
+      test_cmd = "#{RbConfig.ruby} --disable-gems check.rb"
+      expected_digests = {"lib/sample.rb" => Digest::SHA256.hexdigest(sample_source)}
+
+      # Sequential (-j 1) with default text stdout + --output-jsonl (no --include-output)
+      seq_path = File.join(dir, "seq.jsonl")
+      out_seq = StringIO.new
+      err_seq = StringIO.new
+      code_seq = Rbymtnts::CLI.run(
+        ["--test-command", test_cmd, "-j", "1", "--timeout", "10", "--output-jsonl", "seq.jsonl"],
+        stdout: out_seq,
+        stderr: err_seq,
+        root: dir
+      )
+      assert_equal 1, code_seq, "stderr: #{err_seq.string}"
+      assert_includes out_seq.string, "Summary: total=3 killed=2 survived=1 timeout=0 ignored=3 score=66.67%"
+
+      seq_raw = File.binread(seq_path)
+      assert seq_raw.end_with?("\n")
+      seq_records = seq_raw.lines.map { |line| JSON.parse(line) }
+      assert_equal 5, seq_records.size
+      assert_equal(
+        {
+          "type" => "header",
+          "schema_version" => 1,
+          "rbymtnts_version" => Rbymtnts::VERSION,
+          "file_digests" => expected_digests
+        },
+        seq_records.first
+      )
+
+      seq_mutations = seq_records[1...-1]
+      assert_equal 3, seq_mutations.size
+      seq_mutations.each do |entry|
+        assert_equal "mutation", entry["type"]
+        assert_match(/\A[0-9a-f]{64}\z/, entry["id"])
+        assert_equal "lib/sample.rb", entry["file_path"]
+        assert_equal "boolean", entry["mutator"]
+        assert_kind_of Float, entry["duration"]
+        refute entry.key?("stdout_excerpt")
+        refute entry.key?("stderr_excerpt")
+      end
+      seq_by_scope = seq_mutations.each_with_object({}) { |m, h| h[m["method_scope"]] = m }
+      assert_equal ["killed", 5, nil], seq_by_scope.fetch("Sample.alpha").values_at("status", "exit_status", "termsig")
+      assert_equal ["killed", nil, Signal.list["KILL"]], seq_by_scope.fetch("Sample.beta").values_at("status", "exit_status", "termsig")
+      assert_equal ["survived", 0, nil], seq_by_scope.fetch("Sample.untested").values_at("status", "exit_status", "termsig")
+
+      seq_summary = seq_records.last
+      assert_equal "summary", seq_summary["type"]
+      assert_equal 3, seq_summary["total"]
+      assert_equal 2, seq_summary["killed"]
+      assert_equal 1, seq_summary["survived"]
+      assert_equal 0, seq_summary["timeout"]
+      assert_equal 3, seq_summary["ignored"]
+      assert_equal 66.67, seq_summary["score"]
+      assert_kind_of Float, seq_summary["baseline_duration"]
+      assert_in_delta 10.0, seq_summary["timeout_seconds"], 0.001
+
+      # Parallel (-j 2) with --format json + --include-output + --output-jsonl
+      par_path = File.join(dir, "par.jsonl")
+      out_par = StringIO.new
+      err_par = StringIO.new
+      code_par = Rbymtnts::CLI.run(
+        ["--test-command", test_cmd, "-j", "2", "--timeout", "10", "--format", "json", "--include-output", "--output-jsonl", par_path],
+        stdout: out_par,
+        stderr: err_par,
+        root: dir
+      )
+      assert_equal 1, code_par, "stderr: #{err_par.string}"
+      json_report = JSON.parse(out_par.string)
+
+      par_raw = File.binread(par_path)
+      assert par_raw.end_with?("\n")
+      par_records = par_raw.lines.map { |line| JSON.parse(line) }
+      assert_equal 5, par_records.size
+      assert_equal(
+        {
+          "type" => "header",
+          "schema_version" => 1,
+          "rbymtnts_version" => json_report["rbymtnts_version"],
+          "file_digests" => json_report["file_digests"]
+        },
+        par_records.first
+      )
+
+      par_mutations = par_records[1...-1]
+      assert_equal json_report["mutations"].size, par_mutations.size
+      par_by_id = par_mutations.each_with_object({}) { |m, h| h[m["id"]] = m }
+      json_by_id = json_report["mutations"].each_with_object({}) { |m, h| h[m["id"]] = m }
+      assert_equal json_by_id.keys.sort, par_by_id.keys.sort
+      json_by_id.each do |id, expected_mutation|
+        assert_equal({"type" => "mutation"}.merge(expected_mutation), par_by_id.fetch(id))
+      end
+      par_by_scope = par_mutations.each_with_object({}) { |m, h| h[m["method_scope"]] = m }
+      assert_equal "ALPHA_LINE1\nALPHA_LINE2", par_by_scope.fetch("Sample.alpha")["stdout_excerpt"]
+      assert_equal "ALPHA_ERR1\nALPHA_ERR2", par_by_scope.fetch("Sample.alpha")["stderr_excerpt"]
+
+      par_summary = par_records.last
+      assert_equal(
+        {"type" => "summary"}
+          .merge(json_report["summary"])
+          .merge(
+            "baseline_duration" => json_report["baseline_duration"],
+            "timeout_seconds" => json_report["timeout_seconds"]
+          ),
+        par_summary
+      )
+
+      # --format text + --include-output + --output-jsonl includes excerpts in JSONL while keeping text stdout
+      text_inc_path = File.join(dir, "text_inc.jsonl")
+      out_text_inc = StringIO.new
+      err_text_inc = StringIO.new
+      code_text_inc = Rbymtnts::CLI.run(
+        ["--test-command", test_cmd, "-j", "1", "--timeout", "10", "--include-output", "--output-jsonl", text_inc_path],
+        stdout: out_text_inc,
+        stderr: err_text_inc,
+        root: dir
+      )
+      assert_equal 1, code_text_inc, "stderr: #{err_text_inc.string}"
+      assert_includes out_text_inc.string, "SURVIVED [boolean]"
+      text_inc_mutations = File.binread(text_inc_path).lines.map { |l| JSON.parse(l) }.select { |r| r["type"] == "mutation" }
+      assert_equal 3, text_inc_mutations.size
+      text_inc_mutations.each do |entry|
+        assert entry.key?("stdout_excerpt")
+        assert entry.key?("stderr_excerpt")
+      end
+    end
+  end
+
+  def test_output_jsonl_overwrite_empty_baseline_error_unwritable_and_list_rejection
+    Dir.mktmpdir do |dir|
+      flag_source = "def flag\n  true\nend\n"
+      noop_source = "def noop\n  nil\nend\n"
+      write_file(dir, "lib/flag.rb", flag_source)
+      write_file(dir, "lib/noop.rb", noop_source)
+      write_file(dir, "test_flag.rb", <<~RUBY)
+        require_relative "lib/flag"
+        exit(flag == true ? 0 : 1)
+      RUBY
+      test_cmd = "#{RbConfig.ruby} --disable-gems test_flag.rb"
+
+      # 1. Existing file is overwritten ("wb") with no trailing leftover bytes
+      overwrite_path = File.join(dir, "existing.jsonl")
+      File.write(overwrite_path, "stale garbage line\n" * 100)
+      out_ow = StringIO.new
+      err_ow = StringIO.new
+      code_ow = Rbymtnts::CLI.run(
+        ["--test-command", test_cmd, "--output-jsonl", overwrite_path, "lib/flag.rb"],
+        stdout: out_ow,
+        stderr: err_ow,
+        root: dir
+      )
+      assert_equal 0, code_ow, "stderr: #{err_ow.string}"
+      ow_records = File.binread(overwrite_path).lines.map { |l| JSON.parse(l) }
+      assert_equal %w[header mutation mutation summary], ow_records.map { |r| r["type"] }
+
+      # 2. mutations.empty? writes header + summary (both default timeout=nil and explicit timeout)
+      empty_path = File.join(dir, "empty.jsonl")
+      out_empty = StringIO.new
+      err_empty = StringIO.new
+      code_empty = Rbymtnts::CLI.run(
+        ["--test-command", test_cmd, "--output-jsonl", empty_path, "lib/noop.rb"],
+        stdout: out_empty,
+        stderr: err_empty,
+        root: dir
+      )
+      assert_equal 0, code_empty, "stderr: #{err_empty.string}"
+      empty_records = File.binread(empty_path).lines.map { |l| JSON.parse(l) }
+      assert_equal 2, empty_records.size
+      assert_equal(
+        {
+          "type" => "header",
+          "schema_version" => 1,
+          "rbymtnts_version" => Rbymtnts::VERSION,
+          "file_digests" => {"lib/noop.rb" => Digest::SHA256.hexdigest(noop_source)}
+        },
+        empty_records[0]
+      )
+      assert_equal(
+        {
+          "type" => "summary",
+          "total" => 0,
+          "killed" => 0,
+          "survived" => 0,
+          "timeout" => 0,
+          "ignored" => 0,
+          "score" => 100.0,
+          "baseline_duration" => nil,
+          "timeout_seconds" => nil
+        },
+        empty_records[1]
+      )
+
+      empty_to_path = File.join(dir, "empty_timeout.jsonl")
+      out_empty_to = StringIO.new
+      err_empty_to = StringIO.new
+      code_empty_to = Rbymtnts::CLI.run(
+        ["--test-command", test_cmd, "--timeout", "10", "--output-jsonl", empty_to_path, "lib/noop.rb"],
+        stdout: out_empty_to,
+        stderr: err_empty_to,
+        root: dir
+      )
+      assert_equal 0, code_empty_to, "stderr: #{err_empty_to.string}"
+      empty_to_records = File.binread(empty_to_path).lines.map { |l| JSON.parse(l) }
+      assert_equal %w[header summary], empty_to_records.map { |r| r["type"] }
+      assert_nil empty_to_records[1]["baseline_duration"]
+      assert_in_delta 10.0, empty_to_records[1]["timeout_seconds"], 0.001
+
+      # 3. BaselineError writes header only (no mutation, no summary)
+      baseline_path = File.join(dir, "baseline.jsonl")
+      out_base = StringIO.new
+      err_base = StringIO.new
+      code_base = Rbymtnts::CLI.run(
+        ["--test-command", "#{RbConfig.ruby} --disable-gems -e 'exit 1'", "--output-jsonl", baseline_path, "lib/flag.rb"],
+        stdout: out_base,
+        stderr: err_base,
+        root: dir
+      )
+      assert_equal 2, code_base
+      assert_equal "", out_base.string
+      assert_match(/Baseline test command failed/, err_base.string)
+      base_records = File.binread(baseline_path).lines.map { |l| JSON.parse(l) }
+      assert_equal 1, base_records.size
+      assert_equal(
+        {
+          "type" => "header",
+          "schema_version" => 1,
+          "rbymtnts_version" => Rbymtnts::VERSION,
+          "file_digests" => {"lib/flag.rb" => Digest::SHA256.hexdigest(flag_source)}
+        },
+        base_records[0]
+      )
+
+      # 4. Unwritable paths fail before running test_command
+      marker = File.join(dir, "ran.marker")
+      marker_cmd = "#{RbConfig.ruby} --disable-gems -e 'File.write(#{marker.inspect}, \"ran\")'"
+      missing_parent_path = File.join(dir, "no_such_dir", "out.jsonl")
+      existing_dir_path = File.join(dir, "dir_as_output")
+      FileUtils.mkdir_p(existing_dir_path)
+
+      [missing_parent_path, existing_dir_path].each do |unwritable_path|
+        out_uw = StringIO.new
+        err_uw = StringIO.new
+        code_uw = Rbymtnts::CLI.run(
+          ["--test-command", marker_cmd, "--output-jsonl", unwritable_path, "lib/flag.rb"],
+          stdout: out_uw,
+          stderr: err_uw,
+          root: dir
+        )
+        assert_equal 2, code_uw, "Expected exit 2 for unwritable path #{unwritable_path}"
+        assert_equal "", out_uw.string
+        assert_match(/Error:/, err_uw.string)
+        refute File.exist?(marker), "test_command must not run when --output-jsonl path is unwritable"
+      end
+
+      # 5. --list with --output-jsonl fails with ConfigError without clobbering existing file or running tests
+      preserved_path = File.join(dir, "preserved.jsonl")
+      File.write(preserved_path, "keep me\n")
+      out_list = StringIO.new
+      err_list = StringIO.new
+      code_list = Rbymtnts::CLI.run(
+        ["--list", "--test-command", marker_cmd, "--output-jsonl", preserved_path, "lib/flag.rb"],
+        stdout: out_list,
+        stderr: err_list,
+        root: dir
+      )
+      assert_equal 2, code_list
+      assert_equal "", out_list.string
+      assert_match(/Cannot specify both --list and --output-jsonl/, err_list.string)
+      assert_equal "keep me\n", File.read(preserved_path)
+      refute File.exist?(marker)
     end
   end
 

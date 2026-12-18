@@ -75,6 +75,9 @@ bundle exec rbymtnts --format json
 bundle exec rbymtnts --include-output --format json
 bundle exec rbymtnts --list --format json
 
+# Stream each completed mutation result to a JSONL file (can be combined with --format text or json)
+bundle exec rbymtnts --output-jsonl results.jsonl
+
 # Run with 4 parallel workers and a custom timeout
 bundle exec rbymtnts -j 4 --timeout 15
 ```
@@ -97,7 +100,8 @@ Positional `[PATH ...]` arguments accept files, directories (searched recursivel
 | `-j, --jobs N` | `1` | Number of parallel workers (integer `>= 1`). Overrides `jobs` in config. |
 | `--timeout SECONDS` | auto | Timeout in seconds per test command invocation (positive number; also applied to baseline runs when explicitly set). Overrides `timeout` in config. Defaults to `max(baseline_duration * 5.0, 30.0)`. |
 | `--format FORMAT` | `text` | Output format: `text` or `json`. |
-| `--include-output` | `false` | Include truncated `stdout_excerpt` and `stderr_excerpt` (up to 4,096 bytes each) per mutation in `--format json` output. |
+| `--include-output` | `false` | Include truncated `stdout_excerpt` and `stderr_excerpt` (up to 4,096 bytes each) per mutation in `--format json` and `--output-jsonl` output. |
+| `--output-jsonl PATH` | — | Stream per-mutation results as JSON Lines (`.jsonl`) to `PATH`, overwriting any existing file. Independent of `--format text\|json`; cannot be combined with `--list`. |
 | `--base REF` | — | Mutate only lines changed since `merge-base` with `REF` (including staged, unstaged, and untracked files). Cannot be combined with `--uncommitted`. |
 | `--uncommitted` | `false` | Mutate only uncommitted changes (staged, unstaged, and untracked files). Cannot be combined with `--base`. |
 | `--list` | `false` | List generated mutations without running tests. |
@@ -112,7 +116,7 @@ Positional `[PATH ...]` arguments accept files, directories (searched recursivel
 | `1` | One or more mutations survived. |
 | `2` | Execution error (invalid CLI arguments or configuration, missing `test_command`, invalid comment directive, baseline test failure or timeout, or Git error). |
 
-On `SIGINT` or `SIGTERM`, `rbymtnts` terminates active worker process groups, removes temporary workspaces, and exits with `128 + signal_number` (e.g. `130` for `SIGINT`, `143` for `SIGTERM`).
+On `SIGINT` or `SIGTERM`, `rbymtnts` terminates active worker process groups, removes temporary workspaces, and exits with `128 + signal_number` (e.g. `130` for `SIGINT`, `143` for `SIGTERM`). When `--output-jsonl PATH` is enabled, any mutation results that completed before interruption remain intact in `PATH` (without a `summary` line).
 
 ### Score & Timeouts
 
@@ -147,6 +151,20 @@ Counting timeouts as detected does not shorten wait time when a mutation loops u
 Recording `exit_status`, `termsig`, and `--include-output` excerpts does not change `killed` / `survived` / `timeout` classification, mutation score, or CLI exit codes.
 
 `--list --format json` writes `{ "total", "ignored", "mutations" }` where each entry contains only the definition fields (no execution or output fields).
+
+### Streaming JSONL Output
+
+`--output-jsonl PATH` streams mutation results to `PATH` as newline-delimited JSON (one compact JSON object per line), independently of `--format text` or `--format json` on `stdout`.
+
+- `PATH` is opened in binary overwrite mode (`"wb"`) at execution start; if `PATH` cannot be opened for writing, `rbymtnts` fails with exit code `2` before running tests.
+- Combining `--output-jsonl` with `--list` is rejected with exit code `2`.
+- Record types written to `PATH` (each written under a mutex and flushed immediately):
+  - `header` (written once after target discovery): `{ "type": "header", "schema_version": 1, "rbymtnts_version": "...", "file_digests": { ... } }`
+  - `mutation` (written once per completed mutation, in completion order under `-j 2+`): `{ "type": "mutation", ... }` containing the same definition fields (`id`, `file_path`, `start_line`, `end_line`, `mutator`, `method_scope`, `original`, `replacement`, `before_lines`, `after_lines`), execution fields (`status`, `duration`, `exit_status`, `termsig`), and optional `--include-output` fields (`stdout_excerpt`, `stderr_excerpt`) as `--format json` entries
+  - `summary` (written once on normal completion, including when 0 active mutations are generated): `{ "type": "summary", "total": ..., "killed": ..., "survived": ..., "timeout": ..., "ignored": ..., "score": ..., "baseline_duration": ..., "timeout_seconds": ... }`
+- On baseline failure (`BaselineError`), `PATH` contains only the `header` line (no `summary`).
+- On `SIGINT` or `SIGTERM`, `PATH` retains any `header` and completed `mutation` lines written before interruption (0 bytes if interrupted during target discovery before `header` is written), without a `summary` or truncated JSON lines.
+- `IOError` or `SystemCallError` while writing to `PATH` fails the run with exit code `2` instead of being silently ignored.
 
 ## Configuration (`.rbymtnts.yml`)
 

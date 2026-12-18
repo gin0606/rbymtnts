@@ -1,13 +1,13 @@
 module Rbymtnts
   module Reporter
     class Json
+      def self.serialize_summary: (Summary summary) -> Hash[String, untyped]
+      def self.serialize_file_digests: (Hash[String, String] file_digests) -> Hash[String, String]
+      def self.serialize_result: (MutationResult result) -> Hash[String, untyped]
+      def self.serialize_mutation: (Mutation mutation) -> Hash[String, untyped]
+
       def format: (RunResult run_result) -> String
       def format_list: (Array[Mutation] mutations, ?ignored_count: Integer) -> String
-
-      private
-
-      def serialize_result: (MutationResult result) -> Hash[String, untyped]
-      def serialize_mutation: (Mutation mutation) -> Hash[String, untyped]
     end
   end
 end

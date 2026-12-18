@@ -9,16 +9,17 @@ module Rbymtnts
     EXIT_ERROR = 2
 
     class Options
-      attr_reader :config_path, :test_command, :jobs, :timeout, :format, :include_output, :list, :base, :uncommitted,
-        :paths, :early_output
+      attr_reader :config_path, :test_command, :jobs, :timeout, :format, :include_output, :output_jsonl, :list, :base,
+        :uncommitted, :paths, :early_output
 
-      def initialize(config_path:, test_command:, jobs:, timeout:, format:, include_output:, list:, base:, uncommitted:, paths:, early_output:)
+      def initialize(config_path:, test_command:, jobs:, timeout:, format:, include_output:, output_jsonl:, list:, base:, uncommitted:, paths:, early_output:)
         @config_path = config_path
         @test_command = test_command
         @jobs = jobs
         @timeout = timeout
         @format = format
         @include_output = include_output
+        @output_jsonl = output_jsonl
         @list = list
         @base = base
         @uncommitted = uncommitted
@@ -52,6 +53,7 @@ module Rbymtnts
         timeout: parsed.timeout,
         format: parsed.format || Config::DEFAULT_FORMAT,
         include_output: parsed.include_output,
+        output_jsonl: parsed.output_jsonl,
         paths: parsed.paths.empty? ? nil : parsed.paths, # rbymtnts:disable conditional -- false branch equivalent: Config.resolve_paths treats [] and nil identically
         list: parsed.list,
         base: parsed.base,
@@ -112,6 +114,7 @@ module Rbymtnts
       timeout = nil #: Float?
       raw_format = nil #: String?
       include_output = false
+      output_jsonl = nil #: String?
       list = false
       base = nil #: String?
       uncommitted = false
@@ -140,8 +143,12 @@ module Rbymtnts
           raw_format = value
         end
 
-        opts.on("--include-output", "Include truncated stdout/stderr excerpts in JSON output") do
+        opts.on("--include-output", "Include truncated stdout/stderr excerpts in JSON/JSONL output") do
           include_output = true
+        end
+
+        opts.on("--output-jsonl PATH", "Write streaming JSONL mutation results to PATH") do |path|
+          output_jsonl = path
         end
 
         opts.on("--base REF", "Mutate only lines changed since merge-base with REF (including uncommitted and untracked)") do |ref|
@@ -169,9 +176,12 @@ module Rbymtnts
       jobs = nil #: Integer?
       format = nil #: String?
       if early_output.nil?
-        if !base.nil? && uncommitted
-          raise ConfigError, "Cannot specify both --base and --uncommitted"
-        end
+        Config.validate_option_combinations(
+          base: base,
+          uncommitted: uncommitted,
+          list: list,
+          output_jsonl: output_jsonl
+        )
         jobs = parse_jobs(raw_jobs) unless raw_jobs.nil?
         format = Config.validate_format(raw_format) unless raw_format.nil?
       end
@@ -183,6 +193,7 @@ module Rbymtnts
         timeout: timeout,
         format: format,
         include_output: include_output,
+        output_jsonl: output_jsonl,
         list: list,
         base: base,
         uncommitted: uncommitted,
