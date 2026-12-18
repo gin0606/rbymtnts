@@ -18,6 +18,7 @@ module Rbymtnts
       StringLiteral::NAME => StringLiteral,
       StringInterpolation::NAME => StringInterpolation,
       Heredoc::NAME => Heredoc,
+      RegexpLiteral::NAME => RegexpLiteral,
       ArrayElementRemoval::NAME => ArrayElementRemoval,
       HashElementRemoval::NAME => HashElementRemoval,
       CollectionEmpty::NAME => CollectionEmpty,

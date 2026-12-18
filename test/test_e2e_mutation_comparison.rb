@@ -958,6 +958,7 @@ class TestE2EMutationComparison < Minitest::Test
           - numeric_boundary
           - string_interpolation
           - heredoc
+          - regexp
           - array_element_removal
           - hash_element_removal
           - collection_empty
@@ -2431,6 +2432,96 @@ class TestE2EMutationComparison < Minitest::Test
       )
       expected.each { |m| assert_equal "survived", success_report.status_for(m), "Unexpected status for #{m.label}" }
       assert_equal 1, success_report.cli_exit_status
+    end
+  end
+
+  def test_regexp_matches_manual_execution_for_checks_of_extra_characters_empty_input_and_case_and_of_matches_only
+    original_source = <<~'RUBY'
+      # frozen_string_literal: true
+
+      class Token
+        CODE = /\A[A-Z]+-\d*\z/
+
+        def self.valid?(text) = CODE.match?(text)
+
+        def self.version?(text) = /^v\d+(?:\.\d+)?$/i.match?(text)
+      end
+    RUBY
+
+    requires = <<~RUBY
+      require "token"
+    RUBY
+
+    # Checks text with an extra character before or after, without the repeated or optional part,
+    # and in another case, each of which the original rejects or accepts
+    detecting_check = requires + <<~RUBY
+      abort("code") unless Token.valid?("AB-12") && Token.valid?("AB-")
+      abort("code prefix") if Token.valid?("xAB-1")
+      abort("code suffix") if Token.valid?("AB-1x")
+      abort("code letters") if Token.valid?("-1")
+      abort("code case") if Token.valid?("ab-1")
+      abort("code empty") if Token.valid?("")
+      abort("version") unless Token.version?("v1.2") && Token.version?("v1") && Token.version?("V1")
+      abort("version prefix") if Token.version?("xv1")
+      abort("version suffix") if Token.version?("v1x")
+      abort("version digits") if Token.version?("v") || Token.version?("v1.")
+    RUBY
+
+    # Checks only text that matches, so no anchor, quantifier or flag going missing is noticed
+    match_check = requires + <<~RUBY
+      abort("code") unless Token.valid?("AB-12")
+      abort("version") unless Token.version?("v1.2")
+    RUBY
+
+    with_inline_project(
+      "lib/token.rb" => original_source,
+      "checks/detecting.rb" => detecting_check,
+      "checks/match.rb" => match_check
+    ) do |project_dir|
+      mut = lambda do |from, to, label|
+        assert_equal 1, original_source.scan(from).size, "Ambiguous fragment for #{label}"
+        expected_mutation(
+          file_path: "lib/token.rb",
+          mutator: "regexp",
+          expected_source: original_source.sub(from) { to },
+          label: label
+        )
+      end
+
+      expected = [
+        mut.call('/\A[A-Z]+-', "/[A-Z]+-", "\\A removed"),
+        mut.call("[A-Z]+-", "[A-Z]*-", "+ after a class swapped for *"),
+        mut.call('-\d*\z/', '-\d+\z/', "* swapped for +"),
+        mut.call('\d*\z/', '\d*/', "\\z removed"),
+        mut.call("\\d*\\z/\n", "\\d*\\z/i\n", "i added"),
+        mut.call("/^v", "/v", "^ removed"),
+        mut.call('v\d+(', 'v\d*(', "+ after a character type swapped for *"),
+        mut.call('.\d+)', '.\d*)', "+ in a group swapped for *"),
+        mut.call(")?$", ")$", "optional group made required"),
+        mut.call("?$/", "?/", "$ removed"),
+        mut.call("$/i", "$/", "i removed")
+      ]
+      # Only regexp is active, so the comparison covers exactly its mutations
+      config_yaml = "disabled_mutators:\n" + (Rbymtnts::Mutators::DEFAULT_NAMES - %w[regexp]).map { |name| "  - #{name}\n" }.join
+      ruby = "#{RbConfig.ruby} -Ilib"
+
+      detecting_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: expected,
+        test_command: "#{ruby} checks/detecting.rb",
+        config_yaml: config_yaml
+      )
+      expected.each { |m| assert_equal "killed", detecting_report.status_for(m), "Unexpected status for #{m.label}" }
+      assert_equal 0, detecting_report.cli_exit_status
+
+      match_report = compare_cli_with_manual(
+        project_dir: project_dir,
+        expected_mutations: expected,
+        test_command: "#{ruby} checks/match.rb",
+        config_yaml: config_yaml
+      )
+      expected.each { |m| assert_equal "survived", match_report.status_for(m), "Unexpected status for #{m.label}" }
+      assert_equal 1, match_report.cli_exit_status
     end
   end
 

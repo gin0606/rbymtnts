@@ -410,6 +410,33 @@ class TestCommentDirectives < Minitest::Test
     assert_equal 5, ignored_count
   end
 
+  def test_directives_ignore_regexp_inline_next_line_block_and_inside_multi_line_literals
+    source = <<~'RUBY'
+      class Format
+        CODE = /\A\d+\z/ # rbymtnts:disable regexp -- legacy codes
+        # rbymtnts:disable-next-line regexp
+        NAME = /^[a-z]+$/
+        # rbymtnts:disable regexp
+        TAG = /v?/
+        # rbymtnts:enable regexp
+        SLUG = /
+          \A [a-z]+   # words
+          \z
+        /x # rbymtnts:disable regexp
+        WORD = /^w+$/
+      end
+    RUBY
+
+    directives = Rbymtnts::CommentDirectives.parse(source, file_path: "lib/format.rb")
+    generator = Rbymtnts::Generator.for_mutators(["regexp"])
+    active, ignored_count = generator.generate_filtered("lib/format.rb", source) { |m| directives.ignored?(m) }
+
+    # The # on line 9 starts a comment of the pattern, so only the flag on the closing line is ignored there
+    assert_equal [[9, '\A'], [9, "+"], [10, '\z'], [12, "^"], [12, "+"], [12, "$"], [12, "/"]], active.map { |m| [m.start_line, m.original] }
+    # Ignored: inline(3) + next-line(4) + block(2) + flag on the closing line(1) = 10
+    assert_equal 10, ignored_count
+  end
+
   def test_directives_ignore_collection_mutators_inline_next_line_block_and_per_element
     source = <<~RUBY
       class Catalog

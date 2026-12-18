@@ -567,7 +567,7 @@ class TestConfig < Minitest::Test
   end
 
   def test_loads_disabled_mutators_and_ignore_rules_and_matches_and_conditions
-    expected_default_mutators = %w[boolean conditional case_branch rescue_body logical comparison arithmetic method_body method_call safe_navigation numeric_literal numeric_boundary string_literal string_interpolation heredoc array_element_removal hash_element_removal collection_empty superclass_removal mixin_removal declaration_removal attr_accessor statement_removal rails_validation_removal rails_callback_removal rails_scope_removal]
+    expected_default_mutators = %w[boolean conditional case_branch rescue_body logical comparison arithmetic method_body method_call safe_navigation numeric_literal numeric_boundary string_literal string_interpolation heredoc regexp array_element_removal hash_element_removal collection_empty superclass_removal mixin_removal declaration_removal attr_accessor statement_removal rails_validation_removal rails_callback_removal rails_scope_removal]
     expected_optional_mutators = %w[alias_swap cardinality_swap visibility_removal rails_persistence argument_removal argument_swap symbol_literal]
     expected_known_mutators = expected_default_mutators + expected_optional_mutators
     assert_equal expected_default_mutators, Rbymtnts::Mutators::DEFAULT_NAMES
@@ -1433,6 +1433,54 @@ class TestConfig < Minitest::Test
       YAML
       err = assert_raises(Rbymtnts::ConfigError) { Rbymtnts::Config.load(root: dir) }
       assert_match(/cannot be in both enabled_mutators and disabled_mutators: rescue_body/, err.message)
+    end
+  end
+
+  def test_regexp_config_enable_disable_ignore_and_conflict
+    Dir.mktmpdir do |dir|
+      default_config = Rbymtnts::Config.load(root: dir, list: true)
+      assert_includes default_config.generator_mutators, "regexp"
+      refute default_config.ignored?(build_mutation(file_path: "lib/format.rb", mutator: "regexp", method_scope: nil))
+
+      # Listing the default mutator in enabled_mutators changes nothing, and ignore rules name it by path or method
+      File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+        test_command: ruby -e true
+        enabled_mutators:
+          - regexp
+        ignore:
+          - path: lib/legacy
+            mutators:
+              - regexp
+          - method: Format.code
+            mutators:
+              - regexp
+      YAML
+      enabled_config = Rbymtnts::Config.load(root: dir)
+      assert_equal Rbymtnts::Mutators::DEFAULT_NAMES, enabled_config.generator_mutators
+      assert enabled_config.ignored?(build_mutation(file_path: "lib/legacy/format.rb", mutator: "regexp", method_scope: nil))
+      assert enabled_config.ignored?(build_mutation(file_path: "lib/format.rb", mutator: "regexp", method_scope: "Format.code"))
+      refute enabled_config.ignored?(build_mutation(file_path: "lib/format.rb", mutator: "regexp", method_scope: "Format.name"))
+      refute enabled_config.ignored?(build_mutation(file_path: "lib/legacy/format.rb", mutator: "conditional", method_scope: nil))
+
+      File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+        test_command: ruby -e true
+        disabled_mutators:
+          - regexp
+      YAML
+      disabled_config = Rbymtnts::Config.load(root: dir)
+      assert_equal ["regexp"], disabled_config.disabled_mutators
+      assert disabled_config.ignored?(build_mutation(file_path: "lib/format.rb", mutator: "regexp", method_scope: nil))
+      refute disabled_config.ignored?(build_mutation(file_path: "lib/format.rb", mutator: "conditional", method_scope: nil))
+
+      File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+        test_command: ruby -e true
+        enabled_mutators:
+          - regexp
+        disabled_mutators:
+          - regexp
+      YAML
+      err = assert_raises(Rbymtnts::ConfigError) { Rbymtnts::Config.load(root: dir) }
+      assert_match(/cannot be in both enabled_mutators and disabled_mutators: regexp/, err.message)
     end
   end
 

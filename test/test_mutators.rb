@@ -426,7 +426,7 @@ class TestMutators < Minitest::Test
 
   def test_default_mutators_include_all_default_categories
     assert_equal(
-      %w[boolean conditional case_branch rescue_body logical comparison arithmetic method_body method_call safe_navigation numeric_literal numeric_boundary string_literal string_interpolation heredoc array_element_removal hash_element_removal collection_empty superclass_removal mixin_removal declaration_removal attr_accessor statement_removal rails_validation_removal rails_callback_removal rails_scope_removal],
+      %w[boolean conditional case_branch rescue_body logical comparison arithmetic method_body method_call safe_navigation numeric_literal numeric_boundary string_literal string_interpolation heredoc regexp array_element_removal hash_element_removal collection_empty superclass_removal mixin_removal declaration_removal attr_accessor statement_removal rails_validation_removal rails_callback_removal rails_scope_removal],
       Rbymtnts::Generator.default_mutators.map(&:name)
     )
     refute_includes Rbymtnts::Generator.default_mutators.map(&:name), "alias_swap"
@@ -8631,7 +8631,510 @@ class TestMutators < Minitest::Test
     assert_equal ["状態 = :\"__rbymtnts__\" # 値"], euc_mutations.fetch(0).after_lines
   end
 
+  def test_regexp_is_default_and_mutates_anchors_quantifiers_optionals_and_the_case_flag
+    assert_includes Rbymtnts::Generator.default_mutators.map(&:name), "regexp"
+
+    source = <<~'RUBY'
+      class Version
+        PATTERN = /\A[a-z]+-\d*\z/
+
+        def self.tag?(text) = /^v\d+(?:\.\d+)?$/i.match?(text)
+      end
+    RUBY
+    solo = Rbymtnts::Generator.for_mutators(["regexp"]).generate("lib/version.rb", source)
+    assert_equal(
+      [
+        ['\A', "", '/[a-z]+-\d*\z/'],
+        ["+", "*", '/\A[a-z]*-\d*\z/'],
+        ["*", "+", '/\A[a-z]+-\d+\z/'],
+        ['\z', "", '/\A[a-z]+-\d*/'],
+        ["/", "/i", '/\A[a-z]+-\d*\z/i'],
+        ["^", "", '/v\d+(?:\.\d+)?$/i'],
+        ["+", "*", '/^v\d*(?:\.\d+)?$/i'],
+        ["+", "*", '/^v\d+(?:\.\d*)?$/i'],
+        ["?", "", '/^v\d+(?:\.\d+)$/i'],
+        ["$", "", '/^v\d+(?:\.\d+)?/i'],
+        ["/i", "/", '/^v\d+(?:\.\d+)?$/']
+      ],
+      solo.map { |m| [m.original, m.replacement, regexp_literal_in(m.apply(source), m.start_line)] }
+    )
+    assert_equal [nil] * 5 + ["Version.tag?"] * 6, solo.map(&:method_scope)
+    # No other mutator changes a regular expression literal, so none is deduplicated away
+    everything = Rbymtnts::Generator.for_mutators(Rbymtnts::Mutators::NAMES).generate("lib/version.rb", source)
+    others = Rbymtnts::Generator.for_mutators(Rbymtnts::Mutators::NAMES - ["regexp"]).generate("lib/version.rb", source)
+    assert_equal solo.map { |m| m.apply(source) }, everything.select { |m| m.mutator == "regexp" }.map { |m| m.apply(source) }
+    assert_equal others.map { |m| [m.mutator, m.apply(source)] }, everything.reject { |m| m.mutator == "regexp" }.map { |m| [m.mutator, m.apply(source)] }
+
+    mutator = Rbymtnts::Mutators::RegexpLiteral.new
+    ['"\A a+ \z"', 'Regexp.new("\A a+ \z")', "/\#{a}^b+$/", '/^b+#@a/', "%r{^b+\#{a}}o", ':"a+"', "%w[^a+ b?]"].each do |code|
+      assert_equal [], Rbymtnts::Generator.for_mutators(["regexp"]).generate("lib/a.rb", "#{code}\n"), code
+    end
+    assert_equal [], mutator.mutate(Prism.parse("/^b+$/ =~ s").value)
+  end
+
+  def test_regexp_keeps_lazy_and_possessive_markers_and_removes_them_with_an_optional
+    assert_equal(
+      [
+        "/a*?b*+c??d?+e+/",
+        "/a+?b++c??d?+e+/",
+        "/a+?b*+cd?+e+/",
+        "/a+?b*+c??de+/",
+        "/a+?b*+c??d?+e*/",
+        "/a+?b*+c??d?+e+/i"
+      ],
+      regexp_results("/a+?b*+c??d?+e+/")
+    )
+  end
+
+  def test_regexp_leaves_escapes_classes_group_syntax_intervals_and_character_types_alone
+    # Only the trailing q+ is a quantifier on an atom
+    code = <<~'RE'.chomp
+      /\^\$\+\*\?\\A\\z[\A^$+*?][^a]\d\w\h(?:x)(?=y)(?!z)(?<=w)(?<!v)(?<n>u)(?>t)(?#^$+*?)(?i:s)\k<n>x{2}y{1,3}z{2,}?w{,2}+v{2}*\p{^Alpha}[[:^alpha:]][a&&[^b]]\u{3042}\cA\C-a\101\0(?~ab)(?'m'c)\g<m>\g'm'q+/
+    RE
+    assert_equal [code.sub("q+/", "q*/"), "#{code}i"], regexp_results(code)
+    assert_equal ['/\d*\s\W[0-9]/'], regexp_results('/\d+\s\W[0-9]/')
+    assert_equal ['/\d*/i'], regexp_results('/\d+/i')
+    assert_equal ["/[a-z]/i"], regexp_results("/[a-z]/")
+    assert_equal ["/é/i"], regexp_results("/é/")
+    assert_equal [], regexp_results('/\p{Alpha}\w\h.[[:alpha:]][xX][0-9a-fA-F]/')
+    assert_equal ["/0[xX][0-9a-fA-F]*/"], regexp_results("/0[xX][0-9a-fA-F]+/")
+    ['\x41', '\p{Upper}', "[[:upper:]]", '[\x41-\x5A]'].each do |pattern|
+      assert_equal ["/#{pattern}/i"], regexp_results("/#{pattern}/"), pattern
+    end
+    # Parts under an inline option for i are left out, to the end of the group the option is in
+    assert_equal [], regexp_results("/(?i)ab/")
+    assert_equal [], regexp_results("/(?i:a)\\d(?-i)b/")
+    assert_equal [], regexp_results("/(?:(?i)a)\\d(?:(?-i)b)/")
+    assert_equal [], regexp_results("/(?i:(?:a))(?i)(b)(?<c>c)/")
+    assert_equal [], regexp_results("/(?i:(a))/")
+    assert_equal [], regexp_results("/(?:(?i)(ab))/")
+    assert_equal [], regexp_results("/(?i)(?m)ab/")
+    assert_equal ['/(?i:(get|post))\z/', '/\A(?i:(get|post))/'], regexp_results('/\A(?i:(get|post))\z/')
+    assert_equal ["/(?-i:a)b*/i", "/(?-i:a)b+/"], regexp_results("/(?-i:a)b+/i")
+    assert_equal ["/(?i:a)b/i"], regexp_results("/(?i:a)b/")
+    assert_equal ["/ab(?i)cd/i"], regexp_results("/ab(?i)cd/")
+    assert_equal ["/(?:(?i)a)b/i"], regexp_results("/(?:(?i)a)b/")
+    assert_equal ["/(?mi:a)(?m:b)/i"], regexp_results("/(?mi:a)(?m:b)/")
+    assert_equal ["/(?-i:a)(\\d)\\1/"], regexp_results("/(?-i:a)(\\d)\\1/i")
+    assert_equal [], regexp_results("/(?i:(\\d)\\1)/")
+  end
+
+  def test_regexp_finds_the_ends_of_escapes_groups_classes_and_intervals_that_hold_or_precede_targets
+    {
+      '/\c?+/' => ['/\c?*/'],
+      '/\C-?+/' => ['/\C-?*/'],
+      '/\c\1019+/' => ['/\c\1019*/'],
+      '/\c\x419+/' => ['/\c\x419*/'],
+      '/\c\M-a+/n' => ['/\c\M-a*/n'],
+      '/\M-\ca+/n' => ['/\M-\ca*/n'],
+      '/\M-\c\x41+/n' => ['/\M-\c\x41*/n'],
+      '/\M-\x41+/n' => ['/\M-\x41*/n'],
+      '/\M-\101+/n' => ['/\M-\101*/n'],
+      '/(?<n>a)\k<n+0>+/' => ['/(?<n>a)\k<n+0>*/', '/(?<n>a)\k<n+0>+/i'],
+      %q{/(?<n>a)\k'n+0'+/} => [%q{/(?<n>a)\k'n+0'*/}, %q{/(?<n>a)\k'n+0'+/i}],
+      '/\P{^Alpha}+/' => ['/\P{^Alpha}*/'],
+      '/\x3a\u00ab\u{ab}/' => [],
+      '/\x41^2/' => ['/\x412/', '/\x41^2/i'],
+      '/\b+a/' => ['/\b+a/i'],
+      '/\B+\G*\K?a/' => ['/\B+\G*\K?a/i'],
+      # \o and \N are literal letters in Onigmo, not {...} escapes
+      '/\o{2,3}?/' => ['/\o{2,3}?/i'],
+      '/\N{a+b}/' => ['/\N{a*b}/', '/\N{a+b}/i'],
+      "/(?<=a)b+(?<n>c)/" => ["/(?<=a)b*(?<n>c)/", "/(?<=a)b+(?<n>c)/i"],
+      "/(?<!a)b+(?<n>c)/" => ["/(?<!a)b*(?<n>c)/", "/(?<!a)b+(?<n>c)/i"],
+      "/(a)(?(1)b+|c)/" => ["/(a)(?(1)b*|c)/", "/(a)(?(1)b+|c)/i"],
+      '/(?#a\)b+)c+/' => ['/(?#a\)b+)c*/', '/(?#a\)b+)c+/i'],
+      '/(?#\k<)[>)^]/' => [],
+      '/(?#\k<)a+>$/' => ['/(?#\k<)a*>$/', '/(?#\k<)a+>/', '/(?#\k<)a+>$/i'],
+      '/(?#\p{)[})^]+/' => ['/(?#\p{)[})^]*/'],
+      '/(?#a\\\\)b+(c+)/' => ['/(?#a\\\\)b*(c+)/', '/(?#a\\\\)b+(c*)/', '/(?#a\\\\)b+(c+)/i'],
+      "/(?#)a+/" => ["/(?#)a*/", "/(?#)a+/i"],
+      "/a(?#c)+/" => ["/a(?#c)*/", "/a(?#c)+/i"],
+      "/(?m)a+/" => ["/(?m)a*/", "/(?m)a+/i"],
+      "/(?m:a+)/" => ["/(?m:a*)/", "/(?m:a+)/i"],
+      "/(?a)(?d)(?u)a+/" => ["/(?a)(?d)(?u)a*/", "/(?a)(?d)(?u)a+/i"],
+      "/(?-x)a# ^/x" => ["/(?-x)a# /x", "/(?-x)a# ^/xi"],
+      "/(?-x:#^)/x" => ["/(?-x:#)/x"],
+      "/(?-x:#)a/x" => ["/(?-x:#)a/xi"],
+      "/a+ #\n^b+$/x" => ["/a* #\n^b+$/x", "/a+ #\nb+$/x", "/a+ #\n^b*$/x", "/a+ #\n^b+/x", "/a+ #\n^b+$/xi"],
+      "/a+#/x" => ["/a*#/x", "/a+#/xi"],
+      "/\\A\n?a/x" => ["/\\A\n?a/xi"],
+      "/\\A\t?a/x" => ["/\\A\t?a/xi"],
+      "/\\A\f?a/x" => ["/\\A\f?a/xi"],
+      "/\\A\r?a/x" => ["/\\A\r?a/xi"],
+      "/\n  ^\n  +a\n/x" => ["/\n  ^\n  +a\n/xi"],
+      "/^\v+a/x" => ["/\v+a/x", "/^\v*a/x", "/^\v+a/xi"],
+      '/(a)\1^8/' => ['/(a)\1^8/i'],
+      '/(?:a)(b)(c)(d)(e)(f)(g)(h)(i)(j)(k)(l)\12^3/' => ['/(?:a)(b)(c)(d)(e)(f)(g)(h)(i)(j)(k)(l)\12^3/i'],
+      '/\012^3/' => ['/\0123/'],
+      '/\0^8/' => ['/\08/'],
+      '/\0^9/' => ['/\09/'],
+      '/\bfoo\b/' => ['/\bfoo\b/i'],
+      '/\Ba\G\Kb/' => ['/\Ba\G\Kb/i'],
+      "/a?*/" => ["/a?*/i"],
+      '/\u3042^b/' => ['/\u3042b/', '/\u3042^b/i'],
+      '/\u3042a+/' => ['/\u3042a*/', '/\u3042a+/i'],
+      "/(?'n'\\d)/" => [],
+      "/a.{1,100}?b/" => ["/a.{1,100}?b/i"],
+      '/\d{10}?/' => [],
+      "/a^{10}b/" => ["/a^{10}b/i"],
+      "/a{12}+/" => ["/a{12}+/i"],
+      "/[\\k<](?#>](^)a/" => ["/[\\k<](?#>](^)a/i"],
+      "/[\\k<]a+/" => ["/[\\k<]a*/", "/[\\k<]a+/i"],
+      "/[\\g'](?#'](^)a$/" => ["/[\\g'](?#'](^)a/", "/[\\g'](?#'](^)a$/i"],
+      "/[a[^]x]+]/" => [],
+      "%r{(?:(?x) a # ^\n)^b}" => [],
+      "/(?:a(?x)b)# ^ c+$/" => [],
+      "/(?:a(?-x)b)c+$/x" => [],
+      "/(?:(?m)a+)/" => ["/(?:(?m)a*)/", "/(?:(?m)a+)/i"],
+      '/\A(?:(?i)abc)+\z/' => ['/(?:(?i)abc)+\z/', '/\A(?:(?i)abc)*\z/', '/\A(?:(?i)abc)+/'],
+      "/(a(?x: b + ))/" => ["/(a(?x: b * ))/", "/(a(?x: b + ))/i"],
+      "%r{(?:(?x: a # ^\n)^b)}" => ["%r{(?:(?x: a # ^\n)b)}", "%r{(?:(?x: a # ^\n)^b)}i"],
+      "%r{( # ^\n)(?: # ^\n)(?= # ^\n)(?<= # ^\n)(?<n> # ^\n)(?'m' # ^\n)(?(<n>) # ^\n)(?m: # ^\n)a+}x" =>
+        ["%r{( # ^\n)(?: # ^\n)(?= # ^\n)(?<= # ^\n)(?<n> # ^\n)(?'m' # ^\n)(?(<n>) # ^\n)(?m: # ^\n)a*}x", "%r{( # ^\n)(?: # ^\n)(?= # ^\n)(?<= # ^\n)(?<n> # ^\n)(?'m' # ^\n)(?(<n>) # ^\n)(?m: # ^\n)a+}xi"],
+      "%r{(?-x)(a # ^ )b}x" => ["%r{(?-x)(a #  )b}x", "%r{(?-x)(a # ^ )b}xi"],
+      '/[\]^]+/' => ['/[\]^]*/'],
+      "/[a[b]^c]+/" => ["/[a[b]^c]*/", "/[a[b]^c]+/i"],
+      "/[^]a]^b/" => [],
+      "/a{,}+/" => ["/a{,}*/", "/a{,}+/i"],
+      "/x{}+/" => ["/x{}*/", "/x{}+/i"],
+      "/a{2+/" => ["/a{2*/", "/a{2+/i"],
+      "/^{a}#/" => ["/{a}#/", "/^{a}#/i"]
+    }.each do |code, expected|
+      assert_equal expected, regexp_results(code), code
+    end
+  end
+
+  def test_regexp_skips_quantified_anchors_nested_quantifiers_joined_tokens_new_interpolations_and_warnings
+    assert_equal ["/^*a/i"], regexp_results("/^*a/")
+    assert_equal ['/\Z?a/i'], regexp_results('/\Z?a/')
+    assert_equal ["/x{2}?/i"], regexp_results("/x{2}?/")
+    assert_equal [], regexp_results('/\x4^1/')
+    assert_equal ['/(a)\1^0/i'], regexp_results('/(a)\1^0/')
+    assert_equal ["/#^{a}/i"], regexp_results("/#^{a}/")
+    assert_equal ["/#?@a/i"], regexp_results("/#?@a/")
+    assert_equal ["/#^a/", "/#^$a/i"], regexp_results("/#^$a/")
+    # Results that the running Ruby would warn about are skipped
+    assert_equal ["/(?:^a+)*/", "/(?:^a*)+/", "/(?:^a*)*/i"], regexp_results("/(?:^a*)*/")
+    [nil, false].each do |verbose|
+      original_verbose = $VERBOSE
+      $VERBOSE = verbose
+      begin
+        result = Rbymtnts::Generator.for_mutators(["regexp"]).generate("lib/x.rb", "x = /(?:^a*)*/\n").map(&:replacement)
+        assert_equal [verbose, ["+", "+", "/i"]], [$VERBOSE, result]
+      ensure
+        $VERBOSE = original_verbose
+      end
+    end
+    assert_equal ["/(?:a)+/", "/(?:a?)+/i"], regexp_results("/(?:a?)+/")
+    assert_equal ["/a^*b/i"], regexp_results("/a^*b/")
+    assert_equal ["/a^{2}b/i"], regexp_results("/a^{2}b/")
+    assert_equal [], regexp_results('/\0^7/')
+    assert_equal [], regexp_results('/\07^1/')
+    assert_equal ["/a{2^,3}/i"], regexp_results("/a{2^,3}/")
+    assert_equal ["/(?:a)+b+/", "/(?:a?)+b*/", "/(?:a?)+b+/i"], regexp_results("/(?:a?)+b+/")
+    assert_equal ["/(?:a*)+(?:b+)*/", "/(?:a*)*(?:b+)*/i"], regexp_results("/(?:a*)*(?:b+)*/")
+    assert_equal ['/(?<p>a\g<p>*b)+\z/', '/\A(?<p>a\g<p>*b)*\z/', '/\A(?<p>a\g<p>*b)+/', '/\A(?<p>a\g<p>*b)+\z/i'], regexp_results('/\A(?<p>a\g<p>*b)+\z/')
+    # Patterns Ruby itself rejects or whose structure is not certain are left alone silently
+    assert_equal [], regexp_results('/\g<0>?a+/')
+    assert_equal ['/a*\g^<b/', '/a+\g^<b/i'], regexp_results('/a+\g^<b/')
+    assert_equal ['/(?<b>\d)a*\g^<b>/', '/(?<b>\d)a+\g^<b>/i'], regexp_results('/(?<b>\d)a+\g^<b>/')
+    assert_equal ['/(?<b>\d)a*\k^<b>/', '/(?<b>\d)a+\k^<b>/i'], regexp_results('/(?<b>\d)a+\k^<b>/')
+    assert_equal [%q{/(?<b>\d)a*\k^'b'/}, %q{/(?<b>\d)a+\k^'b'/i}], regexp_results(%q{/(?<b>\d)a+\k^'b'/})
+    assert_equal ["/a\r^\n/i"], regexp_results("/a\r^\n/")
+    assert_equal ['/(?<=[[:alpha:]]\W)id/'], regexp_results('/(?<=[[:alpha:]]\W)id$/')
+    assert_equal ['/(?<=[[:alpha:]]\W)id+/i', '/\A(?<=[[:alpha:]]\W)id*/i', '/\A(?<=[[:alpha:]]\W)id+/'], regexp_results('/\A(?<=[[:alpha:]]\W)id+/i')
+    assert_equal [], regexp_results("/[]a]^b+/")
+    nested = Prism.parse("x = /[x[]a]^b+]/\n", version: "3.3").value.statements.body.first.value
+    assert_equal [], Rbymtnts::Mutators::RegexpLiteral.new.mutate(nested)
+  end
+
+  def test_regexp_finds_positions_in_percent_literals_multibyte_text_and_extended_mode
+    assert_equal ["%r{a{2}}", '%r{\Aa{2}}i'], regexp_results('%r{\Aa{2}}')
+    assert_equal ["%r!x*/!", "%r!x+/!i"], regexp_results("%r!x+/!")
+    assert_equal ["%r(a(b)c)", "%r(a(b)?c)i"], regexp_results("%r(a(b)?c)")
+    assert_equal ['/あ*い?\z/', '/あ+い\z/', "/あ+い?/"], regexp_results('/あ+い?\z/')
+    assert_equal ["/a/", '/a\Z/i'], regexp_results('/a\Z/')
+    assert_equal ['/a\n?/', '/a\Z\n/', '/a\Z\n?/i'], regexp_results('/a\Z\n?/')
+
+    source = <<~'RUBY'
+      PATTERN = /
+        ^ \d +   # digits, then ^ $ + * ? in a comment
+        [ #]  ?  # a space or # in a class is not a comment
+        (?-x: a+ b)
+        $
+      /x
+    RUBY
+    mutations = Rbymtnts::Generator.for_mutators(["regexp"]).generate("lib/pattern.rb", source)
+    assert_equal(
+      [
+        [2, "^", ""],
+        [2, "+", "*"],
+        [3, "?", ""],
+        [4, "+", "*"],
+        [5, "$", ""],
+        [6, "/x", "/xi"]
+      ],
+      mutations.map { |m| [m.start_line, m.original, m.replacement] }
+    )
+    assert_equal ['   \d +   # digits, then ^ $ + * ? in a comment'], mutations.fetch(0).after_lines
+    assert_equal ["  [ #]    # a space or # in a class is not a comment"], mutations.fetch(2).after_lines
+    assert_equal ["/a+ ?/xi"], regexp_results("/a+ ?/x")
+    assert_equal ["/(?x) a * b # c ^/", "/(?x) a + b # c ^/i"], regexp_results("/(?x) a + b # c ^/")
+  end
+
+  def test_regexp_reads_the_pattern_ruby_compiles_and_keeps_the_literal_and_the_expression_around_it
+    assert_equal ['%r#a\#^b#x', '%r#\Aa\#^b#xi'], regexp_results('%r#\Aa\#^b#x')
+    assert_equal ['%r,a{1\,2}?,i'], regexp_results('%r,a{1\,2}?,')
+    assert_equal [], regexp_results("/\\x4\\\n^1/")
+    assert_equal ['/a\/b/', '/a\/^b/i'], regexp_results('/a\/^b/')
+    assert_equal ["/a\\\n/", "/a\\\n$/i"], regexp_results("/a\\\n$/")
+    {"x = %r*a+*\ny = 1\n" => ["*i"], "x = %r+a*+\ny = 1\n" => ["+i"]}.each do |source, expected|
+      assert_equal expected, Rbymtnts::Generator.for_mutators(["regexp"]).generate("lib/a.rb", source).map(&:replacement), source
+    end
+    assert_equal ["%r+a+", "%r+a?+i"], regexp_results("%r+a?+")
+    [
+      ["def f(a)\n  puts /^ a/\n  a\nend\n", ["/i"]],
+      ["def f(a)\n  puts /^=a/\n  a\nend\n", ["/i"]],
+      ["def f(a)\n  puts /^\ta/\n  a\nend\n", ["/i"]],
+      ["def f(a)\n  puts /^\va/\n  a\nend\n", ["/i"]],
+      ["def f(a)\n  puts /^\fa/\n  a\nend\n", ["/i"]],
+      ["def f(a)\n  puts /^\na/x\n  a\nend\n", ["/xi"]],
+      ["def f(a)\n  puts /^\ra/x\n  a\nend\n", ["/xi"]],
+      ["def f(a)\n  if /^ a/\n    a\n  end\nend\n", ["", "/i"]]
+    ].each do |source, expected|
+      assert_equal expected, Rbymtnts::Generator.for_mutators(["regexp"]).generate("lib/a.rb", source).map(&:replacement), source
+    end
+    assert_equal ["", "/i"], Rbymtnts::Generator.for_mutators(["regexp"]).generate("lib/a.rb", "s =~ /^ a/\n").map(&:replacement)
+    assert_equal ["/ a/x", "/^ a/xi"], regexp_results("/^ a/x")
+    assert_equal ["//"], Rbymtnts::Generator.for_mutators(["regexp"]).generate("lib/a.rb", "puts /^/\n").map { |m| m.apply("puts /^/\n").split(" ").last }
+    assert_equal ["puts /$ b/x\n", "puts /^ b/x\n", "puts /^$ b/xi\n"], Rbymtnts::Generator.for_mutators(["regexp"]).generate("lib/a.rb", "puts /^$ b/x\n").map { |m| m.apply("puts /^$ b/x\n") }
+    assert_equal ["", "}i"], Rbymtnts::Generator.for_mutators(["regexp"]).generate("lib/a.rb", "puts %r{^ a}\n").map(&:replacement)
+    assert_equal ['%r(\(a+\))', '%r(\A\(a*\))', '%r(\A\(a+\))i'], regexp_results('%r(\A\(a+\))')
+    assert_equal ['%r{a\{b*}', '%r{a\{b+}i'], regexp_results('%r{a\{b+}')
+    assert_equal ['/#@?ab/i'], regexp_results('/#@?ab/')
+    assert_equal ['/#^\w/'], regexp_results('/#$^\w/')
+    assert_equal ['/#@@\Afoo/i'], regexp_results('/#@@\Afoo/')
+    flag_source = "x = %r@a#@\ny = @m\n"
+    assert_equal [], Rbymtnts::Generator.for_mutators(["regexp"]).generate("lib/a.rb", flag_source), "%r@a\#@i would read @i"
+    crlf_source = "x = /\r\n  ^a+ # c\r\n/x\r\n"
+    assert_equal ["^", "+", "/x"], Rbymtnts::Generator.for_mutators(["regexp"]).generate("lib/a.rb", crlf_source).map(&:original)
+    assert_equal ["^", "+", "/"], Rbymtnts::Generator.for_mutators(["regexp"]).generate("lib/a.rb", "x = /a\\\r\n^b+/\r\n").map(&:original)
+    assert_equal ["/i"], Rbymtnts::Generator.for_mutators(["regexp"]).generate("lib/a.rb", "x = /a?\\\n?b/\ny = __LINE__\n").map(&:replacement)
+    assert_equal ['/\（\d+\）\z/', '/\A\（\d*\）\z/', '/\A\（\d+\）/'], regexp_results('/\A\（\d+\）\z/')
+    assert_equal ['/[\あ]+$/', '/^[\あ]*$/', '/^[\あ]+/'], regexp_results('/^[\あ]+$/')
+    assert_equal ['/\C-a+/', '/^\C-a*/'], regexp_results('/^\C-a+/')
+    assert_equal ['/\M-\C-a+/n', '/^\M-\C-a*/n'], regexp_results('/^\M-\C-a+/n')
+    assert_equal ["/a\\\\\n/", "/a\\\\\n$/i"], regexp_results("/a\\\\\n$/")
+    assert_equal ["$", "/"], Rbymtnts::Generator.for_mutators(["regexp"]).generate("lib/a.rb", "x = /a\\\\\r\n$/\r\n").map(&:original)
+    assert_silent { assert_equal ["/[0-9_]*/n"], regexp_results("/[0-9_]+/n") }
+    binary_source = "# encoding: ascii-8bit\nNAME = /\\Aé\\z/\n".b
+    assert_equal ['\A', '\z'], Rbymtnts::Generator.for_mutators(["regexp"]).generate("lib/binary.rb", binary_source).map(&:original)
+    binary_source = "# encoding: ascii-8bit\nNAME = /\\Aé\\xFF+/\n".b
+    assert_equal ['\A', "+"], Rbymtnts::Generator.for_mutators(["regexp"]).generate("lib/binary.rb", binary_source).map(&:original)
+  end
+
+  def test_regexp_flips_the_case_flag_only_when_the_pattern_matches_another_character_with_it
+    assert_equal ['/\xEF\xBB\xBF/'], regexp_results('/\A\xEF\xBB\xBF/')
+    assert_equal [], regexp_results('/\xE3\x81\x82/')
+    assert_equal ['/\xC3\xA9/i'], regexp_results('/\xC3\xA9/')
+    assert_equal [], regexp_results('/\xC3\xB7\x31/')
+    assert_equal ['/\x31\xC3\xA9/i'], regexp_results('/\x31\xC3\xA9/')
+    assert_equal ['/\u{3042 61}/i'], regexp_results('/\u{3042 61}/')
+    # Escaped backslashes inside a class must not decode the following digits as an octal escape
+    assert_equal [], regexp_results('/[\\\\303\\\\251]/')
+    assert_equal ['/( *|\t+)\1/', '/( +|\t*)\1/', '/( +|\t+)\1/i'], regexp_results('/( +|\t+)\1/')
+    ['/(\w)\1/', '/(?<n>\w)\k<n>/', "/(?'n'\\w)\\k'n'/", '/(?<d>\w)(?<p>\g<d>)\k<p>/', '/\w|(-\g<0>)\1/', '/(\d)\g<1>/',
+      '/\10(1)(2)(3)(4)(5)(6)(7)(8)(9)(\w)/', '/\101/', '/\303\251/', '/\343\201\202/', "/(['\"]).\\1/"].each do |pattern|
+      assert_equal ["#{pattern}i"], regexp_results(pattern), pattern
+    end
+    assert_equal ['/\1018$/', '/^\1018/', '/^\1018$/i'], regexp_results('/^\1018$/')
+    assert_equal ["/ﬁ/i"], regexp_results("/ﬁ/")
+    assert_equal ["/İ/i"], regexp_results("/İ/")
+    assert_equal [], regexp_results('/\u{3042 3044}/')
+    assert_equal [], regexp_results('/[a-zA-Z]:[^\x00-\x7F]/')
+    assert_equal ['/\A[A-Za-z\p{Han}]*\z/'], regexp_results('/\A[A-Za-z\p{Han}]+\z/').grep(/\*/)
+    assert_equal [], regexp_results('/\A[ぁ-んァ-ヶーa-zA-Z0-9]+\z/').grep(%r{/i\z})
+    ['/\p{L}/', '/\p{Emoji}/', "/[a-zA-Z]/u", '/\p{Greek}/', '/\p{Lt}/'].each do |pattern|
+      assert_equal [], regexp_results(pattern), pattern
+    end
+    assert_equal ["/[à-ÿ]/i"], regexp_results("/[à-ÿ]/")
+    ['/[\u00e0]/', '/[\u{c0}]/', '/[\xC3\xA9]/', '/[\303\200]/', '/[\u{e9}]/'].each do |pattern|
+      assert_equal ["#{pattern}i"], regexp_results(pattern), pattern
+    end
+    latin1 = "# encoding: iso-8859-1\nx = /^[\\xC0-\\xDE]+$/\n"
+    assert_equal ["", "*", "", "/i"], Rbymtnts::Generator.for_mutators(["regexp"]).generate("lib/latin1.rb", latin1).map(&:replacement)
+    assert_equal ["/ni"], Rbymtnts::Generator.for_mutators(["regexp"]).generate("lib/x.rb", "x = /\\xFFa/n\n").map(&:replacement)
+    assert_equal ["/i"], Rbymtnts::Generator.for_mutators(["regexp"]).generate("lib/binary.rb", "# encoding: ascii-8bit\nx = /éa/\n".b).map(&:replacement)
+    ["/À/", "/ა/", "/[^ᾀ]/"].each { |pattern| assert_equal ["#{pattern}i"], regexp_results(pattern), pattern }
+    assert_equal ['/\u00e9/i'], regexp_results('/\u00e9/')
+    assert_equal ['/\xA3\xC1*/e', '/\xA3\xC1+/ei'], regexp_results('/\xA3\xC1+/e')
+    assert_equal [], regexp_results('/\xC3\xA9/e')
+    assert_equal ['/\x82\x60*/s', '/\x82\x60+/si'], regexp_results('/\x82\x60+/s')
+    assert_equal ['/\x82\x4F*/s'], regexp_results('/\x82\x4F+/s')
+    {"/^\\xE3\\x81\\x82+$/u" => ["", "*", ""], "/\\xC3\\xA9/u" => ["/ui"]}.each do |code, expected|
+      source = "# encoding: euc-jp\nx = #{code}\n".encode("EUC-JP")
+      assert_equal expected, Rbymtnts::Generator.for_mutators(["regexp"]).generate("lib/euc.rb", source).map(&:replacement), code
+    end
+    {"/ａ/" => ["/"], "/\\u3042/" => [], "/\\u00e9/" => ["/"]}.each do |code, expected|
+      source = "# encoding: euc-jp\nx = #{code}\n".encode("EUC-JP")
+      assert_equal expected.map { |closing| "#{closing}i" }, Rbymtnts::Generator.for_mutators(["regexp"]).generate("lib/euc.rb", source).map(&:replacement), code
+    end
+    {"us-ascii" => ["/\\A\\xFF+\\z/", ["", "*", ""]], "euc-jp" => ["/\\p{Lu}+\\u{2603}/", ["*", "/i"]], "iso-8859-1" => ["/\\p{Lu}+\\u{2603}/", ["*", "/i"]]}.each do |encoding, (code, expected)|
+      source = "# encoding: #{encoding}\nx = #{code}\n"
+      assert_equal expected, Rbymtnts::Generator.for_mutators(["regexp"]).generate("lib/#{encoding}.rb", source).map(&:replacement), encoding
+    end
+    ["windows-1251", "iso-8859-1"].each_with_index do |encoding, index|
+      source = "# encoding: #{encoding}\nx = /\\xF7/\n"
+      assert_equal [["/i"], []][index], Rbymtnts::Generator.for_mutators(["regexp"]).generate("lib/#{encoding}.rb", source).map(&:replacement), encoding
+    end
+    assert_silent { assert_equal ["/1]*/m"], regexp_results("/1]+/m") }
+  end
+
+  def test_regexp_flips_the_case_flag_keeping_the_other_flags
+    assert_equal ["/a/mxi"], regexp_results("/a/mx")
+    assert_equal ["/a/mx"], regexp_results("/a/mix")
+    assert_equal ["/a/mxo"], regexp_results("/a/imxo")
+    assert_equal ["/a/"], regexp_results("/a/ii")
+    assert_equal ["%r{a}"], regexp_results("%r{a}i")
+    assert_equal ["/a/ni"], regexp_results("/a/n")
+    assert_equal ["/a/ui"], regexp_results("/a/u")
+  end
+
+  def test_regexp_results_change_matches_for_extra_characters_empty_input_and_case
+    code = '/\A(?:ab+c*d?)\z|^e$/'
+    expectations = {
+      '/(?:ab+c*d?)\z|^e$/' => "xab",
+      '/\A(?:ab*c*d?)\z|^e$/' => "a",
+      '/\A(?:ab+c+d?)\z|^e$/' => "ab",
+      '/\A(?:ab+c*d)\z|^e$/' => "ab",
+      '/\A(?:ab+c*d?)|^e$/' => "abx",
+      '/\A(?:ab+c*d?)\z|e$/' => "xe",
+      '/\A(?:ab+c*d?)\z|^e/' => "ex",
+      '/\A(?:ab+c*d?)\z|^e$/i' => "AB"
+    }
+    assert_equal expectations.keys, regexp_results(code)
+    original = compiled_regexp(code)
+    expectations.each do |mutated, input|
+      refute_equal original.match?(input), compiled_regexp(mutated).match?(input), "#{mutated} on #{input.inspect}"
+    end
+    assert_equal true, original.match?("abcd")
+    assert_equal false, original.match?("")
+    assert_equal true, compiled_regexp("/a*/").match?("")
+    assert_equal false, compiled_regexp("/a+/").match?("")
+  end
+
+  def test_regexp_mutates_bare_conditions_named_captures_and_when_clauses_and_compiles_quietly
+    source = <<~'RUBY'
+      def parse(line)
+        return :comment if /^#/
+        if /(?<year>\d+)-(?<month>\d+)/ =~ line
+          [year, month]
+        else
+          case line
+          when /\Aok\z/i then :ok
+          end
+        end
+      end
+    RUBY
+    mutations = Rbymtnts::Generator.for_mutators(["regexp"]).generate("lib/parse.rb", source)
+    assert_equal(
+      [
+        [2, "^", ""],
+        [3, "+", "*"],
+        [3, "+", "*"],
+        [7, '\A', ""],
+        [7, '\z', ""],
+        [7, "/i", "/"]
+      ],
+      mutations.map { |m| [m.start_line, m.original, m.replacement] }
+    )
+    original_warnings = ruby_compile_warnings(source)
+    mutations.each { |m| assert_equal original_warnings, ruby_compile_warnings(m.apply(source)), m.apply(source) }
+  end
+
+  def test_regexp_preserves_bom_crlf_comments_and_non_utf8_encodings
+    crlf_source = "\xEF\xBB\xBF名前 = /\\A名+\\z/ # 判定\r\n".b
+    mutations = Rbymtnts::Generator.for_mutators(["regexp"]).generate("lib/crlf.rb", crlf_source)
+    assert_equal(
+      [
+        replace_once(crlf_source, "/\\A名".b, "/名".b),
+        replace_once(crlf_source, "名+".b, "名*".b),
+        replace_once(crlf_source, "+\\z/".b, "+/".b)
+      ],
+      mutations.map { |m| m.apply(crlf_source) }
+    )
+    assert_equal ["\uFEFF名前 = /\\A名*\\z/ # 判定"], mutations.fetch(1).after_lines
+
+    sjis_source = <<~RUBY.encode("Shift_JIS")
+      # encoding: Shift_JIS
+      判定 = /^表+示?$/ # 値
+      末尾 = /a表/
+    RUBY
+    sjis_mutations = []
+    assert_silent { sjis_mutations = Rbymtnts::Generator.for_mutators(["regexp"]).generate("lib/sjis.rb", sjis_source) }
+    sjis = ->(text) { text.encode("Shift_JIS").b }
+    assert_equal(
+      [
+        replace_once(sjis_source.b, sjis.call("/^表"), sjis.call("/表")),
+        replace_once(sjis_source.b, sjis.call("表+"), sjis.call("表*")),
+        replace_once(sjis_source.b, sjis.call("示?"), sjis.call("示")),
+        replace_once(sjis_source.b, sjis.call("$/"), sjis.call("/")),
+        replace_once(sjis_source.b, sjis.call("a表/"), sjis.call("a表/i"))
+      ],
+      sjis_mutations.map { |m| m.apply(sjis_source.b) }
+    )
+    assert_equal ["判定 = /^表*示?$/ # 値"], sjis_mutations.fetch(1).after_lines
+
+    euc_source = <<~'RUBY'.encode("EUC-JP")
+      # encoding: euc-jp
+      判定 = /\A表a+\z/i
+    RUBY
+    euc_mutations = Rbymtnts::Generator.for_mutators(["regexp"]).generate("lib/euc.rb", euc_source)
+    assert_equal ['\A', "+", '\z', "/i"], euc_mutations.map(&:original)
+    assert_equal ["判定 = /\\A表a+\\z/"], euc_mutations.fetch(3).after_lines
+  end
+
   private
+
+  def regexp_results(code)
+    source = "x = #{code}\n"
+    mutations = []
+    assert_silent { mutations = Rbymtnts::Generator.for_mutators(["regexp"]).generate("lib/x.rb", source) }
+    warning_pattern = Rbymtnts::Mutators::RegexpLiteral::WARNING_MESSAGE
+    original_warnings = begin
+      ruby_compile_warnings(source).scan(warning_pattern).flatten
+    rescue SyntaxError
+      nil
+    end
+    mutations.map do |m|
+      mutated = m.apply(source).force_encoding(Encoding::UTF_8)
+      assert_empty ruby_compile_warnings(mutated).scan(warning_pattern).flatten - original_warnings, mutated if original_warnings
+      mutated.delete_prefix("x = ").chomp
+    end
+  end
+
+  def regexp_literal_in(source, line)
+    nodes = [Prism.parse(source).value]
+    while (node = nodes.shift)
+      return node.slice if node.is_a?(Prism::RegularExpressionNode) && node.location.start_line == line
+      nodes.concat(node.compact_child_nodes)
+    end
+  end
+
+  def compiled_regexp(code)
+    node = Prism.parse(code).value.statements.body.first
+    Regexp.new(node.unescaped.b.force_encoding(node.encoding), node.options)
+  end
+
+  def ruby_compile_warnings(source)
+    verbose = $VERBOSE
+    $VERBOSE = true
+    _out, err = capture_io { RubyVM::InstructionSequence.compile(source) }
+    err
+  ensure
+    $VERBOSE = verbose
+  end
 
   # The only call whose arguments the mutation changed, before and after; nothing else about it changes.
   def changed_argument_call(original_calls, mutation, source)

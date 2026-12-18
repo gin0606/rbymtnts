@@ -291,6 +291,118 @@ module Rbymtnts
       def body_start_offset: (Prism::StringNode | Prism::InterpolatedStringNode node) -> Integer?
     end
 
+    class RegexpLiteral
+      type literal = Prism::RegularExpressionNode | Prism::MatchLastLineNode
+      type candidate = [Integer, Integer, String]
+
+      NAME: String
+      ATOM_TYPES: Array[Symbol]
+      QUANTIFIED_TYPES: Array[Symbol]
+      CASE_TYPES: Array[Symbol]
+      SPACE_CHARACTERS: Array[String]
+      QUANTIFIER_CHARACTERS: Array[String]
+      ANCHOR_ESCAPES: Array[String]
+      ASSERTION_ESCAPES: Array[String]
+      DIGITS: Array[String]
+      OCTAL_DIGITS: Array[String]
+      HEX_DIGITS: Array[String]
+      SIMPLE_GROUP_STARTS: Array[String]
+      OPTION_CHARACTERS: Array[String]
+      CONTROL_ESCAPES: Array[String]
+      DIVISION_STARTS: Array[String]
+      INVARIANT_ESCAPES: Array[String]
+      ASCII_CASE_LETTER: Regexp
+      NON_ALNUM_ESCAPE: Regexp
+      HEX_ESCAPE: Regexp
+      BYTE_ESCAPE: Regexp
+      CODE_POINTS: Regexp
+      REFERENCE: Regexp
+      WARNING_MESSAGE: Regexp
+      COMPILE_LOCK: Thread::Mutex
+      ASCII_LETTERS: Array[String]
+      TEXT_ESCAPES: Regexp
+
+      class UnsupportedSyntax < StandardError
+      end
+
+      class Token
+        attr_reader type: Symbol
+        attr_reader start: Integer
+        attr_reader finish: Integer
+        attr_reader text: String
+        attr_reader fixed_case: bool
+
+        def initialize: (Symbol type, Integer start, Integer finish, String text, ?bool fixed_case) -> void
+      end
+
+      class WarningCollector
+        attr_reader messages: Array[String]
+
+        def initialize: () -> void
+        def write: (*untyped texts) -> Integer
+      end
+
+      class Scanner
+        @chars: Array[String]
+        @offsets: Array[Integer]
+        @extended: bool
+        @extended_stack: Array[bool]
+        @case_stack: Array[bool]
+
+        def initialize: (String content, bool extended) -> void
+        def scan: () -> Array[Token]
+        def control_escape_end: (Integer index) -> Integer
+
+        private
+
+        def build_token: (Symbol type, Integer start, Integer finish) -> Token
+        def token_end: (Integer index) -> [Integer, Symbol]
+        def group_start: (Integer index, bool extended) -> [Integer, Symbol]
+        def fetch: (Integer index) -> String
+        def find: (Integer index, String terminator, String reason) -> Integer
+        def escape_end: (Integer index) -> Integer
+        def control_end: (Integer index) -> Integer
+        def count_run: (Integer index, Array[String] characters, Integer limit) -> Integer
+        def escape_type: (Integer index) -> Symbol
+        def class_end: (Integer index) -> Integer
+        def class_body_start: (Integer index) -> Integer
+        def interval_end: (Integer index) -> Integer?
+        def group_header: (Integer index, bool extended) -> ([Integer, Symbol, bool] | [Integer, Symbol, bool, bool])
+        def option_header: (Integer index, bool extended) -> [Integer, Symbol, bool, bool]
+      end
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+
+      private
+
+      def mutate_literal: (literal node) -> Array[[Prism::Location, String]]
+      def token_location: (Prism::Location content_loc, Array[Integer]? offsets, Integer start, Integer finish) -> Prism::Location?
+      def replace_pattern: (String pattern, Integer start, Integer finish, String replacement) -> String
+      def compile: (String pattern, Encoding encoding, Integer options) -> [Regexp, Array[String]]?
+      def source_offsets: (String content, String pattern) -> Array[Integer]?
+      def next_source_index: (Array[String] chars, Array[Integer] starts, Scanner escapes, Integer index, String pattern_bytes, Array[Integer] offsets) -> Integer?
+      def escaped_source_index: (Array[Integer] starts, Scanner escapes, Integer index, String following, String pattern_bytes, Array[Integer] offsets) -> Integer
+      def valid_mutation?: (literal node, Prism::Location location, String replacement, String expected_pattern, Integer expected_node_options, Regexp original_regexp, Array[String] original_warnings, Encoding source_encoding) -> bool
+      def valid_snippet?: (literal node, String edited_code, String expected_pattern, Integer expected_node_options, Encoding source_encoding) -> bool
+      def division_start?: (literal node, Prism::Location location, String edited_code) -> bool
+      def keeps_literal_in_context?: (literal node, String edited_code) -> bool
+      def compiles_like?: (String pattern, Encoding encoding, Integer options, Regexp original_regexp, Array[String] original_warnings) -> bool
+      def matches_utf8?: (Regexp regexp) -> bool
+      def token_candidates: (Array[Token] tokens, String pattern, bool extended) -> Array[candidate]
+      def keeps_structure?: (Array[Token] significant, String pattern, bool extended, Integer start, Integer finish, String replacement) -> bool
+      def case_flip: (literal node, Array[Token] tokens, String pattern, Regexp original_regexp, Array[String] original_warnings, Encoding source_encoding) -> [Prism::Location, String]?
+      def folds_any?: (Array[String] elements, Regexp regexp) -> bool
+      def element_folds?: (String text, Integer options, Array[String] probes) -> bool
+      def case_elements: (Array[Token] tokens) -> Array[String]
+      def byte_characters: (Array[Token] escapes) -> Array[String]
+      def case_probes: (Array[String] elements, Encoding encoding) -> Array[String]
+      def case_variants: (String char, Encoding encoding) -> Array[String]
+      def letters_of: (String text) -> String
+      def decode_escape: (String escapes, Encoding encoding) -> String
+      def quietly: [T] (?WarningCollector collector) { () -> T } -> T
+    end
+
     class SuperclassRemoval
       include HeredocGuard
 

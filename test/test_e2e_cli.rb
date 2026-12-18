@@ -3460,6 +3460,162 @@ class TestE2ECLI < Minitest::Test
     end
   end
 
+  def test_regexp_config_directives_diff_mode_and_output_formats
+    with_clean_git_env do
+      Dir.mktmpdir do |dir|
+        init_git_repo(dir)
+
+        format_source = <<~'RUBY'
+          class Format
+            def self.code?(text)
+              /\A\d+\z/.match?(text)
+            end
+
+            def self.name?(text) = /^[a-z]+$/i.match?(text)
+          end
+        RUBY
+        write_file(dir, "lib/format.rb", format_source)
+        write_file(dir, "test/format_test.rb", <<~RUBY)
+          require "minitest/autorun"
+          require "format"
+
+          class FormatTest < Minitest::Test
+            def test_format
+              assert Format.code?("123")
+              refute Format.code?("x123")
+              refute Format.code?("")
+              assert Format.name?("Ab")
+            end
+          end
+        RUBY
+        test_cmd = "#{RbConfig.ruby} -Ilib:test test/format_test.rb"
+        write_file(dir, ".rbymtnts.yml", <<~YAML)
+          test_command: "#{test_cmd}"
+          disabled_mutators:
+            - method_body
+        YAML
+        run_git!(dir, "add", ".")
+        run_git!(dir, "commit", "-m", "initial")
+
+        # 1. Default config: each anchor and quantifier, and the flag of the pattern with letters
+        def_out, def_err, def_status = run_cli(["--list"], chdir: dir)
+        assert_equal 0, def_status.exitstatus, "stderr: #{def_err}"
+        assert_equal "", def_err
+        assert_equal <<~'TEXT', def_out
+          lib/format.rb:3 [regexp] \A -> 
+          lib/format.rb:3 [regexp] + -> *
+          lib/format.rb:3 [regexp] \z -> 
+          lib/format.rb:6 [regexp] ^ -> 
+          lib/format.rb:6 [regexp] + -> *
+          lib/format.rb:6 [regexp] $ -> 
+          lib/format.rb:6 [regexp] /i -> /
+          Total: 7 mutations (ignored: 2)
+        TEXT
+
+        # Run (text): the checks catch a leading character, empty input and another case, and nothing else
+        run_out, run_err, run_status = run_cli([], chdir: dir)
+        assert_equal 1, run_status.exitstatus, "stderr: #{run_err}\nstdout: #{run_out}"
+        assert_progress_only_stderr(run_err, expected_total: 7, workers: 1)
+        assert_includes run_out, "SURVIVED [regexp] lib/format.rb:3\n  -    /\\A\\d+\\z/.match?(text)\n  +    /\\A\\d+/.match?(text)\n"
+        assert_includes run_out, "SURVIVED [regexp] lib/format.rb:6\n  -  def self.name?(text) = /^[a-z]+$/i.match?(text)\n  +  def self.name?(text) = /[a-z]+$/i.match?(text)\n"
+        assert_includes run_out, "Summary: total=7 killed=3 survived=4 timeout=0 ignored=2 score=42.86%"
+
+        # 2. disabled_mutators drops regexp and counts its candidates as ignored: method_body(2) + 7
+        write_file(dir, ".rbymtnts.yml", <<~YAML)
+          test_command: "#{test_cmd}"
+          disabled_mutators:
+            - method_body
+            - regexp
+        YAML
+        dis_out, dis_err, dis_status = run_cli(["--list"], chdir: dir)
+        assert_equal 0, dis_status.exitstatus, "stderr: #{dis_err}"
+        assert_equal "Total: 0 mutations (ignored: 9)\n", dis_out
+
+        # 3. enabled_mutators and an ignore rule for one method: JSON list and run
+        write_file(dir, ".rbymtnts.yml", <<~YAML)
+          test_command: "#{test_cmd}"
+          enabled_mutators:
+            - regexp
+          disabled_mutators:
+            - method_body
+          ignore:
+            - path: lib/format.rb
+              method: Format.name?
+              mutators:
+                - regexp
+        YAML
+        json_out, json_err, json_status = run_cli(["--list", "--format", "json"], chdir: dir)
+        assert_equal 0, json_status.exitstatus, "stderr: #{json_err}"
+        list_json = JSON.parse(json_out)
+        assert_equal(
+          [
+            [3, "Format.code?", "\\A", "", ['    /\d+\z/.match?(text)']],
+            [3, "Format.code?", "+", "*", ['    /\A\d*\z/.match?(text)']],
+            [3, "Format.code?", "\\z", "", ['    /\A\d+/.match?(text)']]
+          ],
+          list_json["mutations"].map { |m| [m["start_line"], m["method_scope"], m["original"], m["replacement"], m["after_lines"]] }
+        )
+        assert_equal ["regexp"], list_json["mutations"].map { |m| m["mutator"] }.uniq
+        assert_equal 6, list_json["ignored"]
+
+        run_json_out, run_json_err, run_json_status = run_cli(["--format", "json"], chdir: dir)
+        assert_equal 1, run_json_status.exitstatus, "stderr: #{run_json_err}\nstdout: #{run_json_out}"
+        run_json = JSON.parse(run_json_out)
+        assert_equal %w[killed killed survived], run_json["mutations"].map { |m| m["status"] }
+        assert_equal 6, run_json.dig("summary", "ignored")
+
+        # 4. Branch change with an inline directive, and an uncommitted change to a pattern
+        write_file(dir, ".rbymtnts.yml", <<~YAML)
+          test_command: "#{test_cmd}"
+          disabled_mutators:
+            - method_body
+        YAML
+        run_git!(dir, "checkout", "-b", "feature")
+        branch_source = format_source.sub(/^end\n\z/, <<~'RUBY')
+
+            WORD = /\A[a-z]+\z/ # rbymtnts:disable regexp -- shared with the client
+
+            def self.slug?(text) = %r{\A[a-z-]*\z}.match?(text)
+          end
+        RUBY
+        write_file(dir, "lib/format.rb", branch_source)
+        run_git!(dir, "add", ".")
+        run_git!(dir, "commit", "-m", "add slug?")
+
+        write_file(dir, "lib/format.rb", branch_source.sub('/\A\d+\z/', '/\A\d+\z/m'))
+
+        # --uncommitted --list extracts only line 3 (method_body of code? is disabled, so counted as ignored)
+        unc_out, unc_err, unc_status = run_cli(["--uncommitted", "--list"], chdir: dir)
+        assert_equal 0, unc_status.exitstatus, "stderr: #{unc_err}"
+        assert_equal <<~'TEXT', unc_out
+          lib/format.rb:3 [regexp] \A -> 
+          lib/format.rb:3 [regexp] + -> *
+          lib/format.rb:3 [regexp] \z -> 
+          Total: 3 mutations (ignored: 1)
+        TEXT
+
+        # --base main --format json runs the branch and uncommitted lines; the directive-disabled pattern is ignored
+        base_out, base_err, base_status = run_cli(["--base", "main", "--format", "json"], chdir: dir)
+        assert_equal 1, base_status.exitstatus, "stderr: #{base_err}\nstdout: #{base_out}"
+        parsed = JSON.parse(base_out)
+        assert_equal(
+          [
+            ["regexp", 3, "\\A", "killed"],
+            ["regexp", 3, "+", "killed"],
+            ["regexp", 3, "\\z", "survived"],
+            ["regexp", 10, "\\A", "survived"],
+            ["regexp", 10, "*", "survived"],
+            ["regexp", 10, "\\z", "survived"],
+            ["regexp", 10, "}", "survived"]
+          ],
+          parsed["mutations"].map { |m| [m["mutator"], m["start_line"], m["original"], m["status"]] }
+        )
+        # Ignored: inline directive(3 + the flag) + disabled method_body on changed methods(2) = 6
+        assert_equal 6, parsed.dig("summary", "ignored")
+      end
+    end
+  end
+
   def test_collection_mutators_config_directives_diff_mode_and_output_formats
     with_clean_git_env do
       Dir.mktmpdir do |dir|
