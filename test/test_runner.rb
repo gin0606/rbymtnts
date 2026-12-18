@@ -1578,6 +1578,41 @@ class TestRunner < Minitest::Test
     end
   end
 
+  def test_cancels_before_opening_additional_worker_workspaces
+    Dir.mktmpdir do |parent|
+      dir = File.join(parent, "project")
+      tmp_root = File.join(parent, "tmpdir")
+      FileUtils.mkdir_p([File.join(dir, "lib"), tmp_root])
+      File.write(File.join(dir, "lib/sample.rb"), "def a; true; end\ndef b; false; end\n")
+
+      open_calls = 0
+      original_open = Rbymtnts::Workspace.method(:open)
+      Rbymtnts::Workspace.define_singleton_method(:open) do |*args, **kwargs, &block|
+        open_calls += 1
+        ws = original_open.call(*args, **kwargs, &block)
+        Process.kill("INT", Process.pid) if open_calls == 1
+        ws
+      end
+
+      previous_tmpdir = ENV["TMPDIR"]
+      ENV["TMPDIR"] = tmp_root
+      begin
+        stub = StubCommandRunner.new([])
+        config = Rbymtnts::Config.load(root: dir, test_command: "rake test", jobs: 3)
+        err = assert_raises(Rbymtnts::InterruptedError) do
+          Rbymtnts::Runner.new(config: config, root: dir, command_runner: stub).run
+        end
+        assert_equal "INT", err.signal_name
+        assert_equal 1, open_calls, "Must not start additional workspaces after cancellation"
+        assert_equal 0, stub.calls.size
+        assert_equal [], Dir.children(tmp_root)
+      ensure
+        Rbymtnts::Workspace.define_singleton_method(:open, original_open)
+        ENV["TMPDIR"] = previous_tmpdir
+      end
+    end
+  end
+
   def test_json_reporter_formats_run_result_and_list_with_all_fields
     Dir.mktmpdir do |dir|
       FileUtils.mkdir_p(File.join(dir, "lib"))

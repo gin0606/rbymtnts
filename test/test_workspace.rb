@@ -26,6 +26,7 @@ class TestWorkspace < Minitest::Test
         assert File.file?(File.join(ws.dir, "lib/sample.rb"))
         assert File.file?(File.join(ws.dir, "lib/generator.rb"))
         assert File.executable?(File.join(ws.dir, "exe/tool"))
+        assert_equal 0o755, File.stat(File.join(ws.dir, "exe/tool")).mode & 0o777
         assert File.symlink?(File.join(ws.dir, "lib/link.rb"))
         assert_equal "sample.rb", File.readlink(File.join(ws.dir, "lib/link.rb"))
         assert File.file?(File.join(ws.dir, "vendor/keep.rb"))
@@ -280,6 +281,11 @@ class TestWorkspace < Minitest::Test
 
       refute Dir.exist?(ws.dir)
       ws.cleanup
+
+      pre_removed = Rbymtnts::Workspace.open(src)
+      FileUtils.rm_rf(pre_removed.dir)
+      pre_removed.cleanup
+      refute Dir.exist?(pre_removed.dir)
     end
   end
 
