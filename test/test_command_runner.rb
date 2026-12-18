@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "test_helper"
+require "open3"
 require "rbconfig"
 require "tmpdir"
 
@@ -47,6 +48,33 @@ class TestCommandRunner < Minitest::Test
       ensure
         ENV["BUNDLE_GEMFILE"] = previous
       end
+    end
+  end
+
+  def test_unbundled_env_strips_inherited_bundle_path_and_preserves_custom_env
+    Dir.mktmpdir do |dir|
+      lib_dir = File.expand_path("../lib", __dir__)
+      script = <<~'RUBY'
+        require "rbconfig"
+        require "rbymtnts/command_runner"
+        cmd = %(#{RbConfig.ruby} -e 'puts [ENV.key?("BUNDLE_PATH"), ENV["APP_ROOT"]].join(":")')
+        res = Rbymtnts::CommandRunner.new.run(cmd, chdir: ARGV[0], timeout: 5.0)
+        abort res.stderr unless res.success?
+        puts res.stdout
+      RUBY
+      out, err, status = Bundler.with_unbundled_env do
+        Open3.capture3(
+          {"BUNDLE_PATH" => File.join(dir, "vendor/bundle"), "APP_ROOT" => dir},
+          RbConfig.ruby,
+          "-I#{lib_dir}",
+          "-e",
+          script,
+          dir
+        )
+      end
+
+      assert_predicate status, :success?, "stderr: #{err}\nstdout: #{out}"
+      assert_equal "false:#{dir}", out.strip
     end
   end
 

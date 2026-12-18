@@ -50,7 +50,7 @@ Or pass `--test-command` directly without a configuration file:
 bundle exec rbymtnts --test-command "bundle exec rspec" app/models/user.rb
 ```
 
-Each worker executes `test_command` inside an isolated temporary copy of your project using a clean Bundler environment (`Bundler.with_unbundled_env`), so include `bundle exec` in `test_command` when your project uses Bundler. Before testing mutations, `rbymtnts` runs a baseline test pass on every worker workspace; if the baseline fails or times out, execution stops immediately with exit code `2`.
+Each worker executes `test_command` inside an isolated temporary copy of your project using a clean Bundler environment (`Bundler.with_unbundled_env`), so include `bundle exec` in `test_command` when your project uses Bundler. If your project installs gems locally into `vendor/bundle` via `.bundle/config`, see [Projects Using Local `vendor/bundle`](#projects-using-local-vendorbundle-bundleconfig). Before testing mutations, `rbymtnts` runs a baseline test pass on every worker workspace; if the baseline fails or times out, execution stops immediately with exit code `2`.
 
 ## Usage
 
@@ -238,6 +238,39 @@ For a Rails application running parallel workers against separate test databases
      - storage
      - public/assets
    ```
+
+### Projects Using Local `vendor/bundle` (`.bundle/config`)
+
+`rbymtnts` excludes `.bundle` and `vendor/bundle` from temporary worker workspaces by default (`copy_exclude` is always merged with defaults, so even `copy_exclude: []` does not copy them) and runs `test_command` under `Bundler.with_unbundled_env`, which strips `BUNDLE_*` environment variables inherited from the outer shell.
+
+In projects configured with `bundle config set --local path vendor/bundle` (including CI setups such as `ruby/setup-ruby` with `bundler-cache: true`), running `test_command: bundle exec ...` fails on the baseline pass with `Bundler::GemNotFound` (exit code `2`)—even if `BUNDLE_PATH` is exported in the parent shell or `vendor/bundle` alone is symlinked into the workspace.
+
+To resolve gems from the original tree's `vendor/bundle` without changing workspace exclusions, set an **absolute** `BUNDLE_PATH` inside `test_command` (where it is evaluated after `Bundler.with_unbundled_env`):
+
+- **CLI override (convenient for CI or one-off runs):**
+
+  ```bash
+  bundle exec rbymtnts --test-command "BUNDLE_PATH=\"$PWD/vendor/bundle\" bundle exec rspec"
+  ```
+
+- **`.rbymtnts.yml` with a non-`BUNDLE_*` environment variable** (preserved across `Bundler.with_unbundled_env`):
+
+  ```yaml
+  test_command: BUNDLE_PATH="${APP_ROOT:?Set APP_ROOT to the project root}/vendor/bundle" bundle exec rspec
+  ```
+
+  ```bash
+  APP_ROOT="$PWD" bundle exec rbymtnts
+  ```
+
+Additional notes:
+
+- **Other `.bundle/config` settings**: Because `.bundle/config` is not copied, pass any other local Bundler settings required to materialize the bundle alongside `BUNDLE_PATH` inside `test_command`—most commonly `BUNDLE_WITHOUT` when excluded groups are not installed in `vendor/bundle` (for example, `BUNDLE_PATH="..." BUNDLE_WITHOUT=production bundle exec rspec`), or `BUNDLE_DEPLOYMENT=true` / `BUNDLE_FROZEN=true`.
+- **Do not point `BUNDLE_APP_CONFIG` at the original `.bundle` directory**: In Bundler's configuration precedence, local `.bundle/config` overrides environment variables, so a relative `BUNDLE_PATH: "vendor/bundle"` in `.bundle/config` overrides `ENV["BUNDLE_PATH"]` and fails inside the temporary workspace. It also exposes the original `.bundle/config` to modification if a test runs `bundle config --local`.
+- **Compatibility**: Passing `BUNDLE_PATH` inside `test_command` works with `bundle exec`, binstubs using `bundler/setup`, parallel workers (`-j`), and relative `path:` gems inside the project (which continue to load from each worker's mutated workspace copy).
+- **Side effects and write impact**:
+  - **`.bundle/config`**: Remains isolated and untouched when passing `BUNDLE_PATH` / `BUNDLE_WITHOUT` in `test_command` (without `BUNDLE_APP_CONFIG`); any `bundle config set --local` during tests writes only inside the temporary workspace.
+  - **`vendor/bundle`**: Normal `bundle exec` / `bundler/setup` test runs do not write to `vendor/bundle` (even when `vendor/bundle` is read-only). However, `BUNDLE_PATH` points directly to the original tree's `vendor/bundle` rather than a read-only mount or per-worker copy, so any test or subprocess that explicitly writes into `BUNDLE_PATH` or a gem directory (such as running `bundle install` or writing gem-internal caches) modifies the original `vendor/bundle` and can affect other parallel workers.
 
 ## Ignoring Mutations with Comments
 

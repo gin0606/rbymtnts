@@ -5,6 +5,7 @@ require "digest"
 require "json"
 require "open3"
 require "rbconfig"
+require "shellwords"
 require "stringio"
 require "tmpdir"
 require "fileutils"
@@ -4329,6 +4330,88 @@ class TestE2ECLI < Minitest::Test
     end
   end
 
+  def test_local_vendor_bundle_resolves_via_test_command_without_modifying_original_tree
+    Dir.mktmpdir do |tmp_root|
+      fake_home = File.join(tmp_root, "home")
+      dir = File.join(tmp_root, "app")
+      FileUtils.mkdir_p(fake_home)
+      FileUtils.mkdir_p(dir)
+      isolated_env = {"HOME" => fake_home}
+      ruby_cmd = Shellwords.escape(RbConfig.ruby)
+      bundle_exec_test = "#{ruby_cmd} -S bundle exec #{ruby_cmd} test/calc_test.rb"
+
+      build_local_gem(dir, "vendor_only_dep", "0.1.0", "module VendorOnlyDep; def self.scale(x); x * 2; end; end\n", env: isolated_env)
+      build_local_gem(dir, "prod_only_dep", "0.1.0", "module ProdOnlyDep; end\n", env: isolated_env)
+
+      write_file(dir, "Gemfile", <<~GEMFILE)
+        source "https://rubygems.org"
+        gem "vendor_only_dep", "0.1.0"
+        group :production do
+          gem "prod_only_dep", "0.1.0"
+        end
+      GEMFILE
+
+      write_file(dir, "lib/calc.rb", <<~RUBY)
+        require "vendor_only_dep"
+
+        class Calc
+          def self.compute(a, b)
+            VendorOnlyDep.scale(a + b)
+          end
+        end
+      RUBY
+
+      write_file(dir, "test/calc_test.rb", <<~RUBY)
+        $LOAD_PATH.unshift(File.expand_path("../lib", __dir__))
+        require "calc"
+
+        raise "expected 10" unless Calc.compute(2, 3) == 10
+        raise "expected 0" unless Calc.compute(0, 0) == 0
+      RUBY
+
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        test_command: #{bundle_exec_test}
+        paths:
+          - lib/calc.rb
+      YAML
+
+      bundle_cmd = [RbConfig.ruby, "-S", "bundle"]
+      run_unbundled_cmd!([*bundle_cmd, "config", "set", "--local", "path", "vendor/bundle"], chdir: dir, env: isolated_env)
+      run_unbundled_cmd!([*bundle_cmd, "config", "set", "--local", "without", "production"], chdir: dir, env: isolated_env)
+      run_unbundled_cmd!([*bundle_cmd, "install", "--local"], chdir: dir, env: isolated_env)
+
+      before = snapshot_tree(dir)
+
+      _out, fail_err, fail_status = run_cli([], chdir: dir, env: isolated_env)
+      assert_equal 2, fail_status.exitstatus, "stderr: #{fail_err}"
+      assert_includes fail_err, "vendor_only_dep"
+
+      vendor_bundle_dir = File.join(dir, "vendor/bundle")
+      dot_bundle_dir = File.join(dir, ".bundle")
+      begin
+        set_tree_writable(vendor_bundle_dir, writable: false)
+        set_tree_writable(dot_bundle_dir, writable: false)
+        test_cmd = 'BUNDLE_PATH="${APP_ROOT:?Set APP_ROOT to the project root}/vendor/bundle" ' \
+          "BUNDLE_WITHOUT=production #{bundle_exec_test}"
+        out, err, status = run_cli(
+          ["-j", "2", "--test-command", test_cmd],
+          chdir: dir,
+          env: isolated_env.merge("APP_ROOT" => dir)
+        )
+        assert_equal 0, status.exitstatus, "stderr: #{err}\nstdout: #{out}"
+        assert_includes out, "Summary: total=3 killed=3 survived=0 timeout=0 ignored=0 score=100.00%"
+      ensure
+        begin
+          set_tree_writable(vendor_bundle_dir, writable: true)
+        ensure
+          set_tree_writable(dot_bundle_dir, writable: true)
+        end
+      end
+
+      assert_equal before, snapshot_tree(dir), "Original vendor/bundle and .bundle/config must remain unchanged"
+    end
+  end
+
   private
 
   def run_cli(args, chdir:, env: {})
@@ -4432,5 +4515,43 @@ class TestE2ECLI < Minitest::Test
         full = File.join(root, rel)
         map[rel] = File.directory?(full) ? :dir : File.binread(full)
       end
+  end
+
+  def build_local_gem(project_dir, name, version, lib_code, env: {})
+    cache_dir = File.join(project_dir, "vendor/cache")
+    FileUtils.mkdir_p(cache_dir)
+    Dir.mktmpdir do |src_dir|
+      write_file(src_dir, "lib/#{name}.rb", lib_code)
+      write_file(src_dir, "#{name}.gemspec", <<~GEMSPEC)
+        Gem::Specification.new do |s|
+          s.name = "#{name}"
+          s.version = "#{version}"
+          s.summary = "Local test gem #{name}"
+          s.authors = ["Test"]
+          s.files = ["lib/#{name}.rb"]
+        end
+      GEMSPEC
+      run_unbundled_cmd!([RbConfig.ruby, "-S", "gem", "build", "#{name}.gemspec"], chdir: src_dir, env: env)
+      FileUtils.cp(File.join(src_dir, "#{name}-#{version}.gem"), cache_dir)
+    end
+  end
+
+  def run_unbundled_cmd!(cmd, chdir:, env: {})
+    out, err, status = Bundler.with_unbundled_env { Open3.capture3(env, *cmd, chdir: chdir) }
+    assert status.success?, "Command failed (#{status.exitstatus}): #{cmd.join(" ")}\nstdout: #{out}\nstderr: #{err}"
+  end
+
+  def set_tree_writable(root, writable:)
+    return unless File.exist?(root)
+
+    paths = [root] + Dir.glob("**/*", File::FNM_DOTMATCH, base: root)
+      .reject { |entry| entry.end_with?("/.", "/..") || entry == "." || entry == ".." }
+      .map { |rel| File.join(root, rel) }
+    ordered = writable ? paths.sort_by(&:length) : paths.sort_by { |p| -p.length }
+    ordered.each do |path|
+      mode = File.stat(path).mode & 0o777
+      new_mode = writable ? (mode | 0o200) : (mode & ~0o222)
+      File.chmod(new_mode, path)
+    end
   end
 end

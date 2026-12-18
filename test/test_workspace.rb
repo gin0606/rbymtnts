@@ -13,6 +13,7 @@ class TestWorkspace < Minitest::Test
       create_file(src, "lib/sample.rb", "true\n")
       create_file(src, "exe/tool", "#!/usr/bin/env ruby\n", mode: 0o755)
       create_file(src, ".git/HEAD", "ref: refs/heads/main\n")
+      create_file(src, ".bundle/config", "---\nBUNDLE_PATH: \"vendor/bundle\"\n")
       create_file(src, "tmp/cache.txt", "cached\n")
       create_file(src, "vendor/bundle/gem.rb", "gem\n")
       create_file(src, "vendor/keep.rb", "keep\n")
@@ -34,6 +35,7 @@ class TestWorkspace < Minitest::Test
         assert File.file?(File.join(ws.dir, "vendor/keep.rb"))
 
         refute File.exist?(File.join(ws.dir, ".git"))
+        refute File.exist?(File.join(ws.dir, ".bundle"))
         refute File.exist?(File.join(ws.dir, "tmp"))
         refute File.exist?(File.join(ws.dir, "vendor/bundle"))
         refute File.exist?(File.join(ws.dir, "custom_ignored"))
