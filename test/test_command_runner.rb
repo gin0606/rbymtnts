@@ -430,4 +430,166 @@ class TestCommandRunner < Minitest::Test
       end
     end
   end
+
+  def test_cancel_returns_before_kill_grace_when_multiple_processes_exit_on_sigterm
+    Dir.mktmpdir do |dir|
+      pid_files = [File.join(dir, "fast1.pid"), File.join(dir, "fast2.pid")]
+      runner = Rbymtnts::CommandRunner.new(kill_grace: 2.0)
+
+      threads = pid_files.map do |pf|
+        Thread.new do
+          runner.run(
+            "#{RbConfig.ruby} -e 'File.write(#{"#{pf}.tmp".inspect}, Process.pid.to_s); File.rename(#{"#{pf}.tmp".inspect}, #{pf.inspect}); sleep 4'",
+            chdir: dir,
+            timeout: 10.0
+          )
+        rescue Rbymtnts::InterruptedError => e
+          e
+        end
+      end
+
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5.0
+      sleep 0.02 until pid_files.all? { |pf| File.file?(pf) } || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+      assert pid_files.all? { |pf| File.file?(pf) }, "Expected both child processes to start"
+
+      cancel_started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      runner.cancel(signal_name: "TERM", force: false)
+      cancel_elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - cancel_started
+      results = threads.map(&:value)
+
+      assert_operator cancel_elapsed, :<, 1.5, "Graceful cancel of responsive processes must not sleep full kill_grace"
+      results.each do |res|
+        assert_instance_of Rbymtnts::InterruptedError, res
+        assert_equal "TERM", res.signal_name
+      end
+    end
+  end
+
+  def test_force_cancel_interrupts_grace_wait_for_multiple_stubborn_processes
+    Dir.mktmpdir do |dir|
+      pid_files = [File.join(dir, "stubborn1.pid"), File.join(dir, "stubborn2.pid")]
+      runner = Rbymtnts::CommandRunner.new(kill_grace: 5.0)
+
+      threads = pid_files.map do |pf|
+        Thread.new do
+          runner.run(
+            "#{RbConfig.ruby} -e 'trap(\"TERM\") {}; File.write(#{"#{pf}.tmp".inspect}, Process.pid.to_s); File.rename(#{"#{pf}.tmp".inspect}, #{pf.inspect}); sleep 4'",
+            chdir: dir,
+            timeout: 10.0
+          )
+        rescue Rbymtnts::InterruptedError => e
+          e
+        end
+      end
+
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5.0
+      sleep 0.02 until pid_files.all? { |pf| File.file?(pf) } || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+      assert pid_files.all? { |pf| File.file?(pf) }, "Expected both stubborn processes to start"
+
+      pids = pid_files.map { |pf| Integer(File.read(pf).strip) }
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      graceful_thread = Thread.new { runner.cancel(signal_name: "INT", force: false) }
+      sleep 0.05
+      runner.cancel(signal_name: "INT", force: true)
+      graceful_thread.join
+      results = threads.map(&:value)
+      elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+
+      assert_operator elapsed, :<, 2.0, "Force cancel must interrupt multi-process grace wait"
+      results.each do |res|
+        assert_instance_of Rbymtnts::InterruptedError, res
+        assert_equal "INT", res.signal_name
+      end
+      pids.each do |pid|
+        assert wait_until_process_exits(pid), "Force-cancelled process #{pid} must be terminated"
+      end
+    end
+  end
+
+  # SUSPECTED_BUG: CommandRunner#terminate_process_groups returns immediately after sending SIGKILL
+  # when the direct child has already exited, leaving a lingering grandchild process group alive
+  # briefly before the OS finishes terminating/reaping it.
+  # Expected behavior: terminate_process_groups waits (up to a finite timeout) until group_alive?(pid)
+  # becomes false on both SIGTERM->SIGKILL and force: true paths.
+  # Evidence: direct child exit + stubborn grandchild reproduction leaves the process group alive
+  # immediately after run/cancel(force: true) returns.
+  def test_suspected_bug_sigkill_returns_before_lingering_grandchild_group_exits
+    Dir.mktmpdir do |dir|
+      # Normal SIGTERM -> SIGKILL path
+      pid_file = File.join(dir, "orphan_normal.pid")
+      script = File.join(dir, "spawn_orphan_normal.rb")
+      child_code = "trap('TERM') {}; File.write(#{"#{pid_file}.tmp".inspect}, \"\#{Process.pid}:\#{Process.getpgrp}\"); File.rename(#{"#{pid_file}.tmp".inspect}, #{pid_file.inspect}); sleep 4"
+      File.write(script, <<~RUBY)
+        child = Process.spawn(#{RbConfig.ruby.inspect}, "-e", #{child_code.inspect})
+        Process.detach(child)
+        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 2.0
+        sleep 0.01 until File.file?(#{pid_file.inspect}) || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+      RUBY
+
+      runner = Rbymtnts::CommandRunner.new(kill_grace: 0.05)
+      result = runner.run("#{RbConfig.ruby} #{script}", chdir: dir, timeout: 5.0)
+      assert_predicate result, :success?
+      assert File.file?(pid_file)
+
+      grandchild_pid, pgid = File.read(pid_file).strip.split(":").map { |v| Integer(v) }
+      begin
+        assert process_group_alive?(pgid), "Current buggy behavior: lingering grandchild group is still alive right after SIGKILL return"
+      ensure
+        begin
+          Process.kill("KILL", -pgid)
+        rescue Errno::ESRCH, Errno::EPERM
+          nil
+        end
+        wait_until_process_exits(grandchild_pid)
+      end
+
+      # force: true immediate SIGKILL path
+      force_pid_file = File.join(dir, "orphan_force.pid")
+      force_script = File.join(dir, "spawn_orphan_force.rb")
+      force_child_code = "trap('TERM') {}; File.write(#{"#{force_pid_file}.tmp".inspect}, \"\#{Process.pid}:\#{Process.getpgrp}\"); File.rename(#{"#{force_pid_file}.tmp".inspect}, #{force_pid_file.inspect}); sleep 4"
+      File.write(force_script, <<~RUBY)
+        child = Process.spawn(#{RbConfig.ruby.inspect}, "-e", #{force_child_code.inspect})
+        Process.detach(child)
+        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 2.0
+        sleep 0.01 until File.file?(#{force_pid_file.inspect}) || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+      RUBY
+
+      force_runner = Rbymtnts::CommandRunner.new(kill_grace: 5.0)
+      run_thread = Thread.new do
+        force_runner.run("#{RbConfig.ruby} #{force_script}", chdir: dir, timeout: 10.0)
+      rescue Rbymtnts::InterruptedError => e
+        e
+      end
+
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5.0
+      sleep 0.01 until File.file?(force_pid_file) || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+      assert File.file?(force_pid_file)
+      sleep 0.1
+
+      force_gc_pid, force_pgid = File.read(force_pid_file).strip.split(":").map { |v| Integer(v) }
+      begin
+        force_runner.cancel(signal_name: "INT", force: true)
+        assert process_group_alive?(force_pgid), "Current buggy behavior: force SIGKILL returns while lingering grandchild group is still alive"
+      ensure
+        run_thread.join
+        begin
+          Process.kill("KILL", -force_pgid)
+        rescue Errno::ESRCH, Errno::EPERM
+          nil
+        end
+        wait_until_process_exits(force_gc_pid)
+      end
+    end
+  end
+
+  private
+
+  def process_group_alive?(pgid)
+    Process.kill(0, -pgid)
+    true
+  rescue Errno::ESRCH
+    false
+  rescue Errno::EPERM
+    true
+  end
 end
