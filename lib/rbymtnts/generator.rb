@@ -135,8 +135,12 @@ module Rbymtnts
       decoded.split("\n", -1).map { |line| line.chomp("\r") }
     end
 
+    # Mutators that rewrite ClassNode/ModuleNode bodies during the outer node visit must use the body's nil method_scope.
     def mutation_method_scope(node, mutator, method_scope)
-      if (node.is_a?(Prism::ClassNode) || node.is_a?(Prism::ModuleNode)) && Mutators::ClassDeclaration === mutator
+      return method_scope unless node.is_a?(Prism::ClassNode) || node.is_a?(Prism::ModuleNode)
+
+      case mutator
+      when Mutators::ClassDeclaration, Mutators::RescueBody
         nil
       else
         method_scope

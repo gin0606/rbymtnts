@@ -627,7 +627,7 @@ class TestMethodScopeResolver < Minitest::Test
     end
   end
 
-  def test_characterizes_rescue_body_method_scope_under_def_singleton_class_suspected_bug
+  def test_resets_method_scope_to_nil_for_rescue_body_in_nested_class_and_module_bodies
     source = <<~RUBY
       class Outer
         def build(obj)
@@ -750,29 +750,26 @@ class TestMethodScopeResolver < Minitest::Test
     assert_equal ["ScopedMod#mod_work"], scopes_by.call(":scoped_mod_def_postfix")
     assert_equal ["ScopedMod#mod_work"], scopes_by.call(":scoped_mod_def_clause")
 
-    # SUSPECTED_BUG: RescueBody mutates ClassNode/ModuleNode bodies during the ClassNode/ModuleNode visit,
-    # where MethodScopeResolver yields the enclosing method_scope. Generator#mutation_method_scope currently
-    # resets only ClassDeclaration mutators to nil, so rescue_body inside nested class/module bodies inherits
-    # the outer method_scope ("Outer#build" / "#top_fn") instead of nil, disagreeing with other body mutators.
-    assert_equal ["Outer#build"], scopes_by.call(":inner_postfix")
-    assert_equal ["Outer#build"], scopes_by.call(":inner_begin_clause")
-    assert_equal ["Outer#build"], scopes_by.call(":inner_class_clause")
-    assert_equal ["Outer#build"], scopes_by.call(":scoped_inner_postfix")
-    assert_equal ["Outer#build"], scopes_by.call(":scoped_inner_clause")
-    assert_equal ["Outer#build"], scopes_by.call(":mod_postfix")
-    assert_equal ["Outer#build"], scopes_by.call(":mod_begin_clause")
-    assert_equal ["Outer#build"], scopes_by.call(":mod_body_clause")
-    assert_equal ["Outer#build"], scopes_by.call(":block_inner_postfix")
-    assert_equal ["Outer#build"], scopes_by.call(":block_inner_clause")
-    assert_equal ["Outer#build"], scopes_by.call(":block_mod_postfix")
-    assert_equal ["Outer#build"], scopes_by.call(":block_mod_clause")
-    assert_equal ["#top_fn"], scopes_by.call(":top_inner_postfix")
-    assert_equal ["#top_fn"], scopes_by.call(":top_inner_clause")
-    assert_equal ["#top_fn"], scopes_by.call(":top_mod_postfix")
-    assert_equal ["#top_fn"], scopes_by.call(":top_mod_clause")
+    # RescueBody on ClassNode/ModuleNode under `def -> class << obj` resets method_scope to nil.
+    assert_equal [nil], scopes_by.call(":inner_postfix")
+    assert_equal [nil], scopes_by.call(":inner_begin_clause")
+    assert_equal [nil], scopes_by.call(":inner_class_clause")
+    assert_equal [nil], scopes_by.call(":scoped_inner_postfix")
+    assert_equal [nil], scopes_by.call(":scoped_inner_clause")
+    assert_equal [nil], scopes_by.call(":mod_postfix")
+    assert_equal [nil], scopes_by.call(":mod_begin_clause")
+    assert_equal [nil], scopes_by.call(":mod_body_clause")
+    assert_equal [nil], scopes_by.call(":block_inner_postfix")
+    assert_equal [nil], scopes_by.call(":block_inner_clause")
+    assert_equal [nil], scopes_by.call(":block_mod_postfix")
+    assert_equal [nil], scopes_by.call(":block_mod_clause")
+    assert_equal [nil], scopes_by.call(":top_inner_postfix")
+    assert_equal [nil], scopes_by.call(":top_inner_clause")
+    assert_equal [nil], scopes_by.call(":top_mod_postfix")
+    assert_equal [nil], scopes_by.call(":top_mod_clause")
   end
 
-  def test_characterizes_ignore_rule_for_rescue_body_under_def_singleton_class_suspected_bug
+  def test_ignore_rule_excludes_sclass_rescue_body_but_keeps_nested_class_and_module_rescue_body
     Dir.mktmpdir do |dir|
       FileUtils.mkdir_p(File.join(dir, "lib"))
       File.write(File.join(dir, "lib/sample.rb"), <<~RUBY)
@@ -817,9 +814,10 @@ class TestMethodScopeResolver < Minitest::Test
       refute rescue_muts.any? { |m| m["before_lines"].join("\n").include?(":direct_mod") }
       refute rescue_muts.any? { |m| m["before_lines"].join("\n").include?(":sclass_clause") }
 
-      # SUSPECTED_BUG: Nested class/module body rescue_body mutations should stay active with method_scope: nil,
-      # matching other mutators in the same bodies, but are currently ignored because they inherit "Outer#build".
-      assert_empty rescue_muts
+      # Nested class/module body rescue_body mutations stay active with method_scope: nil.
+      assert_equal [":inner_mod", ":inner_clause", ":mod_inline", ":mod_clause"],
+        rescue_muts.map { |m| m["original"] }
+      assert(rescue_muts.all? { |m| m["method_scope"].nil? })
     end
   end
 end
