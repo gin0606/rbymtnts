@@ -50,7 +50,7 @@ Or pass `--test-command` directly without a configuration file:
 bundle exec rbymtnts --test-command "bundle exec rspec" app/models/user.rb
 ```
 
-Each worker executes `test_command` inside an isolated temporary copy of your project using a clean Bundler environment (`Bundler.with_unbundled_env`), so include `bundle exec` in `test_command` when your project uses Bundler. If your project installs gems locally into `vendor/bundle` via `.bundle/config`, see [Projects Using Local `vendor/bundle`](#projects-using-local-vendorbundle-bundleconfig). Before testing mutations, `rbymtnts` runs a baseline test pass on every worker workspace; if the baseline fails or times out, execution stops immediately with exit code `2`.
+Each worker executes `test_command` inside an isolated temporary copy of your project using a clean Bundler environment (`Bundler.with_unbundled_env`), so include `bundle exec` in `test_command` when your project uses Bundler. If your project installs gems locally into `vendor/bundle` via `.bundle/config`, see [Projects Using Local `vendor/bundle`](#projects-using-local-vendorbundle-bundleconfig). If your tests read frontend assets from `node_modules`, see [Tests Depending on `node_modules`](#tests-depending-on-node_modules). Before testing mutations, `rbymtnts` runs a baseline test pass on every worker workspace; if the baseline fails or times out, execution stops immediately with exit code `2`.
 
 ## Usage
 
@@ -159,7 +159,7 @@ Unknown configuration keys are rejected with exit code `2`.
 | `exclude` | Array of Strings | `[]` | Path or glob patterns excluded from mutation generation. Excluded files are still copied into worker workspaces. |
 | `jobs` | Integer (`>= 1`) | `1` | Number of parallel worker workspaces/threads (capped at the number of active mutations). Overridden by `-j` / `--jobs`. |
 | `timeout` | Positive Number | auto (`max(baseline * 5.0, 30.0)`) | Timeout in seconds per test command invocation (also applied to baseline runs when explicitly set). Overridden by `--timeout`. |
-| `copy_exclude` | Array of Strings | `[.git, tmp, log, node_modules, .bundle, vendor/bundle, .axon]` | Additional path/glob patterns (matching dotfiles) skipped when copying the project into temporary workspaces. Merged with defaults; matched paths are also excluded from mutation discovery. |
+| `copy_exclude` | Array of Strings | `[.git, tmp, log, node_modules, .bundle, vendor/bundle, .axon]` | Additional path/glob patterns (matching dotfiles) skipped when copying the project into temporary workspaces. Merged with defaults (even `copy_exclude: []` keeps the default exclusions); matched paths are also excluded from mutation discovery. |
 | `enabled_mutators` | Array of Strings | `[]` | Opt-in mutator identifiers added to the default mutator set. Enabling an already-default mutator is allowed; listing the same identifier in both `enabled_mutators` and `disabled_mutators`, or using an unknown identifier, fails with exit code `2`. |
 | `disabled_mutators` | Array of Strings | `[]` | Mutator identifiers disabled globally across all files. Disabling an unselected opt-in mutator is allowed (unselected opt-in mutators are not generated or counted in `ignored`). |
 | `ignore` | Array of Mappings | `[]` | Fine-grained ignore rules (see below). |
@@ -271,6 +271,36 @@ Additional notes:
 - **Side effects and write impact**:
   - **`.bundle/config`**: Remains isolated and untouched when passing `BUNDLE_PATH` / `BUNDLE_WITHOUT` in `test_command` (without `BUNDLE_APP_CONFIG`); any `bundle config set --local` during tests writes only inside the temporary workspace.
   - **`vendor/bundle`**: Normal `bundle exec` / `bundler/setup` test runs do not write to `vendor/bundle` (even when `vendor/bundle` is read-only). However, `BUNDLE_PATH` points directly to the original tree's `vendor/bundle` rather than a read-only mount or per-worker copy, so any test or subprocess that explicitly writes into `BUNDLE_PATH` or a gem directory (such as running `bundle install` or writing gem-internal caches) modifies the original `vendor/bundle` and can affect other parallel workers.
+
+### Tests Depending on `node_modules`
+
+`rbymtnts` excludes the root-level `node_modules` directory from temporary worker workspaces by default. Because `copy_exclude` is always merged with the defaults, setting `copy_exclude: []` does **not** remove `node_modules` from the exclusion list.
+
+When tests read frontend assets during execution—for example, Rails request or system specs that render views or compile stylesheets importing files from `node_modules` (such as `node_modules/pkg/styles.scss`)—the same tests can pass in the original working tree but fail on the baseline pass in `rbymtnts` with missing-file or asset-load errors (such as `ENOENT`) and exit code `2`.
+
+To share the original tree's `node_modules` without copying it into each worker workspace, create a symlink to it inside `test_command` only when it does not already exist. Each worker reuses its temporary workspace across the baseline pass and every subsequent mutant run, so checking `[ ! -L node_modules ]` keeps the command idempotent on repeated invocations. Pass the original project root as an **absolute** path (relative paths will not resolve inside the temporary workspace):
+
+- **CLI override (convenient for CI or one-off runs):**
+
+  ```bash
+  bundle exec rbymtnts --test-command "if [ ! -L node_modules ]; then ln -s \"$PWD/node_modules\" node_modules; fi && bundle exec rspec"
+  ```
+
+- **`.rbymtnts.yml` with a non-`BUNDLE_*` environment variable** (preserved across `Bundler.with_unbundled_env`):
+
+  ```yaml
+  test_command: 'if [ ! -L node_modules ]; then ln -s "${APP_ROOT:?Set APP_ROOT to the project root}/node_modules" node_modules; fi && bundle exec rspec'
+  ```
+
+  ```bash
+  APP_ROOT="$PWD" bundle exec rbymtnts
+  ```
+
+Additional notes:
+
+- **Not read-only (write impact on the original tree and other workers)**: The symlink points directly to the original working tree's `node_modules` directory rather than a read-only mount or per-worker copy. Any test, asset compiler, or subprocess that writes under `node_modules` (such as tool caches in `node_modules/.cache` or generated files) modifies the original tree's `node_modules`, leaves those files behind after the run, and can affect other parallel workers (`-j`). When cleaning up temporary workspaces, `rbymtnts` removes only the symlink itself and does not delete the original `node_modules`.
+- **Monorepos and local dependencies**: In monorepos (such as Yarn or pnpm workspaces) or projects with locally linked dependencies, symlinks inside the original `node_modules` resolve relative to the original working tree rather than the worker's temporary copy. Requiring or importing a local workspace package through the symlinked `node_modules` can therefore read files from the original tree instead of the worker's isolated copy.
+- **Opt-in via `test_command`**: Because whether sharing `node_modules` is safe depends on how your project and tests use it (not solely on the package manager), `rbymtnts` keeps `node_modules` excluded by default and does not provide a built-in sharing setting.
 
 ## Ignoring Mutations with Comments
 
