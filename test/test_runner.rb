@@ -117,6 +117,15 @@ class TestRunner < Minitest::Test
     end
   end
 
+  def test_list_result_defaults_ignored_count_to_zero_and_freezes_mutations
+    mutations = Rbymtnts::Generator.new.generate("lib/a.rb", "true\n")
+    result = Rbymtnts::ListResult.new(mutations: mutations)
+
+    assert_equal mutations, result.mutations
+    assert_predicate result.mutations, :frozen?
+    assert_equal 0, result.ignored_count
+  end
+
   def test_run_requires_test_command
     Dir.mktmpdir do |dir|
       config = Rbymtnts::Config.load(root: dir, list: true)
