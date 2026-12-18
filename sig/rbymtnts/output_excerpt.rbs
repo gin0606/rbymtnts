@@ -1,0 +1,13 @@
+module Rbymtnts
+  module OutputExcerpt
+    MAX_BYTES: Integer
+    HEAD_BYTES: Integer
+    TRUNCATION_MARKER: String
+    TAIL_BYTES: Integer
+
+    def self.truncate: (String text) -> String
+
+    private def self.head_slice: (String str, Integer max_bytes) -> String
+    private def self.tail_slice: (String str, Integer max_bytes) -> String
+  end
+end

@@ -17,6 +17,7 @@ class TestCLI < Minitest::Test
             -j, --jobs N                     Number of parallel workers (default: 1)
                 --timeout SECONDS            Timeout in seconds per mutant
                 --format FORMAT              Output format: text or json (default: text)
+                --include-output             Include truncated stdout/stderr excerpts in JSON output
                 --base REF                   Mutate only lines changed since merge-base with REF (including uncommitted and untracked)
                 --uncommitted                Mutate only uncommitted changes (staged, unstaged, untracked)
                 --list                       List generated mutations without running tests
@@ -347,6 +348,152 @@ class TestCLI < Minitest::Test
       assert_equal 2, Rbymtnts::CLI.run(["--format", "yaml", "--list"], stdout: out_fmt, stderr: err_fmt, root: dir)
       assert_equal "", out_fmt.string
       assert_match(/format must be one of text, json/, err_fmt.string)
+    end
+  end
+
+  def test_json_output_records_exit_info_and_optional_output_excerpts
+    Dir.mktmpdir do |dir|
+      write_file(dir, "lib/cases.rb", <<~RUBY)
+        class Cases
+          def self.survived_flag
+            true
+          end
+
+          def self.exit_code_flag
+            true
+          end
+
+          def self.signal_flag
+            true
+          end
+
+          def self.timeout_flag
+            true
+          end
+        end
+      RUBY
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        disabled_mutators:
+          - method_body
+      YAML
+      write_file(dir, "check.rb", <<~'RUBY')
+        require_relative "lib/cases"
+
+        unless Cases.exit_code_flag
+          $stdout.binmode
+          $stderr.binmode
+          $stdout.write("HEAD_OUT:" + ("あ" * 2000) + ":TAIL_OUT")
+          $stderr.write(("HEAD_ERR:" + ("😀" * 1500)).b + "\xFF".b + ":TAIL_ERR".b)
+          $stdout.flush
+          $stderr.flush
+          exit 7
+        end
+
+        unless Cases.signal_flag
+          $stdout.write("BEFORE_KILL_OUT")
+          $stderr.write("BEFORE_KILL_ERR")
+          $stdout.flush
+          $stderr.flush
+          Process.kill("KILL", Process.pid)
+        end
+
+        unless Cases.timeout_flag
+          $stdout.write("BEFORE_TIMEOUT_OUT")
+          $stderr.write("BEFORE_TIMEOUT_ERR")
+          $stdout.flush
+          $stderr.flush
+          sleep 5.0
+        end
+
+        $stdout.write("SURVIVED_OUT")
+        $stderr.write("SURVIVED_ERR")
+        exit 0
+      RUBY
+
+      test_cmd = "#{RbConfig.ruby} --disable-gems check.rb"
+
+      # Default --format json: records exit_status & termsig, omits stdout_excerpt & stderr_excerpt
+      out_default = StringIO.new
+      err_default = StringIO.new
+      code_default = Rbymtnts::CLI.run(
+        ["--test-command", test_cmd, "--timeout", "0.4", "--format", "json"],
+        stdout: out_default,
+        stderr: err_default,
+        root: dir
+      )
+      assert_equal 1, code_default, "stderr: #{err_default.string}"
+      parsed_default = JSON.parse(out_default.string)
+      assert_equal(
+        {"total" => 4, "killed" => 2, "survived" => 1, "timeout" => 1, "ignored" => 4, "score" => 75.0},
+        parsed_default["summary"]
+      )
+      by_scope = parsed_default["mutations"].each_with_object({}) { |m, h| h[m["method_scope"]] = m }
+      assert_equal ["survived", 0, nil], by_scope.fetch("Cases.survived_flag").values_at("status", "exit_status", "termsig")
+      assert_equal ["killed", 7, nil], by_scope.fetch("Cases.exit_code_flag").values_at("status", "exit_status", "termsig")
+      assert_equal ["killed", nil, Signal.list["KILL"]], by_scope.fetch("Cases.signal_flag").values_at("status", "exit_status", "termsig")
+      assert_equal ["timeout", nil, Signal.list["TERM"]], by_scope.fetch("Cases.timeout_flag").values_at("status", "exit_status", "termsig")
+      parsed_default["mutations"].each do |entry|
+        assert entry.key?("exit_status")
+        assert entry.key?("termsig")
+        refute entry.key?("stdout_excerpt")
+        refute entry.key?("stderr_excerpt")
+      end
+
+      # --include-output --format json: includes safely truncated UTF-8 excerpts without changing verdict/score/exit code
+      out_inc = StringIO.new
+      err_inc = StringIO.new
+      code_inc = Rbymtnts::CLI.run(
+        ["--test-command", test_cmd, "--timeout", "0.4", "--format", "json", "--include-output"],
+        stdout: out_inc,
+        stderr: err_inc,
+        root: dir
+      )
+      assert_equal 1, code_inc, "stderr: #{err_inc.string}"
+      parsed_inc = JSON.parse(out_inc.string)
+      assert_equal parsed_default["summary"], parsed_inc["summary"]
+      inc_by_scope = parsed_inc["mutations"].each_with_object({}) { |m, h| h[m["method_scope"]] = m }
+
+      assert_equal "SURVIVED_OUT", inc_by_scope.fetch("Cases.survived_flag")["stdout_excerpt"]
+      assert_equal "SURVIVED_ERR", inc_by_scope.fetch("Cases.survived_flag")["stderr_excerpt"]
+
+      exit_entry = inc_by_scope.fetch("Cases.exit_code_flag")
+      assert_equal ["killed", 7, nil], exit_entry.values_at("status", "exit_status", "termsig")
+      [
+        [exit_entry["stdout_excerpt"], "HEAD_OUT:", ":TAIL_OUT"],
+        [exit_entry["stderr_excerpt"], "HEAD_ERR:", ":TAIL_ERR"]
+      ].each do |excerpt, head_tag, tail_tag|
+        assert_equal Encoding::UTF_8, excerpt.encoding
+        assert_predicate excerpt, :valid_encoding?
+        assert_operator excerpt.bytesize, :<=, 4096
+        assert excerpt.start_with?(head_tag)
+        assert_includes excerpt, Rbymtnts::OutputExcerpt::TRUNCATION_MARKER
+        assert excerpt.end_with?(tail_tag)
+      end
+      refute_includes exit_entry["stdout_excerpt"], "\uFFFD"
+      assert_includes exit_entry["stderr_excerpt"], "\uFFFD"
+
+      assert_equal "BEFORE_KILL_OUT", inc_by_scope.fetch("Cases.signal_flag")["stdout_excerpt"]
+      assert_equal "BEFORE_KILL_ERR", inc_by_scope.fetch("Cases.signal_flag")["stderr_excerpt"]
+      assert_equal "BEFORE_TIMEOUT_OUT", inc_by_scope.fetch("Cases.timeout_flag")["stdout_excerpt"]
+      assert_equal "BEFORE_TIMEOUT_ERR", inc_by_scope.fetch("Cases.timeout_flag")["stderr_excerpt"]
+
+      # --include-output with --list --format json keeps list schema free of execution/output fields
+      out_list = StringIO.new
+      err_list = StringIO.new
+      code_list = Rbymtnts::CLI.run(
+        ["--list", "--format", "json", "--include-output"],
+        stdout: out_list,
+        stderr: err_list,
+        root: dir
+      )
+      assert_equal 0, code_list, "stderr: #{err_list.string}"
+      list_parsed = JSON.parse(out_list.string)
+      list_parsed["mutations"].each do |entry|
+        refute entry.key?("exit_status")
+        refute entry.key?("termsig")
+        refute entry.key?("stdout_excerpt")
+        refute entry.key?("stderr_excerpt")
+      end
     end
   end
 

@@ -485,10 +485,17 @@ module Rbymtnts
         @command_runner.run(test_command, chdir: workspace.dir, timeout: timeout, env: env)
       end
 
+      stdout_excerpt = @config.include_output? ? cmd_result.stdout : nil
+      stderr_excerpt = @config.include_output? ? cmd_result.stderr : nil
+
       MutationResult.new(
         mutation: mutation,
         status: classify(cmd_result),
-        duration: cmd_result.duration
+        duration: cmd_result.duration,
+        exit_status: cmd_result.exit_status,
+        termsig: cmd_result.termsig,
+        stdout_excerpt: stdout_excerpt,
+        stderr_excerpt: stderr_excerpt
       )
     end
 

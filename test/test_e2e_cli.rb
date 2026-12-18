@@ -364,6 +364,7 @@ class TestE2ECLI < Minitest::Test
       assert_includes out_help, "--test-command"
       assert_includes out_help, "--jobs"
       assert_includes out_help, "--format"
+      assert_includes out_help, "--include-output"
       assert_includes out_help, "--base"
       assert_includes out_help, "--uncommitted"
 
@@ -4230,6 +4231,84 @@ class TestE2ECLI < Minitest::Test
         # Ignored: symbol_literal inline(1) + method_body(2)
         assert_equal 3, parsed.dig("summary", "ignored")
       end
+    end
+  end
+
+  def test_json_exit_info_and_include_output_via_exe_subprocess
+    Dir.mktmpdir do |dir|
+      write_file(dir, "lib/probe.rb", <<~RUBY)
+        class Probe
+          def self.fail_code
+            true
+          end
+
+          def self.fail_signal
+            true
+          end
+
+          def self.fail_timeout
+            true
+          end
+        end
+      RUBY
+      write_file(dir, "check.rb", <<~RUBY)
+        require_relative "lib/probe"
+
+        unless Probe.fail_code
+          $stdout.write("LOAD_ERR:" + ("あ" * 2000) + ":RSPEC_FAILURE")
+          $stderr.write("STDERR_HEAD:" + ("😀" * 1500) + ":STDERR_TAIL")
+          exit 2
+        end
+
+        unless Probe.fail_signal
+          $stdout.write("SIG_OUT")
+          $stdout.flush
+          Process.kill("KILL", Process.pid)
+        end
+
+        sleep 4.0 unless Probe.fail_timeout
+        exit 0
+      RUBY
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        test_command: "#{RbConfig.ruby} --disable-gems check.rb"
+        disabled_mutators:
+          - method_body
+      YAML
+
+      # All detected (2 killed + 1 timeout) -> exit 0, score 100.0
+      out_default, err_default, status_default = run_cli(["--timeout", "0.5", "--format", "json"], chdir: dir)
+      assert_equal 0, status_default.exitstatus, "stderr: #{err_default}\nstdout: #{out_default}"
+      parsed_default = JSON.parse(out_default)
+      assert_equal(
+        {"total" => 3, "killed" => 2, "survived" => 0, "timeout" => 1, "ignored" => 3, "score" => 100.0},
+        parsed_default["summary"]
+      )
+      by_scope = parsed_default["mutations"].each_with_object({}) { |m, h| h[m["method_scope"]] = m }
+      assert_equal ["killed", 2, nil], by_scope.fetch("Probe.fail_code").values_at("status", "exit_status", "termsig")
+      assert_equal ["killed", nil, Signal.list["KILL"]], by_scope.fetch("Probe.fail_signal").values_at("status", "exit_status", "termsig")
+      assert_equal ["timeout", nil, Signal.list["TERM"]], by_scope.fetch("Probe.fail_timeout").values_at("status", "exit_status", "termsig")
+      parsed_default["mutations"].each do |entry|
+        refute entry.key?("stdout_excerpt")
+        refute entry.key?("stderr_excerpt")
+      end
+
+      out_inc, err_inc, status_inc = run_cli(["--timeout", "0.5", "--format", "json", "--include-output"], chdir: dir)
+      assert_equal 0, status_inc.exitstatus, "stderr: #{err_inc}\nstdout: #{out_inc}"
+      parsed_inc = JSON.parse(out_inc)
+      assert_equal parsed_default["summary"], parsed_inc["summary"]
+      inc_by_scope = parsed_inc["mutations"].each_with_object({}) { |m, h| h[m["method_scope"]] = m }
+      fail_code = inc_by_scope.fetch("Probe.fail_code")
+      assert_operator fail_code["stdout_excerpt"].bytesize, :<=, 4096
+      assert fail_code["stdout_excerpt"].start_with?("LOAD_ERR:")
+      assert_includes fail_code["stdout_excerpt"], Rbymtnts::OutputExcerpt::TRUNCATION_MARKER
+      assert fail_code["stdout_excerpt"].end_with?(":RSPEC_FAILURE")
+      assert_operator fail_code["stderr_excerpt"].bytesize, :<=, 4096
+      assert fail_code["stderr_excerpt"].start_with?("STDERR_HEAD:")
+      assert fail_code["stderr_excerpt"].end_with?(":STDERR_TAIL")
+      assert_equal "SIG_OUT", inc_by_scope.fetch("Probe.fail_signal")["stdout_excerpt"]
+      assert_equal "", inc_by_scope.fetch("Probe.fail_signal")["stderr_excerpt"]
+      assert_equal "", inc_by_scope.fetch("Probe.fail_timeout")["stdout_excerpt"]
+      assert_equal "", inc_by_scope.fetch("Probe.fail_timeout")["stderr_excerpt"]
     end
   end
 

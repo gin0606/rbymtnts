@@ -72,6 +72,7 @@ bundle exec rbymtnts --list
 
 # Output JSON report (also works with --list)
 bundle exec rbymtnts --format json
+bundle exec rbymtnts --include-output --format json
 bundle exec rbymtnts --list --format json
 
 # Run with 4 parallel workers and a custom timeout
@@ -96,6 +97,7 @@ Positional `[PATH ...]` arguments accept files, directories (searched recursivel
 | `-j, --jobs N` | `1` | Number of parallel workers (integer `>= 1`). Overrides `jobs` in config. |
 | `--timeout SECONDS` | auto | Timeout in seconds per test command invocation (positive number; also applied to baseline runs when explicitly set). Overrides `timeout` in config. Defaults to `max(baseline_duration * 5.0, 30.0)`. |
 | `--format FORMAT` | `text` | Output format: `text` or `json`. |
+| `--include-output` | `false` | Include truncated `stdout_excerpt` and `stderr_excerpt` (up to 4,096 bytes each) per mutation in `--format json` output. |
 | `--base REF` | — | Mutate only lines changed since `merge-base` with `REF` (including staged, unstaged, and untracked files). Cannot be combined with `--uncommitted`. |
 | `--uncommitted` | `false` | Mutate only uncommitted changes (staged, unstaged, and untracked files). Cannot be combined with `--base`. |
 | `--list` | `false` | List generated mutations without running tests. |
@@ -119,6 +121,29 @@ Mutation score (in both `text` and `json` output) is `(killed + timeout) / total
 Mutant timeouts count as detected because mutations such as infinite loops prevent the test suite from completing normally. Because exceeding the time limit cannot distinguish an infinite loop from a slow test run, a slow mutation that would otherwise survive can be miscounted as detected. Whenever one or more mutations time out, `rbymtnts` prints a warning to `stderr` so you can re-run with a higher `--timeout` (or `timeout` in `.rbymtnts.yml`) to verify whether those mutations survive. Baseline timeouts still fail with exit code `2`.
 
 Counting timeouts as detected does not shorten wait time when a mutation loops until the timeout. If a known infinite-loop mutation slows down runs, you can optionally exclude it with a [comment directive](#ignoring-mutations-with-comments) (e.g. `# rbymtnts:disable numeric_literal, numeric_boundary -- infinite loop on 0 step`); note that excluded mutations are counted under `ignored` and removed from mutation testing altogether.
+
+### JSON Output
+
+`--format json` writes a JSON object to `stdout` with:
+
+- `summary`: `{ "total", "killed", "survived", "timeout", "ignored", "score" }`
+- `baseline_duration`: baseline duration in seconds (`Float` or `null` when `total == 0`)
+- `timeout_seconds`: effective timeout per mutant in seconds (`Float` or `null` when `total == 0` and no timeout is configured)
+- `mutations`: array of mutation result objects, each containing:
+  - Definition fields: `file_path`, `start_line`, `end_line`, `mutator`, `method_scope`, `original`, `replacement`, `before_lines`, `after_lines`
+  - Execution fields:
+    - `status`: `"killed"`, `"survived"`, or `"timeout"`
+    - `duration`: execution time in seconds (`Float`)
+    - `exit_status`: observed process exit code (`Integer` or `null`, e.g. `null` when terminated by a signal)
+    - `termsig`: observed terminating signal number (`Integer` or `null`, e.g. `9` for `SIGKILL` or `15` for `SIGTERM` when directly terminated by signal; `null` on normal exit or when a shell wrapper translates a signal into an exit code)
+  - Optional output fields (included **only** when `--include-output` is specified):
+    - `stdout_excerpt`: UTF-8 scrubbed `stdout` from the test command (`String`)
+    - `stderr_excerpt`: UTF-8 scrubbed `stderr` from the test command (`String`)
+    - Each excerpt is capped at **4,096 bytes**. Output exceeding 4,096 bytes is truncated using head+tail (up to 1,024 leading bytes + `\n... [truncated] ...\n` + trailing bytes within the 4,096-byte budget) on UTF-8 character boundaries so both early load errors and trailing test failure details are preserved as valid UTF-8.
+
+Recording `exit_status`, `termsig`, and `--include-output` excerpts does not change `killed` / `survived` / `timeout` classification, mutation score, or CLI exit codes.
+
+`--list --format json` writes `{ "total", "ignored", "mutations" }` where each entry contains only the definition fields (no execution or output fields).
 
 ## Configuration (`.rbymtnts.yml`)
 

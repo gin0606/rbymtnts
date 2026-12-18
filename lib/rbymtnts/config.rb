@@ -12,7 +12,7 @@ module Rbymtnts
     ALLOWED_KEYS = %w[test_command paths exclude jobs timeout copy_exclude enabled_mutators disabled_mutators ignore].freeze
 
     attr_reader :test_command, :paths, :exclude, :jobs, :timeout, :copy_exclude, :enabled_mutators, :disabled_mutators,
-      :ignore, :list, :base, :uncommitted, :format
+      :ignore, :list, :base, :uncommitted, :format, :include_output
 
     def self.default_paths(root)
       %w[lib app].filter_map do |dir|
@@ -30,7 +30,8 @@ module Rbymtnts
       list: false,
       base: nil,
       uncommitted: false,
-      format: DEFAULT_FORMAT
+      format: DEFAULT_FORMAT,
+      include_output: false
     )
       data = load_yaml(root: root, config_path: config_path)
 
@@ -62,7 +63,8 @@ module Rbymtnts
         list: list,
         base: base,
         uncommitted: uncommitted,
-        format: format
+        format: format,
+        include_output: include_output
       )
     end
 
@@ -215,13 +217,17 @@ module Rbymtnts
       list: false,
       base: nil,
       uncommitted: false,
-      format: DEFAULT_FORMAT
+      format: DEFAULT_FORMAT,
+      include_output: false
     )
       unless list == true || list == false
         raise ConfigError, "list must be a boolean"
       end
       unless uncommitted == true || uncommitted == false
         raise ConfigError, "uncommitted must be a boolean"
+      end
+      unless include_output == true || include_output == false
+        raise ConfigError, "include_output must be a boolean"
       end
 
       validated_base = self.class.validate_base(base)
@@ -233,6 +239,7 @@ module Rbymtnts
       @base = validated_base
       @uncommitted = uncommitted
       @format = self.class.validate_format(format)
+      @include_output = include_output
       @test_command = self.class.validate_test_command(test_command, list: list)
       @paths = self.class.validate_string_array(paths, "paths")
       @exclude = self.class.validate_string_array(exclude, "exclude")
@@ -258,6 +265,10 @@ module Rbymtnts
 
     def diff_mode?
       !@base.nil? || @uncommitted
+    end
+
+    def include_output?
+      @include_output
     end
 
     def generator_mutators

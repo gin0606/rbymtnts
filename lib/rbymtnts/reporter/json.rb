@@ -35,10 +35,15 @@ module Rbymtnts
       private
 
       def serialize_result(result)
-        serialize_mutation(result.mutation).merge(
+        data = serialize_mutation(result.mutation).merge(
           "status" => result.status.to_s,
-          "duration" => result.duration
+          "duration" => result.duration,
+          "exit_status" => result.exit_status,
+          "termsig" => result.termsig
         )
+        data["stdout_excerpt"] = result.stdout_excerpt unless result.stdout_excerpt.nil?
+        data["stderr_excerpt"] = result.stderr_excerpt unless result.stderr_excerpt.nil?
+        data
       end
 
       def serialize_mutation(mutation)

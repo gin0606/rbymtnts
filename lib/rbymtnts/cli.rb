@@ -9,14 +9,16 @@ module Rbymtnts
     EXIT_ERROR = 2
 
     class Options
-      attr_reader :config_path, :test_command, :jobs, :timeout, :format, :list, :base, :uncommitted, :paths, :early_output
+      attr_reader :config_path, :test_command, :jobs, :timeout, :format, :include_output, :list, :base, :uncommitted,
+        :paths, :early_output
 
-      def initialize(config_path:, test_command:, jobs:, timeout:, format:, list:, base:, uncommitted:, paths:, early_output:)
+      def initialize(config_path:, test_command:, jobs:, timeout:, format:, include_output:, list:, base:, uncommitted:, paths:, early_output:)
         @config_path = config_path
         @test_command = test_command
         @jobs = jobs
         @timeout = timeout
         @format = format
+        @include_output = include_output
         @list = list
         @base = base
         @uncommitted = uncommitted
@@ -49,6 +51,7 @@ module Rbymtnts
         jobs: parsed.jobs,
         timeout: parsed.timeout,
         format: parsed.format || Config::DEFAULT_FORMAT,
+        include_output: parsed.include_output,
         paths: parsed.paths.empty? ? nil : parsed.paths, # rbymtnts:disable conditional -- false branch equivalent: Config.resolve_paths treats [] and nil identically
         list: parsed.list,
         base: parsed.base,
@@ -108,6 +111,7 @@ module Rbymtnts
       raw_jobs = nil #: String?
       timeout = nil #: Float?
       raw_format = nil #: String?
+      include_output = false
       list = false
       base = nil #: String?
       uncommitted = false
@@ -134,6 +138,10 @@ module Rbymtnts
 
         opts.on("--format FORMAT", "Output format: text or json (default: #{Config::DEFAULT_FORMAT})") do |value|
           raw_format = value
+        end
+
+        opts.on("--include-output", "Include truncated stdout/stderr excerpts in JSON output") do
+          include_output = true
         end
 
         opts.on("--base REF", "Mutate only lines changed since merge-base with REF (including uncommitted and untracked)") do |ref|
@@ -174,6 +182,7 @@ module Rbymtnts
         jobs: jobs,
         timeout: timeout,
         format: format,
+        include_output: include_output,
         list: list,
         base: base,
         uncommitted: uncommitted,

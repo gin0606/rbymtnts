@@ -20,6 +20,7 @@ module Rbymtnts
     attr_reader base: String?
     attr_reader uncommitted: bool
     attr_reader format: String
+    attr_reader include_output: bool
 
     def self.default_paths: (String root) -> Array[String]
     def self.load: (
@@ -32,7 +33,8 @@ module Rbymtnts
       ?list: bool,
       ?base: String?,
       ?uncommitted: bool,
-      ?format: String
+      ?format: String,
+      ?include_output: bool
     ) -> Config
 
     def self.validate_base: (untyped value) -> String?
@@ -61,12 +63,14 @@ module Rbymtnts
       ?list: bool,
       ?base: String?,
       ?uncommitted: bool,
-      ?format: String
+      ?format: String,
+      ?include_output: bool
     ) -> void
 
     def list?: () -> bool
     def uncommitted?: () -> bool
     def diff_mode?: () -> bool
+    def include_output?: () -> bool
     def generator_mutators: () -> Array[String]
     def ignored?: (Mutation mutation) -> bool
   end

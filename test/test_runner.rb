@@ -1993,9 +1993,9 @@ class TestRunner < Minitest::Test
 
       stub = StubCommandRunner.new([
         cmd_result(exit_status: 0, duration: 0.25), # baseline
-        cmd_result(exit_status: 1, duration: 0.10), # method_body -> killed
-        cmd_result(exit_status: 0, duration: 0.15), # conditional true -> survived
-        cmd_result(exit_status: nil, timed_out: true, duration: 2.0) # conditional false -> timeout
+        cmd_result(exit_status: 1, duration: 0.10, stdout: "out1", stderr: "err1"), # method_body -> killed
+        cmd_result(exit_status: 0, duration: 0.15, stdout: "out2", stderr: "err2"), # conditional true -> survived
+        cmd_result(exit_status: nil, termsig: 15, timed_out: true, duration: 2.0, stdout: "out3", stderr: "err3") # conditional false -> timeout
       ])
       config = Rbymtnts::Config.load(root: dir, test_command: "rake test", timeout: 2.0)
       runner = Rbymtnts::Runner.new(config: config, root: dir, command_runner: stub)
@@ -2007,6 +2007,10 @@ class TestRunner < Minitest::Test
       assert_equal 3, list_json["mutations"].size
       assert_equal "Sample#run", list_json["mutations"].first["method_scope"]
       assert_equal "lib/sample.rb", list_json["mutations"].first["file_path"]
+      refute list_json["mutations"].first.key?("exit_status")
+      refute list_json["mutations"].first.key?("termsig")
+      refute list_json["mutations"].first.key?("stdout_excerpt")
+      refute list_json["mutations"].first.key?("stderr_excerpt")
 
       run_result = runner.run
       run_json = JSON.parse(Rbymtnts::Reporter::Json.new.format(run_result))
@@ -2024,6 +2028,18 @@ class TestRunner < Minitest::Test
       assert_in_delta 0.25, run_json["baseline_duration"], 0.001
       assert_in_delta 2.0, run_json["timeout_seconds"], 0.001
       assert_equal %w[killed survived timeout], run_json["mutations"].map { |m| m["status"] }
+      assert_equal [1, 0, nil], run_json["mutations"].map { |m| m["exit_status"] }
+      assert_equal [nil, nil, 15], run_json["mutations"].map { |m| m["termsig"] }
+      run_json["mutations"].each do |entry|
+        assert entry.key?("exit_status")
+        assert entry.key?("termsig")
+        refute entry.key?("stdout_excerpt")
+        refute entry.key?("stderr_excerpt")
+      end
+      run_result.results.each do |res|
+        assert_nil res.stdout_excerpt
+        assert_nil res.stderr_excerpt
+      end
       assert_equal %w[method_body conditional conditional], run_json["mutations"].map { |m| m["mutator"] }
       assert_equal 3, run_json["mutations"][0]["start_line"]
       assert_equal 5, run_json["mutations"][0]["end_line"]
@@ -2035,6 +2051,32 @@ class TestRunner < Minitest::Test
       assert_equal ["    if true"], run_json["mutations"][1]["after_lines"]
       assert_equal "Sample#run", run_json["mutations"][1]["method_scope"]
       assert_in_delta 0.15, run_json["mutations"][1]["duration"], 0.001
+
+      # include_output: true records truncated stdout/stderr excerpts (including empty strings) and signal termsig
+      long_stdout = "START:" + ("あ" * 2000) + ":END"
+      stub_with_output = StubCommandRunner.new([
+        cmd_result(exit_status: 0, duration: 0.25), # baseline
+        cmd_result(exit_status: nil, termsig: 9, duration: 0.10, stdout: long_stdout, stderr: ""), # method_body -> killed by SIGKILL
+        cmd_result(exit_status: 0, duration: 0.15, stdout: "", stderr: "warn\xFF".b), # conditional true -> survived
+        cmd_result(exit_status: nil, termsig: 15, timed_out: true, duration: 2.0, stdout: "loop", stderr: "err") # conditional false -> timeout
+      ])
+      output_config = Rbymtnts::Config.load(root: dir, test_command: "rake test", timeout: 2.0, include_output: true)
+      output_run = Rbymtnts::Runner.new(config: output_config, root: dir, command_runner: stub_with_output).run
+      output_json = JSON.parse(Rbymtnts::Reporter::Json.new.format(output_run))
+
+      assert_equal [nil, 0, nil], output_json["mutations"].map { |m| m["exit_status"] }
+      assert_equal [9, nil, 15], output_json["mutations"].map { |m| m["termsig"] }
+      assert_operator output_json["mutations"][0]["stdout_excerpt"].bytesize, :<=, 4096
+      assert_includes output_json["mutations"][0]["stdout_excerpt"], "START:"
+      assert_includes output_json["mutations"][0]["stdout_excerpt"], Rbymtnts::OutputExcerpt::TRUNCATION_MARKER
+      assert_includes output_json["mutations"][0]["stdout_excerpt"], ":END"
+      assert_equal "", output_json["mutations"][0]["stderr_excerpt"]
+      assert_equal "", output_json["mutations"][1]["stdout_excerpt"]
+      assert_equal "warn\uFFFD", output_json["mutations"][1]["stderr_excerpt"]
+      assert_equal "loop", output_json["mutations"][2]["stdout_excerpt"]
+      assert_equal "err", output_json["mutations"][2]["stderr_excerpt"]
+      assert_predicate output_run.results.first.stdout_excerpt, :frozen?
+      assert_predicate output_run.results.first.stderr_excerpt, :frozen?
 
       # Non-UTF-8 file_path bytes must be scrubbed so JSON generation never fails
       bad_path_mut = Rbymtnts::Mutation.new(

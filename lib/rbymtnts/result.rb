@@ -4,9 +4,17 @@ module Rbymtnts
   class MutationResult
     VALID_STATUSES = %i[killed survived timeout].freeze
 
-    attr_reader :mutation, :status, :duration
+    attr_reader :mutation, :status, :duration, :exit_status, :termsig, :stdout_excerpt, :stderr_excerpt
 
-    def initialize(mutation:, status:, duration:)
+    def initialize(
+      mutation:,
+      status:,
+      duration:,
+      exit_status: nil,
+      termsig: nil,
+      stdout_excerpt: nil,
+      stderr_excerpt: nil
+    )
       unless VALID_STATUSES.include?(status)
         raise ArgumentError, "Invalid mutation status: #{status.inspect}"
       end
@@ -14,6 +22,10 @@ module Rbymtnts
       @mutation = mutation
       @status = status
       @duration = duration
+      @exit_status = exit_status
+      @termsig = termsig
+      @stdout_excerpt = stdout_excerpt ? OutputExcerpt.truncate(stdout_excerpt).freeze : nil
+      @stderr_excerpt = stderr_excerpt ? OutputExcerpt.truncate(stderr_excerpt).freeze : nil
     end
 
     def killed?

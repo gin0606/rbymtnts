@@ -30,6 +30,7 @@ class TestConfig < Minitest::Test
       assert_equal "text", config.format
       assert_equal Rbymtnts::Config::DEFAULT_COPY_EXCLUDE + ["coverage"], config.copy_exclude
       refute_predicate config, :list?
+      refute_predicate config, :include_output?
     end
   end
 
@@ -85,7 +86,8 @@ class TestConfig < Minitest::Test
         paths: ["lib/b.rb"],
         jobs: 2,
         timeout: 2.5,
-        format: "json"
+        format: "json",
+        include_output: true
       )
 
       assert_equal "override cmd", config.test_command
@@ -94,6 +96,8 @@ class TestConfig < Minitest::Test
       assert_equal 2.5, config.timeout
       assert_equal "json", config.format
       assert_predicate config.format, :frozen?
+      assert_predicate config, :include_output?
+      assert_equal true, config.include_output
     end
   end
 
@@ -126,6 +130,7 @@ class TestConfig < Minitest::Test
       File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
         test_command: ruby -e true
         bogus_option: 123
+        include_output: true
         42: numeric_key
       YAML
 
@@ -133,7 +138,7 @@ class TestConfig < Minitest::Test
         Rbymtnts::Config.load(root: dir)
       end
 
-      assert_equal "Unknown configuration key(s): 42, bogus_option", error.message
+      assert_equal "Unknown configuration key(s): 42, bogus_option, include_output", error.message
     end
   end
 
@@ -200,6 +205,19 @@ class TestConfig < Minitest::Test
     end
     assert_equal "list must be a boolean", list_err.message
 
+    include_output_err = assert_raises(Rbymtnts::ConfigError) do
+      Rbymtnts::Config.new(
+        test_command: "ok",
+        paths: [],
+        exclude: [],
+        jobs: 1,
+        timeout: nil,
+        copy_exclude: [],
+        include_output: "true"
+      )
+    end
+    assert_equal "include_output must be a boolean", include_output_err.message
+
     paths_err = assert_raises(Rbymtnts::ConfigError) do
       Rbymtnts::Config.new(test_command: "ok", paths: "lib/a.rb", exclude: [], jobs: 1, timeout: nil, copy_exclude: [])
     end
@@ -236,6 +254,7 @@ class TestConfig < Minitest::Test
       copy_exclude: [+".git"]
     )
     refute_predicate config, :list?
+    refute_predicate config, :include_output?
     assert_nil config.base
     refute_predicate config, :uncommitted?
     refute_predicate config, :diff_mode?

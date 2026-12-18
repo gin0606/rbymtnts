@@ -6,8 +6,20 @@ module Rbymtnts
     attr_reader mutation: Mutation
     attr_reader status: status
     attr_reader duration: Float
+    attr_reader exit_status: Integer?
+    attr_reader termsig: Integer?
+    attr_reader stdout_excerpt: String?
+    attr_reader stderr_excerpt: String?
 
-    def initialize: (mutation: Mutation, status: status, duration: Float) -> void
+    def initialize: (
+      mutation: Mutation,
+      status: status,
+      duration: Float,
+      ?exit_status: Integer?,
+      ?termsig: Integer?,
+      ?stdout_excerpt: String?,
+      ?stderr_excerpt: String?
+    ) -> void
     def killed?: () -> bool
     def survived?: () -> bool
     def timeout?: () -> bool

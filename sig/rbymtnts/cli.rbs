@@ -20,6 +20,7 @@ module Rbymtnts
       attr_reader jobs: Integer?
       attr_reader timeout: Float?
       attr_reader format: String?
+      attr_reader include_output: bool
       attr_reader list: bool
       attr_reader base: String?
       attr_reader uncommitted: bool
@@ -32,6 +33,7 @@ module Rbymtnts
         jobs: Integer?,
         timeout: Float?,
         format: String?,
+        include_output: bool,
         list: bool,
         base: String?,
         uncommitted: bool,
