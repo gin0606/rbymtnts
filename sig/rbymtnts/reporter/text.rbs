@@ -2,7 +2,7 @@ module Rbymtnts
   module Reporter
     class Text
       def format: (RunResult run_result) -> String
-      def format_list: (Array[Mutation] mutations, ?ignored_count: Integer) -> String
+      def format_list: (Array[Mutation] mutations, ?ignored_count: Integer?, ?ignored_mutations: Array[IgnoredMutation]?) -> String
 
       private
 

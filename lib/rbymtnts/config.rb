@@ -13,7 +13,7 @@ module Rbymtnts
     MUTATION_ID_PATTERN = /\A[0-9a-f]{64}\z/
 
     attr_reader :test_command, :paths, :exclude, :jobs, :timeout, :copy_exclude, :enabled_mutators, :disabled_mutators,
-      :ignore, :list, :base, :uncommitted, :format, :include_output, :output_jsonl, :only_ids
+      :ignore, :list, :base, :uncommitted, :format, :include_output, :show_ignored, :output_jsonl, :only_ids
 
     def self.default_paths(root)
       %w[lib app].filter_map do |dir|
@@ -33,6 +33,7 @@ module Rbymtnts
       uncommitted: false,
       format: DEFAULT_FORMAT,
       include_output: false,
+      show_ignored: false,
       output_jsonl: nil,
       only_ids: nil,
       only_ids_file: nil,
@@ -77,6 +78,7 @@ module Rbymtnts
           uncommitted: uncommitted,
           format: format,
           include_output: include_output,
+          show_ignored: show_ignored,
           output_jsonl: output_jsonl,
           only_ids: resolved_only_ids
         )
@@ -211,12 +213,15 @@ module Rbymtnts
       validated
     end
 
-    def self.validate_option_combinations(base:, uncommitted:, list:, output_jsonl:)
+    def self.validate_option_combinations(base:, uncommitted:, list:, output_jsonl:, format:, show_ignored:)
       if !base.nil? && uncommitted
         raise ConfigError, "Cannot specify both --base and --uncommitted"
       end
       if list && !output_jsonl.nil?
         raise ConfigError, "Cannot specify both --list and --output-jsonl"
+      end
+      if show_ignored && format != "json"
+        raise ConfigError, "--show-ignored is only supported with --format json"
       end
     end
 
@@ -361,25 +366,30 @@ module Rbymtnts
       uncommitted: false,
       format: DEFAULT_FORMAT,
       include_output: false,
+      show_ignored: false,
       output_jsonl: nil,
       only_ids: nil
     )
       @list = self.class.validate_boolean(list, "list")
       @uncommitted = self.class.validate_boolean(uncommitted, "uncommitted")
       @include_output = self.class.validate_boolean(include_output, "include_output")
+      @show_ignored = self.class.validate_boolean(show_ignored, "show_ignored")
 
       validated_base = self.class.validate_base(base)
       validated_output_jsonl = self.class.validate_output_jsonl(output_jsonl)
+      validated_format = self.class.validate_format(format)
       self.class.validate_option_combinations(
         base: validated_base,
         uncommitted: @uncommitted,
         list: @list,
-        output_jsonl: validated_output_jsonl
+        output_jsonl: validated_output_jsonl,
+        format: validated_format,
+        show_ignored: @show_ignored
       )
 
       @base = validated_base
       @output_jsonl = validated_output_jsonl
-      @format = self.class.validate_format(format)
+      @format = validated_format
       @test_command = self.class.validate_test_command(test_command, list: list)
       @paths = self.class.validate_paths(paths, allow_line_ranges: true)
       @exclude = self.class.validate_string_array(exclude, "exclude")
@@ -412,16 +422,29 @@ module Rbymtnts
       @include_output
     end
 
+    def show_ignored?
+      @show_ignored
+    end
+
     def generator_mutators
       Mutators::NAMES.select do |name|
         Mutators::DEFAULT_NAMES.include?(name) || @enabled_mutators.include?(name)
       end
     end
 
-    def ignored?(mutation)
-      return true if @disabled_mutators.include?(mutation.mutator)
+    def ignore_match(mutation)
+      if @disabled_mutators.include?(mutation.mutator)
+        return IgnoredMutation.new(mutation: mutation, source: "disabled_mutator")
+      end
 
-      @ignore.any? { |rule| rule.match?(mutation) }
+      rule_index = @ignore.index { |rule| rule.match?(mutation) }
+      return nil if rule_index.nil?
+
+      IgnoredMutation.new(mutation: mutation, source: "config_ignore", rule_index: rule_index)
+    end
+
+    def ignored?(mutation)
+      !ignore_match(mutation).nil?
     end
   end
 end

@@ -19,6 +19,7 @@ class TestCLI < Minitest::Test
                 --timeout SECONDS            Timeout in seconds per mutant
                 --format FORMAT              Output format: text or json (default: text)
                 --include-output             Include truncated stdout/stderr excerpts in JSON/JSONL output
+                --show-ignored               Include ignored mutation details in JSON output
                 --output-jsonl PATH          Write streaming JSONL mutation results to PATH
                 --only-ids-file PATH         Filter mutations to IDs listed in PATH (one per line, '-' for stdin)
                 --base REF                   Mutate only lines changed since merge-base with REF (including uncommitted and untracked)
@@ -386,6 +387,31 @@ class TestCLI < Minitest::Test
         assert_equal "", out_bad.string
         assert_match(/output_jsonl must be a non-empty string/, err_bad.string)
       end
+
+      # --show-ignored with text format (explicit or default, normal or --list) fails with EXIT_ERROR before loading config or touching files
+      jsonl_path = File.join(dir, "untouched.jsonl")
+      [
+        ["--show-ignored", "-c", "missing.yml"],
+        ["--show-ignored", "--format", "text", "-c", "missing.yml"],
+        ["--list", "--show-ignored", "-c", "missing.yml"],
+        ["--list", "--format", "text", "--show-ignored", "-c", "missing.yml"],
+        ["--show-ignored", "--output-jsonl", jsonl_path, "--test-command", "ruby -e true"]
+      ].each do |argv|
+        out_si = StringIO.new
+        err_si = StringIO.new
+        assert_equal 2, Rbymtnts::CLI.run(argv, stdout: out_si, stderr: err_si, root: dir),
+          "Expected EXIT_ERROR for #{argv.inspect}"
+        assert_equal "", out_si.string
+        assert_match(/--show-ignored is only supported with --format json/, err_si.string)
+      end
+      refute File.exist?(jsonl_path)
+
+      # Invalid --format with --show-ignored reports format error first
+      out_bad_fmt = StringIO.new
+      err_bad_fmt = StringIO.new
+      assert_equal 2, Rbymtnts::CLI.run(["--show-ignored", "--format", "yaml", "--list"], stdout: out_bad_fmt, stderr: err_bad_fmt, root: dir)
+      assert_equal "", out_bad_fmt.string
+      assert_match(/format must be one of text, json/, err_bad_fmt.string)
     end
   end
 
@@ -1266,6 +1292,248 @@ class TestCLI < Minitest::Test
     assert_equal 128 + Signal.list["TERM"], code
     assert_equal "", out.string
     assert_equal "", err.string
+  end
+
+  def test_show_ignored_outputs_details_precedence_dedup_and_preserves_default_json
+    Dir.mktmpdir do |dir|
+      write_file(dir, "lib/sample.rb", <<~RUBY)
+        class Sample
+          def self.active_flag
+            true
+          end
+
+          def self.rule_and_inline
+            true # rbymtnts:disable boolean -- should lose to config_ignore
+          end
+
+          def self.inline_with_reason
+            true # rbymtnts:disable boolean -- intentionally true
+          end
+
+          def self.inline_no_reason
+            # rbymtnts:disable-next-line boolean
+            false
+          end
+
+          def self.block_disabled
+            # rbymtnts:disable boolean -- block reason
+            true
+            # rbymtnts:enable boolean
+          end
+
+          def self.collision_active_wins_after_ignored
+            1 # rbymtnts:disable numeric_literal -- numeric_boundary keeps 1->0 active
+          end
+
+          def self.collision_active_wins_before_ignored
+            1 # rbymtnts:disable numeric_boundary -- numeric_literal keeps 1->0 active
+          end
+
+          def self.collision_both_ignored
+            1 # rbymtnts:disable numeric_boundary -- boundary inline
+          end
+        end
+      RUBY
+      write_file(dir, "test_sample.rb", <<~RUBY)
+        require_relative "lib/sample"
+        abort unless Sample.active_flag == true
+        abort unless Sample.collision_active_wins_after_ignored == 1
+        abort unless Sample.collision_active_wins_before_ignored == 1
+      RUBY
+      test_cmd = "#{RbConfig.ruby} --disable-gems test_sample.rb"
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        test_command: "#{test_cmd}"
+        disabled_mutators:
+          - method_body
+        ignore:
+          - method: Sample.rule_and_inline
+            mutators:
+              - boolean
+          - path: lib/sample.rb
+            method: Sample.rule_and_inline
+          - method: Sample.collision_both_ignored
+            mutators:
+              - numeric_literal
+      YAML
+
+      # 1. Default JSON (--show-ignored omitted): no ignored_mutations key in --list or normal run
+      out_list_default = StringIO.new
+      err_list_default = StringIO.new
+      assert_equal 0, Rbymtnts::CLI.run(["--list", "--format", "json"], stdout: out_list_default, stderr: err_list_default, root: dir)
+      assert_equal "", err_list_default.string
+      list_default = JSON.parse(out_list_default.string)
+      refute list_default.key?("ignored_mutations")
+
+      out_run_default = StringIO.new
+      err_run_default = StringIO.new
+      assert_equal 0, Rbymtnts::CLI.run(["--format", "json"], stdout: out_run_default, stderr: err_run_default, root: dir)
+      run_default = JSON.parse(out_run_default.string)
+      refute run_default.key?("ignored_mutations")
+
+      # 2. --list --format json --show-ignored
+      out_list = StringIO.new
+      err_list = StringIO.new
+      assert_equal 0, Rbymtnts::CLI.run(["--list", "--format", "json", "--show-ignored"], stdout: out_list, stderr: err_list, root: dir)
+      assert_equal "", err_list.string
+      list_json = JSON.parse(out_list.string)
+      assert_equal list_default["total"], list_json["total"]
+      assert_equal list_default["ignored"], list_json["ignored"]
+      assert_equal list_default["mutations"], list_json["mutations"]
+      assert_equal list_json["ignored"], list_json["ignored_mutations"].size
+
+      # 3. --format json --show-ignored matches --list --format json --show-ignored
+      out_run = StringIO.new
+      err_run = StringIO.new
+      assert_equal 0, Rbymtnts::CLI.run(["--format", "json", "--show-ignored"], stdout: out_run, stderr: err_run, root: dir)
+      run_json = JSON.parse(out_run.string)
+      assert_equal run_default["summary"], run_json["summary"]
+      assert_equal run_json.dig("summary", "ignored"), run_json["ignored_mutations"].size
+      assert_equal list_json["ignored_mutations"], run_json["ignored_mutations"]
+
+      ignored = list_json["ignored_mutations"]
+      find_ignored = ->(scope, mutator, replacement = nil) {
+        ignored.select { |m| m["method_scope"] == scope && m["mutator"] == mutator && (replacement.nil? || m["replacement"] == replacement) }
+      }
+
+      # Every ignored entry has full mutation definition fields + valid 64-hex id
+      ignored.each do |entry|
+        assert_match(/\A[0-9a-f]{64}\z/, entry["id"])
+        assert_equal "lib/sample.rb", entry["file_path"]
+        assert_kind_of Integer, entry["start_line"]
+        assert_kind_of Integer, entry["end_line"]
+        assert_kind_of String, entry["original"]
+        assert_kind_of String, entry["replacement"]
+        assert_kind_of Array, entry["before_lines"]
+        assert_kind_of Array, entry["after_lines"]
+        assert entry.key?("ignore_source")
+        assert entry.key?("ignore_reason")
+      end
+
+      # Precedence: disabled_mutator beats config_ignore (rule 1 matches all mutators on rule_and_inline)
+      mb_rule = find_ignored.call("Sample.rule_and_inline", "method_body")
+      assert_equal 1, mb_rule.size
+      assert_equal "disabled_mutator", mb_rule.first["ignore_source"]
+      assert_nil mb_rule.first["ignore_reason"]
+      refute mb_rule.first.key?("ignore_rule_index")
+      refute mb_rule.first.key?("directive_line")
+
+      # Precedence: config_ignore (first matching rule index 0) beats rule 1 and inline_directive
+      bool_rule = find_ignored.call("Sample.rule_and_inline", "boolean")
+      assert_equal 1, bool_rule.size
+      assert_equal "config_ignore", bool_rule.first["ignore_source"]
+      assert_nil bool_rule.first["ignore_reason"]
+      assert_equal 0, bool_rule.first["ignore_rule_index"]
+      refute bool_rule.first.key?("directive_line")
+
+      # Inline directive with reason
+      inline_reason = find_ignored.call("Sample.inline_with_reason", "boolean")
+      assert_equal 1, inline_reason.size
+      assert_equal "inline_directive", inline_reason.first["ignore_source"]
+      assert_equal "intentionally true", inline_reason.first["ignore_reason"]
+      assert_equal 11, inline_reason.first["directive_line"]
+      refute inline_reason.first.key?("ignore_rule_index")
+
+      # disable-next-line without reason records comment's line (15) and null reason
+      inline_no_reason = find_ignored.call("Sample.inline_no_reason", "boolean")
+      assert_equal 1, inline_no_reason.size
+      assert_equal "inline_directive", inline_no_reason.first["ignore_source"]
+      assert_nil inline_no_reason.first["ignore_reason"]
+      assert_equal 15, inline_no_reason.first["directive_line"]
+
+      # Block disable records block opener line (20) and reason
+      block_ignored = find_ignored.call("Sample.block_disabled", "boolean")
+      assert_equal 1, block_ignored.size
+      assert_equal "inline_directive", block_ignored.first["ignore_source"]
+      assert_equal "block reason", block_ignored.first["ignore_reason"]
+      assert_equal 20, block_ignored.first["directive_line"]
+
+      # Collision 1: numeric_literal ignored, numeric_boundary active -> 1->0 is active, NOT in ignored_mutations
+      assert_empty find_ignored.call("Sample.collision_active_wins_after_ignored", "numeric_literal")
+      assert_empty find_ignored.call("Sample.collision_active_wins_after_ignored", "numeric_boundary")
+
+      # Collision 2: numeric_literal active, numeric_boundary ignored -> 1->0 is active, only 1->2 is ignored
+      assert_empty find_ignored.call("Sample.collision_active_wins_before_ignored", "numeric_literal")
+      col2 = find_ignored.call("Sample.collision_active_wins_before_ignored", "numeric_boundary")
+      assert_equal ["2"], col2.map { |m| m["replacement"] }
+      assert_equal "inline_directive", col2.first["ignore_source"]
+      assert_equal 30, col2.first["directive_line"]
+
+      # Collision 3: both ignored -> 1->0 appears ONCE (first reached: numeric_literal via config_ignore rule 2), plus 1->2 via inline_directive
+      col3_all = ignored.select { |m| m["method_scope"] == "Sample.collision_both_ignored" && m["mutator"] != "method_body" }
+      assert_equal(
+        [
+          ["numeric_literal", "0", "config_ignore", nil, 2, nil],
+          ["numeric_boundary", "2", "inline_directive", "boundary inline", nil, 34]
+        ],
+        col3_all.map { |m| [m["mutator"], m["replacement"], m["ignore_source"], m["ignore_reason"], m["ignore_rule_index"], m["directive_line"]] }
+      )
+
+      # 4. --show-ignored with line-range targeting filters both active and ignored mutations to the range
+      out_range_plain = StringIO.new
+      err_range_plain = StringIO.new
+      assert_equal 0, Rbymtnts::CLI.run(
+        ["--list", "--format", "json", "lib/sample.rb:2-12"],
+        stdout: out_range_plain,
+        stderr: err_range_plain,
+        root: dir
+      )
+      range_plain = JSON.parse(out_range_plain.string)
+
+      out_range_show = StringIO.new
+      err_range_show = StringIO.new
+      assert_equal 0, Rbymtnts::CLI.run(
+        ["--list", "--format", "json", "--show-ignored", "lib/sample.rb:2-12"],
+        stdout: out_range_show,
+        stderr: err_range_show,
+        root: dir
+      )
+      assert_equal "", err_range_show.string
+      range_show = JSON.parse(out_range_show.string)
+      assert_equal range_plain["total"], range_show["total"]
+      assert_equal range_plain["ignored"], range_show["ignored"]
+      assert_equal range_plain["mutations"], range_show["mutations"]
+      assert_equal range_show["ignored"], range_show["ignored_mutations"].size
+      assert(range_show["mutations"].all? { |m| m["start_line"] <= 12 && m["end_line"] >= 2 })
+      assert(range_show["ignored_mutations"].all? { |m| m["start_line"] <= 12 && m["end_line"] >= 2 })
+      assert_operator range_show["ignored"], :<, list_json["ignored"]
+
+      # 5. --show-ignored with 0 active mutations (via --only-ids-file) still reports ignored_mutations
+      out_zero_active = StringIO.new
+      err_zero_active = StringIO.new
+      assert_equal 0, Rbymtnts::CLI.run(
+        ["--format", "json", "--show-ignored", "--only-ids-file", "-"],
+        stdin: StringIO.new(""),
+        stdout: out_zero_active,
+        stderr: err_zero_active,
+        root: dir
+      )
+      zero_active_json = JSON.parse(out_zero_active.string)
+      assert_equal 0, zero_active_json.dig("summary", "total")
+      assert_equal list_json["ignored"], zero_active_json.dig("summary", "ignored")
+      assert_equal list_json["ignored_mutations"], zero_active_json["ignored_mutations"]
+
+      # 6. --show-ignored with 0 ignored mutations outputs an empty ignored_mutations array
+      write_file(dir, "lib/clean.rb", "def ok\n  true\nend\n")
+      File.delete(File.join(dir, ".rbymtnts.yml"))
+      out_zero_list = StringIO.new
+      err_zero_list = StringIO.new
+      assert_equal 0, Rbymtnts::CLI.run(["--list", "--format", "json", "--show-ignored", "lib/clean.rb"], stdout: out_zero_list, stderr: err_zero_list, root: dir)
+      zero_list_json = JSON.parse(out_zero_list.string)
+      assert_equal 0, zero_list_json["ignored"]
+      assert_equal [], zero_list_json["ignored_mutations"]
+
+      out_zero_run = StringIO.new
+      err_zero_run = StringIO.new
+      assert_equal 1, Rbymtnts::CLI.run(
+        ["--test-command", "#{RbConfig.ruby} --disable-gems -e 'exit 0'", "--format", "json", "--show-ignored", "lib/clean.rb"],
+        stdout: out_zero_run,
+        stderr: err_zero_run,
+        root: dir
+      )
+      zero_run_json = JSON.parse(out_zero_run.string)
+      assert_equal 0, zero_run_json.dig("summary", "ignored")
+      assert_equal [], zero_run_json["ignored_mutations"]
+    end
   end
 
   private

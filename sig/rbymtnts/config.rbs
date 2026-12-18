@@ -26,6 +26,7 @@ module Rbymtnts
     attr_reader uncommitted: bool
     attr_reader format: String
     attr_reader include_output: bool
+    attr_reader show_ignored: bool
     attr_reader output_jsonl: String?
     attr_reader only_ids: Array[String]?
 
@@ -42,6 +43,7 @@ module Rbymtnts
       ?uncommitted: bool,
       ?format: String,
       ?include_output: bool,
+      ?show_ignored: bool,
       ?output_jsonl: String?,
       ?only_ids: Array[String]?,
       ?only_ids_file: String?,
@@ -56,7 +58,14 @@ module Rbymtnts
     def self.load_only_ids: (untyped path, ?root: String, ?stdin: _Input) -> Array[String]
     def self.parse_only_ids: (String raw, label: String) -> Array[String]
     def self.validate_paths: (untyped value, allow_line_ranges: bool) -> Array[String]
-    def self.validate_option_combinations: (base: String?, uncommitted: bool, list: bool, output_jsonl: String?) -> void
+    def self.validate_option_combinations: (
+      base: String?,
+      uncommitted: bool,
+      list: bool,
+      output_jsonl: String?,
+      format: String,
+      show_ignored: bool
+    ) -> void
     def self.validate_test_command: (untyped value, list: bool) -> String?
     def self.validate_timeout: (untyped value) -> Float?
     def self.validate_jobs: (untyped value) -> Integer
@@ -86,6 +95,7 @@ module Rbymtnts
       ?uncommitted: bool,
       ?format: String,
       ?include_output: bool,
+      ?show_ignored: bool,
       ?output_jsonl: String?,
       ?only_ids: Array[String]?
     ) -> void
@@ -94,7 +104,9 @@ module Rbymtnts
     def uncommitted?: () -> bool
     def diff_mode?: () -> bool
     def include_output?: () -> bool
+    def show_ignored?: () -> bool
     def generator_mutators: () -> Array[String]
+    def ignore_match: (Mutation mutation) -> IgnoredMutation?
     def ignored?: (Mutation mutation) -> bool
   end
 end

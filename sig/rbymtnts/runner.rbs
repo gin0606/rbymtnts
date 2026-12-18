@@ -56,9 +56,10 @@ module Rbymtnts
       Integer ignored_count,
       Hash[String, String] file_digests,
       Integer unmatched_id_count,
+      Array[IgnoredMutation]? ignored_mutations,
       _JsonlWriter? jsonl
     ) -> RunResult
-    def discover_mutations: () -> [Hash[String, String], Array[Mutation], Integer, Integer]
+    def discover_mutations: () -> [Hash[String, String], Array[Mutation], Integer, Integer, Array[IgnoredMutation]?]
     def filter_by_only_ids: (Array[Mutation] mutations) -> [Array[Mutation], Integer]
     def collect_git_diff: () -> GitDiff::Changes?
     def build_file_digests: (Hash[String, String] sources) -> Hash[String, String]

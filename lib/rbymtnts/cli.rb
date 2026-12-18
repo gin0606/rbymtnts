@@ -9,16 +9,17 @@ module Rbymtnts
     EXIT_ERROR = 2
 
     class Options
-      attr_reader :config_path, :test_command, :jobs, :timeout, :format, :include_output, :output_jsonl,
+      attr_reader :config_path, :test_command, :jobs, :timeout, :format, :include_output, :show_ignored, :output_jsonl,
         :only_ids_file, :list, :base, :uncommitted, :paths, :early_output
 
-      def initialize(config_path:, test_command:, jobs:, timeout:, format:, include_output:, output_jsonl:, only_ids_file:, list:, base:, uncommitted:, paths:, early_output:)
+      def initialize(config_path:, test_command:, jobs:, timeout:, format:, include_output:, show_ignored:, output_jsonl:, only_ids_file:, list:, base:, uncommitted:, paths:, early_output:)
         @config_path = config_path
         @test_command = test_command
         @jobs = jobs
         @timeout = timeout
         @format = format
         @include_output = include_output
+        @show_ignored = show_ignored
         @output_jsonl = output_jsonl
         @only_ids_file = only_ids_file
         @list = list
@@ -55,6 +56,7 @@ module Rbymtnts
         timeout: parsed.timeout,
         format: parsed.format || Config::DEFAULT_FORMAT,
         include_output: parsed.include_output,
+        show_ignored: parsed.show_ignored,
         output_jsonl: parsed.output_jsonl,
         only_ids_file: parsed.only_ids_file,
         stdin: @stdin,
@@ -80,7 +82,13 @@ module Rbymtnts
 
       if config.list?
         list_result = runner.list
-        @stdout.write(reporter.format_list(list_result.mutations, ignored_count: list_result.ignored_count))
+        @stdout.write(
+          reporter.format_list(
+            list_result.mutations,
+            ignored_count: list_result.ignored_count,
+            ignored_mutations: list_result.ignored_mutations
+          )
+        )
         emit_unmatched_ids_warning(list_result.unmatched_id_count)
         return EXIT_OK
       end
@@ -129,6 +137,7 @@ module Rbymtnts
       timeout = nil #: Float?
       raw_format = nil #: String?
       include_output = false
+      show_ignored = false
       output_jsonl = nil #: String?
       raw_only_ids_file = nil #: String?
       list = false
@@ -161,6 +170,10 @@ module Rbymtnts
 
         opts.on("--include-output", "Include truncated stdout/stderr excerpts in JSON/JSONL output") do
           include_output = true
+        end
+
+        opts.on("--show-ignored", "Include ignored mutation details in JSON output") do
+          show_ignored = true
         end
 
         opts.on("--output-jsonl PATH", "Write streaming JSONL mutation results to PATH") do |path|
@@ -197,14 +210,16 @@ module Rbymtnts
       format = nil #: String?
       only_ids_file = nil #: String?
       if early_output.nil?
+        format = Config.validate_format(raw_format) unless raw_format.nil?
         Config.validate_option_combinations(
           base: base,
           uncommitted: uncommitted,
           list: list,
-          output_jsonl: output_jsonl
+          output_jsonl: output_jsonl,
+          format: format || Config::DEFAULT_FORMAT,
+          show_ignored: show_ignored
         )
         jobs = parse_jobs(raw_jobs) unless raw_jobs.nil?
-        format = Config.validate_format(raw_format) unless raw_format.nil?
         only_ids_file = Config.validate_only_ids_file(raw_only_ids_file)
       end
 
@@ -215,6 +230,7 @@ module Rbymtnts
         timeout: timeout,
         format: format,
         include_output: include_output,
+        show_ignored: show_ignored,
         output_jsonl: output_jsonl,
         only_ids_file: only_ids_file,
         list: list,

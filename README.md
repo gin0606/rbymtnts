@@ -78,7 +78,8 @@ bundle exec rbymtnts --list
 # Output JSON report (also works with --list)
 bundle exec rbymtnts --format json
 bundle exec rbymtnts --include-output --format json
-bundle exec rbymtnts --list --format json
+bundle exec rbymtnts --show-ignored --format json
+bundle exec rbymtnts --list --format json --show-ignored
 
 # Stream each completed mutation result to a JSONL file (can be combined with --format text or json)
 bundle exec rbymtnts --output-jsonl results.jsonl
@@ -106,6 +107,7 @@ Positional `[PATH ...]` arguments accept files (optionally with `:LINE` or `:STA
 | `--timeout SECONDS` | auto | Timeout in seconds per test command invocation (positive number; also applied to baseline runs when explicitly set). Overrides `timeout` in config. Defaults to `max(baseline_duration * 5.0, 30.0)`. |
 | `--format FORMAT` | `text` | Output format: `text` or `json`. |
 | `--include-output` | `false` | Include truncated `stdout_excerpt` and `stderr_excerpt` (up to 4,096 bytes each) per mutation in `--format json` and `--output-jsonl` output. |
+| `--show-ignored` | `false` | Include `"ignored_mutations"` details (source, reason, and rule index or directive line) in `--format json` and `--list --format json` output. Rejected with exit code `2` when `--format` is `text`. |
 | `--output-jsonl PATH` | — | Stream per-mutation results as JSON Lines (`.jsonl`) to `PATH`, overwriting any existing file. Independent of `--format text\|json`; cannot be combined with `--list`. |
 | `--only-ids-file PATH` | — | Filter active mutations (after ignore rules) to the 64-character lowercase hex IDs listed in `PATH` (one per line; blank and `#` comment lines ignored; `-` reads `stdin`). Works with both `--list` and normal execution. |
 | `--base REF` | — | Mutate only lines changed since `merge-base` with `REF` (including staged, unstaged, and untracked files). Cannot be combined with `--uncommitted`. |
@@ -164,10 +166,15 @@ Counting timeouts as detected does not shorten wait time when a mutation loops u
     - `stdout_excerpt`: UTF-8 scrubbed `stdout` from the test command (`String`)
     - `stderr_excerpt`: UTF-8 scrubbed `stderr` from the test command (`String`)
     - Each excerpt is capped at **4,096 bytes**. Output exceeding 4,096 bytes is truncated using head+tail (up to 1,024 leading bytes + `\n... [truncated] ...\n` + trailing bytes within the 4,096-byte budget) on UTF-8 character boundaries so both early load errors and trailing test failure details are preserved as valid UTF-8.
+- `ignored_mutations` (included **only** when `--show-ignored` is specified; rejected with exit code `2` under `--format text`): array of ignored mutation objects whose length always equals `summary.ignored` (or `ignored` under `--list`), deduplicated per file by `mutated_bytes` SHA-256 (excluding any mutation that also exists as an active mutation, and keeping the first reached ignored mutation per duplicate key). Each object contains the mutation definition fields (`id`, `file_path`, `start_line`, `end_line`, `mutator`, `method_scope`, `original`, `replacement`, `before_lines`, `after_lines`) plus:
+  - `ignore_source`: `"disabled_mutator"`, `"config_ignore"`, or `"inline_directive"` (when multiple conditions match, precedence is `disabled_mutator` > `config_ignore` first matching rule > `inline_directive`)
+  - `ignore_reason`: trimmed `-- <reason>` text for `inline_directive`, or `null` when absent or for `disabled_mutator` / `config_ignore`
+  - `ignore_rule_index`: 0-based index into `.rbymtnts.yml` `ignore` (present only when `ignore_source` is `"config_ignore"`)
+  - `directive_line`: 1-based source line of the matching `# rbymtnts:` directive comment (present only when `ignore_source` is `"inline_directive"`)
 
 Recording `exit_status`, `termsig`, and `--include-output` excerpts does not change `killed` / `survived` / `timeout` classification, mutation score, or CLI exit codes.
 
-`--list --format json` writes `{ "total", "ignored", "mutations" }` where each entry contains only the definition fields (no execution or output fields).
+`--list --format json` writes `{ "total", "ignored", "mutations" }` (plus `"ignored_mutations"` when `--show-ignored` is specified) where each entry in `"mutations"` contains only the definition fields (no execution or output fields).
 
 ### Streaming JSONL Output
 
@@ -204,7 +211,7 @@ Unknown configuration keys are rejected with exit code `2`.
 Each entry in `ignore` is a mapping specifying at least one of the following keys. Keys within a single rule are combined with **AND**; multiple rules are combined with **OR**.
 
 - `path`: Relative file path, directory prefix, or glob pattern within the project root.
-- `method`: Statically resolved method scope—instance method (`Foo::Bar#baz`), singleton/class method (`Foo::Bar.baz`), or top-level method (`#helper`).
+- `method`: Statically resolved method scope—instance method (`Foo::Bar#baz`), singleton/class method (`Foo::Bar.baz`), top-level method (`#helper`), or methods defined directly inside an [`ActiveSupport::Concern`](#activesupportconcern-blocks) `included` (`Mod#foo`) or `class_methods` (`Mod.bar`) block.
 - `mutators`: Non-empty array of valid mutator identifiers.
 
 ### Full Example
@@ -452,6 +459,8 @@ end
 ```
 
 A module is treated as a concern only when its own body calls `extend ActiveSupport::Concern` (or `extend ::ActiveSupport::Concern`) before those blocks. Only receiverless `included` / `class_methods` calls without arguments and with a `do ... end` or `{ ... }` block (including block parameters and implicit `rescue`/`else`/`ensure`) are recognized. Each mutator keeps its own target and exclusion rules inside the blocks.
+
+Within those blocks, `def foo` inside `included` resolves `method_scope` to `Mod#foo` and `def bar` inside `class_methods` resolves `method_scope` to `Mod.bar` (so both can be targeted by `ignore: method:` rules and matched in JSON output). Singleton definitions (`def self.baz`, `class << self`), relative nested classes/modules, and methods inside nested dynamic blocks remain `nil`.
 
 The judgment uses only what the file itself writes: other concern hooks such as `prepended do ... end`, same-name blocks in modules without that `extend` (or with it after the block), constant aliases (`Concern = ActiveSupport::Concern; extend Concern`), classes, `included(base)`, calls with receivers, blocks nested inside the concern blocks (such as `with_options do ... end`), methods, and nested classes or modules (which are judged on their own) are not treated as concern blocks. Other files are not read and the application is not loaded.
 

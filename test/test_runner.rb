@@ -2670,6 +2670,28 @@ class TestRunner < Minitest::Test
     end
   end
 
+  def test_json_reporter_format_list_validates_ignored_mutations_count
+    mutation = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::Boolean.new]).generate("lib/a.rb", "true\n").first
+    ignored = Rbymtnts::IgnoredMutation.new(mutation: mutation, source: "disabled_mutator")
+
+    inferred = JSON.parse(Rbymtnts::Reporter::Json.new.format_list([], ignored_mutations: [ignored]))
+    assert_equal 1, inferred["ignored"]
+    assert_equal 1, inferred["ignored_mutations"].size
+    assert_equal "disabled_mutator", inferred["ignored_mutations"].first["ignore_source"]
+
+    mismatch_err = assert_raises(ArgumentError) do
+      Rbymtnts::Reporter::Json.new.format_list([], ignored_count: 2, ignored_mutations: [ignored])
+    end
+    assert_equal "ignored_mutations size (1) must match ignored_count (2)", mismatch_err.message
+
+    assert_equal "Total: 0 mutations (ignored: 0)\n", Rbymtnts::Reporter::Text.new.format_list([])
+    assert_equal "Total: 0 mutations (ignored: 1)\n", Rbymtnts::Reporter::Text.new.format_list([], ignored_mutations: [ignored])
+    text_mismatch_err = assert_raises(ArgumentError) do
+      Rbymtnts::Reporter::Text.new.format_list([], ignored_count: 2, ignored_mutations: [ignored])
+    end
+    assert_equal "ignored_mutations size (1) must match ignored_count (2)", text_mismatch_err.message
+  end
+
   private
 
   def create_sample_file(dir)

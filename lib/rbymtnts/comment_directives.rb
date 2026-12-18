@@ -6,17 +6,26 @@ module Rbymtnts
   class CommentDirectives
     DIRECTIVE_PREFIX = /\A#\s*rbymtnts:/
     DIRECTIVE_PATTERN = /\A#\s*rbymtnts:([^\s]+)(?:\s+(.*))?\z/
-    REASON_SUFFIX = /(?:\A|\s)--(?:\s.*|\z)/
+    REASON_SUFFIX = /(?:\A|\s)--(?:\s+(.+)|\z)/
     VALID_ACTIONS = %w[disable disable-next-line enable].freeze
     UTF8_BOM = "\xEF\xBB\xBF".b
+
+    class Directive
+      attr_reader :line, :reason
+
+      def initialize(line:, reason: nil)
+        @line = line
+        @reason = reason
+      end
+    end
 
     def self.parse(source_bytes, file_path: nil)
       binary = source_bytes.b
       parse_result = Generator.parse_source(binary, file_path: file_path)
 
-      line_disables = {} #: Hash[Integer, Set[String]]
-      block_transitions = [] #: Array[[Integer, Set[String]]]
-      active_block = Set.new #: Set[String]
+      line_disables = {} #: Hash[Integer, Hash[String, Directive]]
+      block_transitions = [] #: Array[[Integer, Hash[String, Directive]]]
+      active_block = {} #: Hash[String, Directive]
       non_code_lines = blank_lines(binary)
 
       inline_comments = [] #: Array[Prism::InlineComment]
@@ -40,29 +49,33 @@ module Rbymtnts
         text = Mutation.utf8_display(comment.slice).strip
         next unless text.match?(DIRECTIVE_PREFIX)
 
-        action, mutators = parse_directive(text, standalone: standalone, file_path: file_path, line: line)
+        action, mutators, reason = parse_directive(text, standalone: standalone, file_path: file_path, line: line)
 
         case action
         when "disable"
+          directive = Directive.new(line: line, reason: reason)
           if standalone
-            active_block.merge(mutators)
-            transition = [line, active_block.dup.freeze] #: [Integer, Set[String]]
+            mutators.each { |mutator| active_block[mutator] = directive }
+            transition = [line, active_block.dup.freeze] #: [Integer, Hash[String, Directive]]
             transition.freeze
             block_transitions << transition
           else
-            (line_disables[line] ||= Set.new).merge(mutators)
+            target = (line_disables[line] ||= {})
+            mutators.each { |mutator| target[mutator] = directive }
           end
         when "disable-next-line"
-          (line_disables[line + 1] ||= Set.new).merge(mutators)
+          directive = Directive.new(line: line, reason: reason)
+          target = (line_disables[line + 1] ||= {})
+          mutators.each { |mutator| target[mutator] = directive }
         when "enable"
-          active_block.subtract(mutators)
-          transition = [line, active_block.dup.freeze] #: [Integer, Set[String]]
+          mutators.each { |mutator| active_block.delete(mutator) }
+          transition = [line, active_block.dup.freeze] #: [Integer, Hash[String, Directive]]
           transition.freeze
           block_transitions << transition
         end
       end
 
-      frozen_line_disables = line_disables.transform_values { |set| set.freeze }.freeze
+      frozen_line_disables = line_disables.transform_values { |map| map.freeze }.freeze
       new(
         line_disables: frozen_line_disables,
         block_transitions: block_transitions.freeze,
@@ -103,14 +116,22 @@ module Rbymtnts
         raise DirectiveError, "#{location_prefix(file_path, line)}Invalid directive placement: rbymtnts:#{action} must be on its own line"
       end
 
-      mutators = parse_mutators(match[2], file_path: file_path, line: line, text: text)
-      [action, mutators]
+      mutators, reason = parse_mutators_and_reason(match[2], file_path: file_path, line: line, text: text)
+      [action, mutators, reason]
     end
     private_class_method :parse_directive
 
-    def self.parse_mutators(rest, file_path:, line:, text:)
-      spec = (rest || "").sub(REASON_SUFFIX, "").strip
-      return Mutators::NAMES if spec.empty?
+    def self.parse_mutators_and_reason(rest, file_path:, line:, text:)
+      raw = rest || ""
+      reason = nil #: String?
+      if (reason_match = REASON_SUFFIX.match(raw))
+        spec = reason_match.pre_match.strip
+        captured_reason = reason_match[1]
+        reason = captured_reason ? captured_reason.strip.freeze : nil
+      else
+        spec = raw.strip
+      end
+      return [Mutators::NAMES, reason] if spec.empty?
 
       if spec.start_with?(",") || spec.end_with?(",") || spec.match?(/,\s*,/)
         raise DirectiveError, "#{location_prefix(file_path, line)}Invalid mutator list in directive: #{text}"
@@ -123,9 +144,9 @@ module Rbymtnts
           "#{location_prefix(file_path, line)}Unknown mutator(s) in directive: #{unknown.join(", ")} (valid: #{Mutators::NAMES.join(", ")})"
       end
 
-      names.uniq
+      [names.uniq, reason]
     end
-    private_class_method :parse_mutators
+    private_class_method :parse_mutators_and_reason
 
     def self.location_prefix(file_path, line)
       file_path ? "#{file_path}:#{line}: " : "line #{line}: "
@@ -140,27 +161,55 @@ module Rbymtnts
       @non_code_lines = non_code_lines
     end
 
-    def disabled?(line, mutator)
-      return true if @line_disables[line]&.include?(mutator)
+    def directive_for(line, mutator)
+      line_directive = @line_disables[line]&.[](mutator)
+      return line_directive if line_directive
 
-      active = block_mutators_at(line)
-      !active.nil? && active.include?(mutator)
+      block_mutators_at(line)&.[](mutator)
+    end
+
+    def disabled?(line, mutator)
+      !directive_for(line, mutator).nil?
+    end
+
+    def ignore_match(mutation)
+      directive = directive_for_mutation(mutation)
+      return nil unless directive
+
+      IgnoredMutation.new(
+        mutation: mutation,
+        source: "inline_directive",
+        reason: directive.reason,
+        directive_line: directive.line
+      )
     end
 
     def ignored?(mutation)
-      mutator = mutation.mutator
-      def_line = mutation.def_line
-      if def_line
-        return true if disabled?(def_line, mutator)
-
-        code_lines = (mutation.start_line..mutation.end_line).reject { |line| @non_code_lines.include?(line) }
-        !code_lines.empty? && code_lines.all? { |line| disabled?(line, mutator) }
-      else
-        disabled?(mutation.start_line, mutator) || disabled?(mutation.end_line, mutator)
-      end
+      !directive_for_mutation(mutation).nil?
     end
 
     private
+
+    def directive_for_mutation(mutation)
+      mutator = mutation.mutator
+      def_line = mutation.def_line
+      if def_line
+        def_directive = directive_for(def_line, mutator)
+        return def_directive if def_directive
+
+        code_lines = (mutation.start_line..mutation.end_line).reject { |line| @non_code_lines.include?(line) }
+        first_directive = nil #: Directive?
+        code_lines.each do |line|
+          directive = directive_for(line, mutator)
+          return nil unless directive
+
+          first_directive ||= directive
+        end
+        first_directive
+      else
+        directive_for(mutation.start_line, mutator) || directive_for(mutation.end_line, mutator)
+      end
+    end
 
     def block_mutators_at(line)
       first_after = @block_transitions.bsearch_index { |entry| entry[0] > line }

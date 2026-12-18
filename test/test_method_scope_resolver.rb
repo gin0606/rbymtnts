@@ -859,4 +859,280 @@ class TestMethodScopeResolver < Minitest::Test
       mutations.map { |m| [m.start_line, m.original, m.method_scope] }
     )
   end
+
+  def test_resolves_active_support_concern_included_and_class_methods_scopes
+    source = <<~RUBY
+      module Outer
+        module Trackable
+          extend ActiveSupport::Concern
+
+          def direct_before
+            true
+          end
+
+          included do
+            DIRECT_IN_INCLUDED = true
+
+            def foo
+              items.each { true }
+            end
+
+            def self.baz
+              true
+            end
+
+            def (self).paren_baz
+              true
+            end
+
+            class << self
+              def sclass_baz
+                true
+              end
+            end
+
+            class NestedInIncluded
+              def nested_m
+                true
+              end
+            end
+
+            class ::GlobalFromIncluded
+              def global_m
+                true
+              end
+            end
+
+            items.each do
+              def dynamic_def
+                true
+              end
+            end
+
+            included do
+              def nested_included_def
+                true
+              end
+            end
+          end
+
+          class_methods do
+            DIRECT_IN_CLASS_METHODS = true
+
+            def bar
+              true
+            end
+
+            def self.cm_self
+              true
+            end
+
+            class << self
+              def cm_sclass
+                true
+              end
+            end
+
+            class NestedInClassMethods
+              def cm_nested
+                true
+              end
+            end
+          end
+
+          def direct_after
+            true
+          end
+        end
+
+        module RootExtended
+          extend OtherMod, ::ActiveSupport::Concern
+
+          included { |base| def brace_inc; true; end }
+          class_methods { def brace_cm; true; end }
+        end
+
+        module BeforeExtend
+          included do
+            def too_early
+              true
+            end
+          end
+
+          extend ActiveSupport::Concern
+        end
+
+        module NotConcern
+          include ActiveSupport::Concern
+
+          included do
+            def not_extended
+              true
+            end
+          end
+
+          class_methods do
+            def not_extended_cm
+              true
+            end
+          end
+        end
+
+        module NonConcernForms
+          extend ActiveSupport::Concern
+
+          prepended do
+            def prepended_m
+              true
+            end
+          end
+
+          included(:arg) do
+            def with_arg
+              true
+            end
+          end
+
+          self.included do
+            def with_receiver
+              true
+            end
+          end
+        end
+
+        class NotAModule
+          extend ActiveSupport::Concern
+
+          included do
+            def in_class
+              true
+            end
+          end
+        end
+
+        module self::DynamicConcern
+          extend ActiveSupport::Concern
+
+          included do
+            def in_dynamic_mod
+              true
+            end
+          end
+        end
+      end
+    RUBY
+
+    mutations = Rbymtnts::Generator.new(
+      mutators: [Rbymtnts::Mutators::Boolean.new, Rbymtnts::Mutators::MethodBody.new]
+    ).generate("lib/concern_scopes.rb", source)
+    bool_scopes = mutations.select { |m| m.mutator == "boolean" }.map(&:method_scope)
+    body_scopes = mutations.select { |m| m.mutator == "method_body" }.map(&:method_scope)
+
+    assert_equal(
+      [
+        "Outer::Trackable#direct_before",
+        nil,                                # DIRECT_IN_INCLUDED
+        "Outer::Trackable#foo",             # included -> def foo (inside block)
+        nil,                                # included -> def self.baz
+        nil,                                # included -> def (self).paren_baz
+        nil,                                # included -> class << self -> def sclass_baz
+        nil,                                # included -> class NestedInIncluded -> def nested_m
+        "GlobalFromIncluded#global_m",      # included -> class ::GlobalFromIncluded
+        nil,                                # included -> dynamic block -> def dynamic_def
+        nil,                                # included -> nested included -> def nested_included_def
+        nil,                                # DIRECT_IN_CLASS_METHODS
+        "Outer::Trackable.bar",             # class_methods -> def bar
+        nil,                                # class_methods -> def self.cm_self
+        nil,                                # class_methods -> class << self -> def cm_sclass
+        nil,                                # class_methods -> class NestedInClassMethods
+        "Outer::Trackable#direct_after",
+        "Outer::RootExtended#brace_inc",
+        "Outer::RootExtended.brace_cm",
+        nil,                                # BeforeExtend
+        nil,                                # NotConcern included
+        nil,                                # NotConcern class_methods
+        nil,                                # prepended
+        nil,                                # included(:arg)
+        nil,                                # self.included
+        nil,                                # NotAModule
+        nil                                 # DynamicConcern
+      ],
+      bool_scopes
+    )
+
+    assert_includes body_scopes, "Outer::Trackable#foo"
+    assert_includes body_scopes, "Outer::Trackable.bar"
+    assert_includes body_scopes, "Outer::RootExtended#brace_inc"
+    assert_includes body_scopes, "Outer::RootExtended.brace_cm"
+  end
+
+  def test_ignore_rule_excludes_concern_included_and_class_methods_while_keeping_def_self
+    Dir.mktmpdir do |dir|
+      FileUtils.mkdir_p(File.join(dir, "lib"))
+      File.write(File.join(dir, "lib/trackable.rb"), <<~RUBY)
+        module Trackable
+          extend ActiveSupport::Concern
+
+          included do
+            def foo
+              true
+            end
+
+            def self.baz
+              true
+            end
+          end
+
+          class_methods do
+            def bar
+              false
+            end
+
+            def kept
+              false
+            end
+          end
+        end
+      RUBY
+      File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+        test_command: rake test
+        disabled_mutators:
+          - mixin_removal
+        ignore:
+          - method: Trackable#foo
+          - method: Trackable.bar
+      YAML
+
+      out = StringIO.new
+      err = StringIO.new
+      code = Rbymtnts::CLI.run(["--list", "--format", "json", "--show-ignored"], stdout: out, stderr: err, root: dir)
+      assert_equal 0, code
+      assert_equal "", err.string
+
+      parsed = JSON.parse(out.string)
+      active_pairs = parsed["mutations"].map { |m| [m["mutator"], m["method_scope"]] }
+      assert_equal(
+        [
+          ["method_body", nil],
+          ["boolean", nil],
+          ["method_body", "Trackable.kept"],
+          ["boolean", "Trackable.kept"]
+        ],
+        active_pairs
+      )
+
+      ignored = parsed["ignored_mutations"]
+      assert_equal parsed["ignored"], ignored.size
+      assert_equal(
+        [
+          ["mixin_removal", nil, "disabled_mutator", nil],
+          ["method_body", "Trackable#foo", "config_ignore", 0],
+          ["boolean", "Trackable#foo", "config_ignore", 0],
+          ["method_body", "Trackable.bar", "config_ignore", 1],
+          ["boolean", "Trackable.bar", "config_ignore", 1]
+        ],
+        ignored.map { |m| [m["mutator"], m["method_scope"], m["ignore_source"], m["ignore_rule_index"]] }
+      )
+    end
+  end
 end

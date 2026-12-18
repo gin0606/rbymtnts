@@ -4,6 +4,8 @@ require "prism"
 
 module Rbymtnts
   class MethodScopeResolver
+    extend Mutators::RailsContext
+
     class Scope
       attr_reader :namespace, :method_scope
 
@@ -31,11 +33,12 @@ module Rbymtnts
         end
       end
 
-      def initialize(namespace:, singleton:, resolvable:, in_def:, method_scope:)
+      def initialize(namespace:, singleton:, resolvable:, in_def:, method_scope:, concern_included: false)
         @namespace = namespace.map { |segment| Mutation.utf8_display(segment).freeze }.freeze
         @singleton = singleton
         @resolvable = resolvable
         @in_def = in_def
+        @concern_included = concern_included
         @method_scope = method_scope ? Mutation.utf8_display(method_scope).freeze : nil
       end
 
@@ -45,7 +48,7 @@ module Rbymtnts
         when :absolute
           segments
         when :relative
-          (@resolvable && !@singleton) ? (@namespace + segments) : nil
+          (@resolvable && !@singleton && !@concern_included) ? (@namespace + segments) : nil
         end
 
         if resolved
@@ -73,6 +76,20 @@ module Rbymtnts
         Scope.unresolvable(method_scope: @method_scope, in_def: true) # rbymtnts:disable boolean -- resolvable: false makes in_def unused
       end
 
+      def enter_concern_block(kind)
+        return Scope.unresolvable(method_scope: @method_scope) unless @resolvable
+
+        included = kind == :included
+        Scope.new(
+          namespace: @namespace,
+          singleton: !included,
+          resolvable: true,
+          in_def: false, # rbymtnts:disable boolean -- singleton/concern_included makes in_def unused
+          concern_included: included,
+          method_scope: @method_scope
+        )
+      end
+
       def enter_def(def_node)
         resolved_method = resolve_def_scope(def_node)
         Scope.new(
@@ -80,6 +97,7 @@ module Rbymtnts
           singleton: @singleton,
           resolvable: @resolvable,
           in_def: true,
+          concern_included: @concern_included,
           method_scope: resolved_method
         )
       end
@@ -102,7 +120,7 @@ module Rbymtnts
 
       def resolve_singleton_namespace(target)
         if target.is_a?(Prism::SelfNode)
-          (@resolvable && !@singleton && !@in_def) ? @namespace : nil
+          (@resolvable && !@singleton && !@in_def && !@concern_included) ? @namespace : nil
         else
           resolve_constant_target(target)
         end
@@ -166,12 +184,14 @@ module Rbymtnts
     def self.each_node_with_scope(root)
       node_stack = [root] #: Array[Prism::Node]
       scope_stack = [Scope.root] #: Array[Scope]
+      concern_blocks = {} #: Hash[Prism::BlockNode, :included | :class_methods]
 
       while (node = node_stack.pop)
         scope = scope_stack.pop || Scope.root
         case node
         when Prism::ModuleNode
           yield node, scope.method_scope
+          register_concern_blocks(node, concern_blocks)
           push_child(node_stack, scope_stack, node.body, scope.enter_namespace(node.constant_path))
           push_child(node_stack, scope_stack, node.constant_path, scope)
         when Prism::ClassNode
@@ -189,7 +209,13 @@ module Rbymtnts
           push_child(node_stack, scope_stack, node.body, def_scope)
           push_child(node_stack, scope_stack, node.parameters, def_scope)
           push_child(node_stack, scope_stack, node.receiver, scope)
-        when Prism::BlockNode, Prism::LambdaNode
+        when Prism::BlockNode
+          yield node, scope.method_scope
+          concern_kind = concern_blocks.delete(node)
+          block_scope = concern_kind ? scope.enter_concern_block(concern_kind) : scope.enter_block
+          push_child(node_stack, scope_stack, node.body, block_scope)
+          push_child(node_stack, scope_stack, node.parameters, block_scope)
+        when Prism::LambdaNode
           yield node, scope.method_scope
           block_scope = scope.enter_block
           push_child(node_stack, scope_stack, node.body, block_scope)
@@ -205,6 +231,15 @@ module Rbymtnts
         end
       end
     end
+
+    def self.register_concern_blocks(module_node, concern_blocks)
+      concern_block_calls(module_node).each do |call|
+        block = call.block
+        kind = (call.name == :included) ? :included : :class_methods #: :included | :class_methods
+        concern_blocks[block] = kind if block.is_a?(Prism::BlockNode) # rbymtnts:disable conditional -- Steep type narrowing (concern_block_call? already requires Prism::BlockNode)
+      end
+    end
+    private_class_method :register_concern_blocks
 
     def self.push_child(node_stack, scope_stack, child, scope)
       return unless child

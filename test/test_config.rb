@@ -2047,6 +2047,148 @@ class TestConfig < Minitest::Test
     end
   end
 
+  def test_validates_show_ignored_option_and_ignore_match_precedence
+    Dir.mktmpdir do |dir|
+      default_cfg = Rbymtnts::Config.load(root: dir, list: true)
+      refute_predicate default_cfg, :show_ignored?
+      assert_equal false, default_cfg.show_ignored
+
+      json_cfg = Rbymtnts::Config.load(root: dir, list: true, format: "json", show_ignored: true)
+      assert_predicate json_cfg, :show_ignored?
+      assert_equal true, json_cfg.show_ignored
+
+      text_err = assert_raises(Rbymtnts::ConfigError) do
+        Rbymtnts::Config.load(root: dir, list: true, format: "text", show_ignored: true)
+      end
+      assert_equal "--show-ignored is only supported with --format json", text_err.message
+
+      default_fmt_err = assert_raises(Rbymtnts::ConfigError) do
+        Rbymtnts::Config.load(root: dir, test_command: "ruby -e true", show_ignored: true)
+      end
+      assert_equal "--show-ignored is only supported with --format json", default_fmt_err.message
+
+      bool_err = assert_raises(Rbymtnts::ConfigError) do
+        Rbymtnts::Config.new(
+          test_command: "ok",
+          paths: [],
+          exclude: [],
+          jobs: 1,
+          timeout: nil,
+          copy_exclude: [],
+          format: "json",
+          show_ignored: "true"
+        )
+      end
+      assert_equal "show_ignored must be a boolean", bool_err.message
+
+      File.write(File.join(dir, ".rbymtnts.yml"), "test_command: ruby -e true\nshow_ignored: true\n")
+      yaml_err = assert_raises(Rbymtnts::ConfigError) { Rbymtnts::Config.load(root: dir) }
+      assert_match(/Unknown configuration key\(s\): show_ignored/, yaml_err.message)
+      File.delete(File.join(dir, ".rbymtnts.yml"))
+
+      # Precedence: disabled_mutator > config_ignore (first matching rule index)
+      cfg = Rbymtnts::Config.new(
+        test_command: "ok",
+        paths: ["lib/**/*.rb"],
+        exclude: [],
+        jobs: 1,
+        timeout: nil,
+        copy_exclude: [],
+        disabled_mutators: ["boolean"],
+        ignore: [
+          Rbymtnts::IgnoreRule.new(path: "lib/other.rb"),
+          Rbymtnts::IgnoreRule.new(path: "lib/a.rb"),
+          Rbymtnts::IgnoreRule.new(path: "lib/a.rb", method_scope: "Foo#bar")
+        ]
+      )
+
+      bool_mut = build_mutation(file_path: "lib/a.rb", mutator: "boolean", method_scope: "Foo#bar")
+      disabled_match = cfg.ignore_match(bool_mut)
+      assert_equal "disabled_mutator", disabled_match.source
+      assert_nil disabled_match.reason
+      assert_nil disabled_match.rule_index
+      assert_nil disabled_match.directive_line
+
+      arith_mut = build_mutation(file_path: "lib/a.rb", mutator: "arithmetic", method_scope: "Foo#bar")
+      rule_match = cfg.ignore_match(arith_mut)
+      assert_equal "config_ignore", rule_match.source
+      assert_equal 1, rule_match.rule_index
+      assert_nil rule_match.reason
+      assert_nil rule_match.directive_line
+
+      unmatched = build_mutation(file_path: "lib/unmatched.rb", mutator: "arithmetic", method_scope: "Foo#bar")
+      assert_nil cfg.ignore_match(unmatched)
+      refute cfg.ignored?(unmatched)
+    end
+  end
+
+  def test_ignored_mutation_and_result_invariants
+    mutation = build_mutation(file_path: "lib/a.rb", mutator: "boolean", method_scope: "Foo#bar")
+
+    err = assert_raises(ArgumentError) { Rbymtnts::IgnoredMutation.new(mutation: mutation, source: "unknown") }
+    assert_equal 'Invalid ignore source: "unknown"', err.message
+
+    [
+      {reason: "nope"},
+      {rule_index: 0},
+      {directive_line: 1}
+    ].each do |kwargs|
+      e = assert_raises(ArgumentError) { Rbymtnts::IgnoredMutation.new(mutation: mutation, source: "disabled_mutator", **kwargs) }
+      assert_equal "disabled_mutator does not accept reason, rule_index, or directive_line", e.message
+    end
+
+    [nil, -1, "0"].each do |bad_idx|
+      e = assert_raises(ArgumentError) { Rbymtnts::IgnoredMutation.new(mutation: mutation, source: "config_ignore", rule_index: bad_idx) }
+      assert_equal "Invalid ignore rule_index: #{bad_idx.inspect}", e.message
+    end
+    [{reason: "x"}, {directive_line: 1}].each do |kwargs|
+      e = assert_raises(ArgumentError) { Rbymtnts::IgnoredMutation.new(mutation: mutation, source: "config_ignore", rule_index: 0, **kwargs) }
+      assert_equal "config_ignore does not accept reason or directive_line", e.message
+    end
+
+    [nil, 0, "1"].each do |bad_line|
+      e = assert_raises(ArgumentError) { Rbymtnts::IgnoredMutation.new(mutation: mutation, source: "inline_directive", directive_line: bad_line) }
+      assert_equal "Invalid directive_line: #{bad_line.inspect}", e.message
+    end
+    e_rule = assert_raises(ArgumentError) { Rbymtnts::IgnoredMutation.new(mutation: mutation, source: "inline_directive", directive_line: 1, rule_index: 0) }
+    assert_equal "inline_directive does not accept rule_index", e_rule.message
+
+    ["   ", 123].each do |bad_reason|
+      e = assert_raises(ArgumentError) { Rbymtnts::IgnoredMutation.new(mutation: mutation, source: "inline_directive", directive_line: 1, reason: bad_reason) }
+      assert_equal "Invalid ignore reason: #{bad_reason.inspect}", e.message
+    end
+
+    valid_inline = Rbymtnts::IgnoredMutation.new(mutation: mutation, source: "inline_directive", directive_line: 1, reason: +"equivalent")
+    assert_equal "inline_directive", valid_inline.source
+    assert_predicate valid_inline.source, :frozen?
+    assert_equal "equivalent", valid_inline.reason
+    assert_predicate valid_inline.reason, :frozen?
+    assert_equal 1, valid_inline.directive_line
+
+    # ListResult and RunResult enforce ignored_mutations size == ignored_count
+    list_inferred = Rbymtnts::ListResult.new(mutations: [], ignored_mutations: [valid_inline])
+    assert_equal 1, list_inferred.ignored_count
+    assert_equal [valid_inline], list_inferred.ignored_mutations
+    assert_predicate list_inferred.ignored_mutations, :frozen?
+    assert_nil Rbymtnts::ListResult.new(mutations: []).ignored_mutations
+
+    list_mismatch = assert_raises(ArgumentError) do
+      Rbymtnts::ListResult.new(mutations: [], ignored_count: 2, ignored_mutations: [valid_inline])
+    end
+    assert_equal "ignored_mutations size (1) must match ignored_count (2)", list_mismatch.message
+
+    run_inferred = Rbymtnts::RunResult.new(results: [], ignored_mutations: [valid_inline])
+    assert_equal 1, run_inferred.ignored_count
+    assert_equal [valid_inline], run_inferred.ignored_mutations
+    assert_predicate run_inferred.ignored_mutations, :frozen?
+    assert_nil Rbymtnts::RunResult.new(results: []).ignored_mutations
+
+    run_mismatch = assert_raises(ArgumentError) do
+      Rbymtnts::RunResult.new(results: [], ignored_count: 0, ignored_mutations: [valid_inline])
+    end
+    assert_equal "ignored_mutations size (1) must match ignored_count (0)", run_mismatch.message
+  end
+
   private
 
   def build_mutation(file_path:, mutator:, method_scope:)

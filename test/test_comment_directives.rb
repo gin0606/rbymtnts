@@ -1156,6 +1156,7 @@ class TestCommentDirectives < Minitest::Test
       ["# rbymtnts:disable boolean,,arithmetic\n", %r{\Alib/bad\.rb:1: Invalid mutator list in directive: # rbymtnts:disable boolean,,arithmetic\z}],
       ["# rbymtnts:disable boolean, -- reason\n", %r{\Alib/bad\.rb:1: Invalid mutator list in directive: # rbymtnts:disable boolean, -- reason\z}],
       ["# rbymtnts:disable --reason\n", /Unknown mutator.*--reason/],
+      ["# rbymtnts:disable boolean-- reason\n", /Unknown mutator.*boolean--/],
       ["x = true # rbymtnts:disable-next-line\n", /disable-next-line must be on its own line/],
       ["\"あいう\" # rbymtnts:disable-next-line boolean\n", /disable-next-line must be on its own line/],
       ["x = true # rbymtnts:enable\n", /enable must be on its own line/]
@@ -1172,5 +1173,158 @@ class TestCommentDirectives < Minitest::Test
       Rbymtnts::CommentDirectives.parse("# rbymtnts:disable bogus\n")
     end
     assert_match(/\Aline 1:/, no_path_error.message)
+  end
+
+  def test_ignore_match_captures_directive_line_reason_and_precedence
+    source = <<~RUBY
+      class Sample
+        def inline_cases
+          a = true # rbymtnts:disable boolean -- keep true -- extra dashes
+          b = true # rbymtnts:disable boolean --
+          c = true # rbymtnts:disable boolean
+          # rbymtnts:disable-next-line boolean -- above reason
+          d = true
+          # rbymtnts:disable-next-line boolean -- overwritten next-line
+          e = true # rbymtnts:disable boolean -- inline wins
+        end
+
+        def block_cases
+          # rbymtnts:disable -- outer block reason
+          f = true
+          # rbymtnts:disable boolean -- inner block reason
+          g = true
+          h = 1 + 2
+          i = true # rbymtnts:disable boolean -- inline beats block
+          # rbymtnts:enable boolean
+          j = true
+          k = 1 + 2
+          # rbymtnts:enable
+        end
+
+        # rbymtnts:disable-next-line method_body -- def header reason
+        def body_by_header
+          true
+        end
+
+        def body_by_lines
+          # rbymtnts:disable -- whole body block
+          x = 1
+          x + 2
+          # rbymtnts:enable
+        end
+
+        def body_by_distinct_lines
+          x = 1 # rbymtnts:disable method_body -- first body line wins
+          x + 2 # rbymtnts:disable method_body -- second body line loses
+        end
+
+        def multiline_both(a, b)
+          if a && # rbymtnts:disable conditional -- start line wins
+             b # rbymtnts:disable conditional -- end line loses
+            1
+          end
+        end
+
+        def multiline_end_only(a, b)
+          if a &&
+             b # rbymtnts:disable conditional -- end line reason
+            1
+          end
+        end
+      end
+    RUBY
+
+    directives = Rbymtnts::CommentDirectives.parse(source, file_path: "lib/sample.rb")
+    mutations = Rbymtnts::Generator.new(
+      mutators: Rbymtnts::Mutators.build(%w[boolean arithmetic method_body conditional])
+    ).generate("lib/sample.rb", source)
+
+    match_at = ->(line, mutator) {
+      mut = mutations.find { |m| m.start_line == line && m.mutator == mutator }
+      refute_nil mut, "Expected #{mutator} mutation on line #{line}"
+      directives.ignore_match(mut)
+    }
+
+    m3 = match_at.call(3, "boolean")
+    assert_equal "inline_directive", m3.source
+    assert_equal 3, m3.directive_line
+    assert_equal "keep true -- extra dashes", m3.reason
+    assert_nil m3.rule_index
+
+    m4 = match_at.call(4, "boolean")
+    assert_equal 4, m4.directive_line
+    assert_nil m4.reason
+
+    m5 = match_at.call(5, "boolean")
+    assert_equal 5, m5.directive_line
+    assert_nil m5.reason
+
+    # disable-next-line records the comment's own line (line 6), not the code line (line 7)
+    m7 = match_at.call(7, "boolean")
+    assert_equal 6, m7.directive_line
+    assert_equal "above reason", m7.reason
+
+    # Inline disable beats disable-next-line on the same code line
+    m9 = match_at.call(9, "boolean")
+    assert_equal 9, m9.directive_line
+    assert_equal "inline wins", m9.reason
+
+    # Outer block -> inner block override -> inline override -> partial enable preserves outer for other mutators
+    m14 = match_at.call(14, "boolean")
+    assert_equal 13, m14.directive_line
+    assert_equal "outer block reason", m14.reason
+
+    m16 = match_at.call(16, "boolean")
+    assert_equal 15, m16.directive_line
+    assert_equal "inner block reason", m16.reason
+
+    m17 = match_at.call(17, "arithmetic")
+    assert_equal 13, m17.directive_line
+    assert_equal "outer block reason", m17.reason
+
+    m18 = match_at.call(18, "boolean")
+    assert_equal 18, m18.directive_line
+    assert_equal "inline beats block", m18.reason
+
+    assert_nil match_at.call(20, "boolean")
+    m21 = match_at.call(21, "arithmetic")
+    assert_equal 13, m21.directive_line
+    assert_equal "outer block reason", m21.reason
+
+    # method_body via def header vs whole body block
+    mb_header = mutations.find { |m| m.method_scope == "Sample#body_by_header" && m.mutator == "method_body" }
+    mh = directives.ignore_match(mb_header)
+    assert_equal 25, mh.directive_line
+    assert_equal "def header reason", mh.reason
+
+    mb_lines = mutations.find { |m| m.method_scope == "Sample#body_by_lines" && m.mutator == "method_body" }
+    ml = directives.ignore_match(mb_lines)
+    assert_equal 31, ml.directive_line
+    assert_equal "whole body block", ml.reason
+
+    mb_distinct = mutations.find { |m| m.method_scope == "Sample#body_by_distinct_lines" && m.mutator == "method_body" }
+    md = directives.ignore_match(mb_distinct)
+    assert_equal 38, md.directive_line
+    assert_equal "first body line wins", md.reason
+
+    # Multi-line conditional: start_line beats end_line; end_line alone still records end_line
+    cond_both = mutations.find { |m| m.method_scope == "Sample#multiline_both" && m.mutator == "conditional" }
+    cb = directives.ignore_match(cond_both)
+    assert_equal 43, cb.directive_line
+    assert_equal "start line wins", cb.reason
+
+    cond_end = mutations.find { |m| m.method_scope == "Sample#multiline_end_only" && m.mutator == "conditional" }
+    ce = directives.ignore_match(cond_end)
+    assert_equal 51, ce.directive_line
+    assert_equal "end line reason", ce.reason
+
+    # Non-UTF-8 EUC-JP reason is decoded to UTF-8
+    euc_source = "# encoding: euc-jp\nx = true # rbymtnts:disable boolean -- 日本語の理由\n".encode("EUC-JP")
+    euc_dir = Rbymtnts::CommentDirectives.parse(euc_source)
+    euc_mut = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::Boolean.new]).generate("lib/euc.rb", euc_source).first
+    euc_match = euc_dir.ignore_match(euc_mut)
+    assert_equal 2, euc_match.directive_line
+    assert_equal "日本語の理由", euc_match.reason
+    assert_equal Encoding::UTF_8, euc_match.reason.encoding
   end
 end

@@ -881,8 +881,19 @@ module Rbymtnts
       String source_bytes,
       ?line_ranges: Array[Range[Integer]]?
     ) { (Mutation) -> bool } -> [Array[Mutation], Integer]
+    def generate_with_ignored: (
+      String file_path,
+      String source_bytes,
+      ?line_ranges: Array[Range[Integer]]?
+    ) { (Mutation) -> IgnoredMutation? } -> [Array[Mutation], Array[IgnoredMutation]]
 
     private
+
+    def generate_partitioned: [T] (
+      String file_path,
+      String source_bytes,
+      ?line_ranges: Array[Range[Integer]]?
+    ) { (Mutation) -> T? } -> [Array[Mutation], Array[T]]
 
     def build_mutation: (
       String file_path,

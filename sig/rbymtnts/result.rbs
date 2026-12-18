@@ -25,6 +25,38 @@ module Rbymtnts
     def timeout?: () -> bool
   end
 
+  class IgnoredMutation
+    VALID_SOURCES: Array[String]
+
+    attr_reader mutation: Mutation
+    attr_reader source: String
+    attr_reader reason: String?
+    attr_reader rule_index: Integer?
+    attr_reader directive_line: Integer?
+
+    def self.resolve_count: (Integer? ignored_count, Array[IgnoredMutation]? ignored_mutations) -> Integer
+
+    def initialize: (
+      mutation: Mutation,
+      source: String,
+      ?reason: String?,
+      ?rule_index: Integer?,
+      ?directive_line: Integer?
+    ) -> void
+
+    private
+
+    def validate_source_fields!: (
+      String source,
+      reason: String?,
+      rule_index: Integer?,
+      directive_line: Integer?
+    ) -> void
+    def validate_disabled_mutator!: (reason: String?, rule_index: Integer?, directive_line: Integer?) -> void
+    def validate_config_ignore!: (reason: String?, rule_index: Integer?, directive_line: Integer?) -> void
+    def validate_inline_directive!: (reason: String?, rule_index: Integer?, directive_line: Integer?) -> void
+  end
+
   class Summary
     attr_reader total: Integer
     attr_reader killed: Integer
@@ -47,8 +79,14 @@ module Rbymtnts
     attr_reader mutations: Array[Mutation]
     attr_reader ignored_count: Integer
     attr_reader unmatched_id_count: Integer
+    attr_reader ignored_mutations: Array[IgnoredMutation]?
 
-    def initialize: (mutations: Array[Mutation], ?ignored_count: Integer, ?unmatched_id_count: Integer) -> void
+    def initialize: (
+      mutations: Array[Mutation],
+      ?ignored_count: Integer?,
+      ?unmatched_id_count: Integer,
+      ?ignored_mutations: Array[IgnoredMutation]?
+    ) -> void
   end
 
   class RunResult
@@ -58,14 +96,16 @@ module Rbymtnts
     attr_reader timeout: Float?
     attr_reader file_digests: Hash[String, String]
     attr_reader unmatched_id_count: Integer
+    attr_reader ignored_mutations: Array[IgnoredMutation]?
 
     def initialize: (
       results: Array[MutationResult],
-      ?ignored_count: Integer,
+      ?ignored_count: Integer?,
       ?baseline_duration: Float?,
       ?timeout: Float?,
       ?file_digests: Hash[String, String],
-      ?unmatched_id_count: Integer
+      ?unmatched_id_count: Integer,
+      ?ignored_mutations: Array[IgnoredMutation]?
     ) -> void
 
     def summary: () -> Summary

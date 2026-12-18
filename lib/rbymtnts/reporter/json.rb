@@ -32,6 +32,16 @@ module Rbymtnts
         data
       end
 
+      def self.serialize_ignored(ignored)
+        data = serialize_mutation(ignored.mutation).merge(
+          "ignore_source" => ignored.source,
+          "ignore_reason" => ignored.reason
+        )
+        data["ignore_rule_index"] = ignored.rule_index unless ignored.rule_index.nil?
+        data["directive_line"] = ignored.directive_line unless ignored.directive_line.nil?
+        data
+      end
+
       def self.serialize_mutation(mutation)
         {
           "id" => mutation.id,
@@ -56,15 +66,23 @@ module Rbymtnts
           "file_digests" => self.class.serialize_file_digests(run_result.file_digests),
           "mutations" => run_result.results.map { |result| self.class.serialize_result(result) }
         }
+        unless run_result.ignored_mutations.nil?
+          payload["ignored_mutations"] = run_result.ignored_mutations.map { |ignored| self.class.serialize_ignored(ignored) }
+        end
         "#{JSON.pretty_generate(payload)}\n"
       end
 
-      def format_list(mutations, ignored_count: 0)
+      def format_list(mutations, ignored_count: nil, ignored_mutations: nil)
+        resolved_ignored = IgnoredMutation.resolve_count(ignored_count, ignored_mutations)
+
         payload = {
           "total" => mutations.size,
-          "ignored" => ignored_count,
+          "ignored" => resolved_ignored,
           "mutations" => mutations.map { |mutation| self.class.serialize_mutation(mutation) }
         }
+        unless ignored_mutations.nil?
+          payload["ignored_mutations"] = ignored_mutations.map { |ignored| self.class.serialize_ignored(ignored) }
+        end
         "#{JSON.pretty_generate(payload)}\n"
       end
     end

@@ -42,13 +42,26 @@ module Rbymtnts
     end
 
     def generate_filtered(file_path, source_bytes, line_ranges: nil)
+      active, ignored_entries = generate_partitioned(file_path, source_bytes, line_ranges: line_ranges) do |mutation|
+        yield(mutation) ? true : nil
+      end
+      [active, ignored_entries.size]
+    end
+
+    def generate_with_ignored(file_path, source_bytes, line_ranges: nil, &block)
+      generate_partitioned(file_path, source_bytes, line_ranges: line_ranges, &block)
+    end
+
+    private
+
+    def generate_partitioned(file_path, source_bytes, line_ranges: nil)
       binary = source_bytes.b
       parse_result = self.class.parse_source(binary, file_path: file_path)
 
       source_encoding = parse_result.source.encoding
       mutations = [] #: Array[Mutation]
       active_seen = Set.new #: Set[String]
-      ignored_seen = Set.new #: Set[String]
+      ignored_by_key = {} #: Hash[String, untyped]
 
       MethodScopeResolver.each_node_with_scope(parse_result.value) do |node, method_scope|
         @mutators.each do |mutator|
@@ -72,20 +85,20 @@ module Rbymtnts
             next unless candidate
 
             dedup_key, mutation = candidate
-            if yield(mutation)
-              ignored_seen.add(dedup_key)
+            ignored = yield(mutation)
+            if ignored
+              ignored_by_key[dedup_key] ||= ignored
             else
               active_seen.add(dedup_key)
+              ignored_by_key.delete(dedup_key)
               mutations << mutation
             end
           end
         end
       end
 
-      [mutations, (ignored_seen - active_seen).size]
+      [mutations, ignored_by_key.values]
     end
-
-    private
 
     def build_mutation(file_path, binary, source_encoding, mutator_name, location, replacement, active_seen, method_scope: nil, def_line: nil)
       start_offset = location.start_offset

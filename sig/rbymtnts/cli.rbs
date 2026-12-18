@@ -15,7 +15,7 @@ module Rbymtnts
 
     interface _Reporter
       def format: (RunResult run_result) -> String
-      def format_list: (Array[Mutation] mutations, ?ignored_count: Integer) -> String
+      def format_list: (Array[Mutation] mutations, ?ignored_count: Integer, ?ignored_mutations: Array[IgnoredMutation]?) -> String
     end
 
     class Options
@@ -25,6 +25,7 @@ module Rbymtnts
       attr_reader timeout: Float?
       attr_reader format: String?
       attr_reader include_output: bool
+      attr_reader show_ignored: bool
       attr_reader output_jsonl: String?
       attr_reader only_ids_file: String?
       attr_reader list: bool
@@ -40,6 +41,7 @@ module Rbymtnts
         timeout: Float?,
         format: String?,
         include_output: bool,
+        show_ignored: bool,
         output_jsonl: String?,
         only_ids_file: String?,
         list: bool,

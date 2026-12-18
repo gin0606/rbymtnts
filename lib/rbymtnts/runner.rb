@@ -25,8 +25,13 @@ module Rbymtnts
     end
 
     def list
-      _sources, mutations, ignored_count, unmatched_id_count = discover_mutations
-      ListResult.new(mutations: mutations, ignored_count: ignored_count, unmatched_id_count: unmatched_id_count)
+      _sources, mutations, ignored_count, unmatched_id_count, ignored_mutations = discover_mutations
+      ListResult.new(
+        mutations: mutations,
+        ignored_count: ignored_count,
+        unmatched_id_count: unmatched_id_count,
+        ignored_mutations: ignored_mutations
+      )
     end
 
     def run
@@ -35,7 +40,7 @@ module Rbymtnts
 
       with_jsonl_writer do |jsonl|
         with_signal_handling do
-          sources, mutations, ignored_count, unmatched_id_count = discover_mutations
+          sources, mutations, ignored_count, unmatched_id_count, ignored_mutations = discover_mutations
           check_cancelled!
           file_digests = build_file_digests(sources)
           jsonl&.write_header(file_digests: file_digests)
@@ -47,10 +52,20 @@ module Rbymtnts
               baseline_duration: nil,
               timeout: @config.timeout,
               file_digests: file_digests,
-              unmatched_id_count: unmatched_id_count
+              unmatched_id_count: unmatched_id_count,
+              ignored_mutations: ignored_mutations
             )
           else
-            run_with_workspaces(test_command, sources, mutations, ignored_count, file_digests, unmatched_id_count, jsonl)
+            run_with_workspaces(
+              test_command,
+              sources,
+              mutations,
+              ignored_count,
+              file_digests,
+              unmatched_id_count,
+              ignored_mutations,
+              jsonl
+            )
           end
 
           check_cancelled!
@@ -73,7 +88,7 @@ module Rbymtnts
       end
     end
 
-    def run_with_workspaces(test_command, sources, mutations, ignored_count, file_digests, unmatched_id_count, jsonl)
+    def run_with_workspaces(test_command, sources, mutations, ignored_count, file_digests, unmatched_id_count, ignored_mutations, jsonl)
       worker_count = [@config.jobs, mutations.size].min
       workspaces = [] #: Array[Workspace]
       begin
@@ -100,7 +115,8 @@ module Rbymtnts
           baseline_duration: baseline_duration,
           timeout: effective_timeout,
           file_digests: file_digests,
-          unmatched_id_count: unmatched_id_count
+          unmatched_id_count: unmatched_id_count,
+          ignored_mutations: ignored_mutations
         )
       ensure
         cleanup_workspaces(workspaces)
@@ -120,6 +136,7 @@ module Rbymtnts
       sources = {} #: Hash[String, String]
       mutations = [] #: Array[Mutation]
       ignored_count = 0
+      ignored_mutations = @config.show_ignored? ? [] : nil #: Array[IgnoredMutation]?
 
       target_ranges.each do |rel_path, path_ranges|
         check_cancelled!
@@ -133,16 +150,24 @@ module Rbymtnts
         end
         line_ranges = effective_ranges.is_a?(Array) ? effective_ranges : nil
 
-        active, file_ignored = @generator.generate_filtered(rel_path, source_bytes, line_ranges: line_ranges) do |mutation|
-          @config.ignored?(mutation) || directives.ignored?(mutation)
+        if ignored_mutations
+          active, file_ignored_mutations = @generator.generate_with_ignored(rel_path, source_bytes, line_ranges: line_ranges) do |mutation|
+            @config.ignore_match(mutation) || directives.ignore_match(mutation)
+          end
+          mutations.concat(active)
+          ignored_mutations.concat(file_ignored_mutations)
+          ignored_count += file_ignored_mutations.size
+        else
+          active, file_ignored = @generator.generate_filtered(rel_path, source_bytes, line_ranges: line_ranges) do |mutation|
+            @config.ignored?(mutation) || directives.ignored?(mutation)
+          end
+          mutations.concat(active)
+          ignored_count += file_ignored
         end
-
-        mutations.concat(active)
-        ignored_count += file_ignored
       end
 
       mutations, unmatched_id_count = filter_by_only_ids(mutations)
-      [sources, mutations, ignored_count, unmatched_id_count]
+      [sources, mutations, ignored_count, unmatched_id_count, ignored_mutations]
     end
 
     def filter_by_only_ids(mutations)

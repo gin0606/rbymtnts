@@ -1,10 +1,13 @@
 module Rbymtnts
   class MethodScopeResolver
+    extend Mutators::RailsContext
+
     class Scope
       @namespace: Array[String]
       @singleton: bool
       @resolvable: bool
       @in_def: bool
+      @concern_included: bool
       @method_scope: String?
 
       attr_reader namespace: Array[String]
@@ -21,12 +24,14 @@ module Rbymtnts
         singleton: bool,
         resolvable: bool,
         in_def: bool,
-        method_scope: String?
+        method_scope: String?,
+        ?concern_included: bool
       ) -> void
 
       def enter_namespace: (Prism::Node constant_path) -> Scope
       def enter_singleton: (Prism::Node expression) -> Scope
       def enter_block: () -> Scope
+      def enter_concern_block: (:included | :class_methods kind) -> Scope
       def enter_def: (Prism::DefNode def_node) -> Scope
 
       private
@@ -40,6 +45,11 @@ module Rbymtnts
     end
 
     def self.each_node_with_scope: (Prism::Node root) { (Prism::Node, String?) -> void } -> void
+
+    private def self.register_concern_blocks: (
+      Prism::ModuleNode module_node,
+      Hash[Prism::BlockNode, :included | :class_methods] concern_blocks
+    ) -> void
 
     private def self.push_child: (
       Array[Prism::Node] node_stack,

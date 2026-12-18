@@ -367,6 +367,7 @@ class TestE2ECLI < Minitest::Test
       assert_includes out_help, "--jobs"
       assert_includes out_help, "--format"
       assert_includes out_help, "--include-output"
+      assert_includes out_help, "--show-ignored"
       assert_includes out_help, "--output-jsonl"
       assert_includes out_help, "--base"
       assert_includes out_help, "--uncommitted"
@@ -4608,6 +4609,126 @@ class TestE2ECLI < Minitest::Test
       assert_equal 2, bad_stdin_status.exitstatus
       assert_equal "", bad_stdin_out
       assert_match(/Error:.*Invalid mutation ID at -:1:/, bad_stdin_err)
+    end
+  end
+
+  def test_e2e_show_ignored_and_concern_method_scope
+    Dir.mktmpdir do |dir|
+      write_file(dir, "lib/trackable.rb", <<~RUBY)
+        module Trackable
+          extend ActiveSupport::Concern
+
+          included do
+            def tracked?
+              true
+            end
+
+            def self.dynamic_class_helper
+              true
+            end
+          end
+
+          class_methods do
+            def track_label
+              "v1" # rbymtnts:disable string_literal -- constant tag
+            end
+
+            def active_class_flag
+              true
+            end
+          end
+        end
+      RUBY
+      write_file(dir, "lib/item.rb", <<~RUBY)
+        class Item
+          include Trackable
+        end
+      RUBY
+      write_file(dir, "support/active_support/concern.rb", File.read(CONCERN_STUB_PATH))
+      write_file(dir, "test/item_test.rb", <<~RUBY)
+        require "minitest/autorun"
+        require "active_support/concern"
+        require "trackable"
+        require "item"
+
+        class ItemTest < Minitest::Test
+          def test_item
+            assert_equal true, Item.new.tracked?
+            assert_equal true, Item.dynamic_class_helper
+            assert_equal "v1", Item.track_label
+            assert_equal true, Item.active_class_flag
+          end
+        end
+      RUBY
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        test_command: "#{RbConfig.ruby} -Ilib:support:test test/item_test.rb"
+        disabled_mutators:
+          - mixin_removal
+        ignore:
+          - method: Trackable#tracked?
+          - method: Trackable.track_label
+            mutators:
+              - method_body
+      YAML
+
+      # 1. --show-ignored with text format is rejected with exit 2
+      out_err, err_err, status_err = run_cli(["--show-ignored"], chdir: dir)
+      assert_equal 2, status_err.exitstatus
+      assert_equal "", out_err
+      assert_match(/--show-ignored is only supported with --format json/, err_err)
+
+      out_lerr, err_lerr, status_lerr = run_cli(["--list", "--show-ignored"], chdir: dir)
+      assert_equal 2, status_lerr.exitstatus
+      assert_equal "", out_lerr
+      assert_match(/--show-ignored is only supported with --format json/, err_lerr)
+
+      # 2. Without --show-ignored, JSON omits ignored_mutations
+      out_plain, err_plain, status_plain = run_cli(["--list", "--format", "json"], chdir: dir)
+      assert_equal 0, status_plain.exitstatus, "stderr: #{err_plain}"
+      plain_json = JSON.parse(out_plain)
+      refute plain_json.key?("ignored_mutations")
+
+      # 3. --list --format json --show-ignored
+      out_list, err_list, status_list = run_cli(["--list", "--format", "json", "--show-ignored"], chdir: dir)
+      assert_equal 0, status_list.exitstatus, "stderr: #{err_list}"
+      assert_equal "", err_list
+      list_json = JSON.parse(out_list)
+      assert_equal list_json["ignored"], list_json["ignored_mutations"].size
+
+      # Active mutations include included `def self.dynamic_class_helper` (method_scope: nil) and `Trackable.active_class_flag`
+      assert_equal(
+        [
+          ["method_body", nil],
+          ["boolean", nil],
+          ["method_body", "Trackable.active_class_flag"],
+          ["boolean", "Trackable.active_class_flag"]
+        ],
+        list_json["mutations"].map { |m| [m["mutator"], m["method_scope"]] }
+      )
+
+      # Ignored mutations match disabled_mutator, config_ignore (rules 0 & 1), and inline_directive with reason
+      assert_equal(
+        [
+          ["lib/item.rb", "mixin_removal", nil, "disabled_mutator", nil, nil, nil],
+          ["lib/trackable.rb", "mixin_removal", nil, "disabled_mutator", nil, nil, nil],
+          ["lib/trackable.rb", "method_body", "Trackable#tracked?", "config_ignore", nil, 0, nil],
+          ["lib/trackable.rb", "boolean", "Trackable#tracked?", "config_ignore", nil, 0, nil],
+          ["lib/trackable.rb", "method_body", "Trackable.track_label", "config_ignore", nil, 1, nil],
+          ["lib/trackable.rb", "string_literal", "Trackable.track_label", "inline_directive", "constant tag", nil, 16]
+        ],
+        list_json["ignored_mutations"].map do |m|
+          [m["file_path"], m["mutator"], m["method_scope"], m["ignore_source"], m["ignore_reason"], m["ignore_rule_index"], m["directive_line"]]
+        end
+      )
+
+      # 4. Full execution --format json --show-ignored
+      out_run, err_run, status_run = run_cli(["--format", "json", "--show-ignored"], chdir: dir)
+      assert_equal 0, status_run.exitstatus, "stderr: #{err_run}\nstdout: #{out_run}"
+      run_json = JSON.parse(out_run)
+      assert_equal 4, run_json.dig("summary", "total")
+      assert_equal 4, run_json.dig("summary", "killed")
+      assert_equal 6, run_json.dig("summary", "ignored")
+      assert_equal list_json["ignored_mutations"], run_json["ignored_mutations"]
     end
   end
 
