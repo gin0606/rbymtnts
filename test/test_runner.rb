@@ -2154,6 +2154,20 @@ class TestRunner < Minitest::Test
     end
   end
 
+  # SUSPECTED_BUG: UTF-8 replacement collapses distinct paths into a single digest.
+  # Both reports promise metadata for every discovered file and should reject this ambiguity.
+  def test_suspected_bug_json_and_jsonl_silently_replace_colliding_file_digests
+    digests = {"lib/\xFE.rb".b => "a" * 64, "lib/\xFF.rb".b => "b" * 64}
+    result = Rbymtnts::RunResult.new(results: [], file_digests: digests)
+    report = Rbymtnts::Reporter::Json.new.format(result)
+    io = StringIO.new
+    Rbymtnts::Reporter::Jsonl.new(io).write_header(file_digests: digests)
+
+    expected = {"lib/\uFFFD.rb" => "b" * 64}
+    assert_equal expected, JSON.parse(report).fetch("file_digests")
+    assert_equal expected, JSON.parse(io.string).fetch("file_digests")
+  end
+
   def test_mutation_ids_are_stable_across_parallelism_and_other_files_and_file_digests_cover_discovered_targets
     Dir.mktmpdir do |dir|
       FileUtils.mkdir_p(File.join(dir, "lib"))
@@ -2422,6 +2436,56 @@ class TestRunner < Minitest::Test
           end
         end
       end
+    end
+  end
+
+  def test_runner_cancels_before_jsonl_header_when_interrupted_during_discovery
+    Dir.mktmpdir do |dir|
+      create_sample_file(dir)
+      config = Rbymtnts::Config.load(root: dir, test_command: "rake test")
+      generator = Rbymtnts::Generator.for_mutators(config.generator_mutators)
+      generator.define_singleton_method(:generate_filtered) do |*args, **kwargs, &block|
+        mutations = super(*args, **kwargs, &block)
+        Process.kill("INT", Process.pid)
+        mutations
+      end
+      io = StringIO.new
+      runner = Rbymtnts::Runner.new(config: config, root: dir, generator: generator, jsonl: Rbymtnts::Reporter::Jsonl.new(io))
+
+      assert_raises(Rbymtnts::InterruptedError) { runner.run }
+      assert_empty io.string
+    end
+  end
+
+  def test_runner_cancels_before_empty_summary_when_interrupted_during_jsonl_header
+    Dir.mktmpdir do |dir|
+      create_sample_file(dir)
+      config = Rbymtnts::Config.load(root: dir, test_command: "rake test", only_ids: [])
+      io = StringIO.new
+      writer = Rbymtnts::Reporter::Jsonl.new(io)
+      writer.define_singleton_method(:write_header) do |file_digests:|
+        super(file_digests: file_digests)
+        Process.kill("INT", Process.pid)
+      end
+      runner = Rbymtnts::Runner.new(config: config, root: dir, jsonl: writer)
+
+      assert_raises(Rbymtnts::InterruptedError) { runner.run }
+      assert_equal ["header"], io.string.lines.map { |line| JSON.parse(line).fetch("type") }
+    end
+  end
+
+  def test_summary_write_failure_propagates_after_the_last_mutation
+    Dir.mktmpdir do |dir|
+      create_sample_file(dir)
+      config = Rbymtnts::Config.load(root: dir, test_command: "rake test")
+      stub = StubCommandRunner.new(Array.new(3) { cmd_result(exit_status: 0, duration: 0.01) })
+      io = StringIO.new
+      writer = Rbymtnts::Reporter::Jsonl.new(io)
+      writer.define_singleton_method(:write_summary) { |_result| raise Errno::ENOSPC }
+      runner = Rbymtnts::Runner.new(config: config, root: dir, command_runner: stub, jsonl: writer)
+
+      assert_raises(Errno::ENOSPC) { runner.run }
+      assert_equal %w[header mutation mutation], io.string.lines.map { |line| JSON.parse(line).fetch("type") }
     end
   end
 

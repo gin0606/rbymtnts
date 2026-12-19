@@ -827,6 +827,32 @@ class TestCLI < Minitest::Test
     end
   end
 
+  # SUSPECTED_BUG: SIGINT during the summary write returns 130 despite a complete summary.
+  # The JSONL contract excludes summaries from interrupted runs, so a committed report should
+  # keep the normal exit status.
+  def test_suspected_bug_sigint_during_jsonl_summary_leaves_summary_and_returns_130
+    Dir.mktmpdir do |dir|
+      write_file(dir, "lib/flag.rb", "true\n")
+      path = File.join(dir, "results.jsonl")
+      out = StringIO.new
+      err = StringIO.new
+      interrupt = TracePoint.new(:call) do |event|
+        if event.defined_class == Rbymtnts::Reporter::Jsonl && event.method_id == :write_summary
+          Process.kill("INT", Process.pid)
+        end
+      end
+      code = interrupt.enable(target_thread: Thread.current) do
+        Rbymtnts::CLI.run(["--test-command", "true", "--output-jsonl", path], stdout: out, stderr: err, root: dir)
+      end
+
+      assert_equal 130, code, err.string
+      assert_empty out.string
+      records = File.readlines(path).map { |line| JSON.parse(line) }
+      assert_equal %w[header mutation summary], records.map { |record| record.fetch("type") }
+      assert_equal 1, records.last.fetch("survived")
+    end
+  end
+
   def test_output_jsonl_overwrite_empty_baseline_error_unwritable_and_list_rejection
     Dir.mktmpdir do |dir|
       flag_source = "def flag\n  true\nend\n"
@@ -1134,9 +1160,9 @@ class TestCLI < Minitest::Test
         root: dir
       )
       assert_equal 0, code_list
+      refute_includes out_list.string, "Warning:"
       parsed_list = JSON.parse(out_list.string)
       assert_equal [first_bool["id"]], parsed_list["mutations"].map { |m| m["id"] }
-      refute_includes out_list.string, "Warning:"
       assert_equal "Warning: 1 mutation ID from --only-ids-file did not match any active mutation.\n", err_list.string
 
       # 2. Normal execution with real file: only tested first_bool runs -> exit 0, no warning when all match
@@ -1207,6 +1233,31 @@ class TestCLI < Minitest::Test
       )
       assert_equal 0, code_closed
       assert_equal 0, JSON.parse(out_closed.string)["total"]
+    end
+  end
+
+  # SUSPECTED_BUG: Baseline failure suppresses the documented warning for unmatched IDs
+  # even though discovery has already established which requested IDs are missing.
+  def test_suspected_bug_baseline_failure_loses_unmatched_id_warning
+    Dir.mktmpdir do |dir|
+      write_file(dir, "lib/flag.rb", "true\n")
+      list = StringIO.new
+      assert_equal 0, Rbymtnts::CLI.run(["--list", "--format", "json"], stdout: list, root: dir)
+      matched = JSON.parse(list.string).fetch("mutations").first.fetch("id")
+      out = StringIO.new
+      err = StringIO.new
+      code = Rbymtnts::CLI.run(
+        ["--only-ids-file", "-", "--test-command", "false"],
+        stdin: StringIO.new("#{matched}\n#{"f" * 64}\n"),
+        stdout: out,
+        stderr: err,
+        root: dir
+      )
+
+      assert_equal 2, code
+      assert_empty out.string
+      assert_includes err.string, "Baseline test command failed (exited with status 1)"
+      refute_includes err.string, "Warning:"
     end
   end
 

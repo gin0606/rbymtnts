@@ -553,6 +553,39 @@ class TestWorkspace < Minitest::Test
     end
   end
 
+  def test_populate_clone_checks_for_cancellation_while_filling_an_empty_directory
+    Dir.mktmpdir do |parent|
+      src = File.join(parent, "src")
+      dst = File.join(parent, "dst")
+      Dir.mkdir(dst)
+      create_file(src, "a.rb", "true\n")
+      create_file(src, "b.rb", "false\n")
+      workspace = Rbymtnts::Workspace.new(source_root: src, dir: dst)
+      cancel_after_first_file = -> {
+        raise Rbymtnts::InterruptedError.new("INT") unless Dir.empty?(dst)
+      }
+
+      assert_raises(Rbymtnts::InterruptedError) { workspace.populate_clone(check_cancelled: cancel_after_first_file) }
+      assert_operator Dir.children(dst).size, :<, 2
+    end
+  end
+
+  # SUSPECTED_BUG: The fallback deletes an occupied destination before copying.
+  # The existing data belongs to the caller, not to a failed clone, so cloning should fail instead.
+  def test_suspected_bug_populate_clone_replaces_a_nonempty_destination
+    Dir.mktmpdir do |parent|
+      src = File.join(parent, "src")
+      dst = File.join(parent, "dst")
+      create_file(src, "sample.rb", "true\n")
+      create_file(dst, ".keep", "caller data")
+
+      Rbymtnts::Workspace.new(source_root: src, dir: dst).populate_clone
+
+      refute File.exist?(File.join(dst, ".keep"))
+      assert_equal "true\n", File.read(File.join(dst, "sample.rb"))
+    end
+  end
+
   def test_clone_from_terminates_cow_process_and_cleans_up_on_cancellation
     Dir.mktmpdir do |parent|
       src = File.join(parent, "project")
