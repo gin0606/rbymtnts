@@ -39,7 +39,9 @@ module Rbymtnts
       RailsPersistence::NAME => RailsPersistence,
       ArgumentRemoval::NAME => ArgumentRemoval,
       ArgumentSwap::NAME => ArgumentSwap,
-      SymbolLiteral::NAME => SymbolLiteral
+      SymbolLiteral::NAME => SymbolLiteral,
+      RailsAssociationDependent::NAME => RailsAssociationDependent,
+      RailsNormalizesRemoval::NAME => RailsNormalizesRemoval
     }.freeze
 
     REGISTRY = DEFAULT_REGISTRY.merge(OPTIONAL_REGISTRY).freeze

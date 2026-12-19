@@ -615,7 +615,7 @@ class TestConfig < Minitest::Test
 
   def test_loads_disabled_mutators_and_ignore_rules_and_matches_and_conditions
     expected_default_mutators = %w[boolean conditional case_branch rescue_body logical comparison arithmetic method_body method_call safe_navigation numeric_literal numeric_boundary string_literal string_interpolation heredoc regexp array_element_removal hash_element_removal collection_empty superclass_removal mixin_removal declaration_removal attr_accessor statement_removal rails_validation_removal rails_callback_removal rails_scope_removal]
-    expected_optional_mutators = %w[alias_swap cardinality_swap visibility_removal rails_persistence argument_removal argument_swap symbol_literal]
+    expected_optional_mutators = %w[alias_swap cardinality_swap visibility_removal rails_persistence argument_removal argument_swap symbol_literal rails_association_dependent rails_normalizes_removal]
     expected_known_mutators = expected_default_mutators + expected_optional_mutators
     assert_equal expected_default_mutators, Rbymtnts::Mutators::DEFAULT_NAMES
     assert_equal expected_optional_mutators, Rbymtnts::Mutators::OPTIONAL_NAMES
@@ -1270,6 +1270,8 @@ class TestConfig < Minitest::Test
       File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
         test_command: ruby -e true
         enabled_mutators:
+          - rails_normalizes_removal
+          - rails_association_dependent
           - symbol_literal
           - argument_swap
           - argument_removal
@@ -2276,6 +2278,47 @@ class TestConfig < Minitest::Test
       )
     end
     assert_match(/\AInvalid constant path in rails_controller_superclasses: /, err_bin.message)
+  end
+
+  def test_rails_model_declaration_optional_mutators_config_enable_disable_ignore_and_conflict
+    Dir.mktmpdir do |dir|
+      default_config = Rbymtnts::Config.load(root: dir, list: true)
+      refute_includes default_config.generator_mutators, "rails_association_dependent"
+      refute_includes default_config.generator_mutators, "rails_normalizes_removal"
+
+      File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+        test_command: ruby -e true
+        enabled_mutators:
+          - rails_normalizes_removal
+          - rails_association_dependent
+        ignore:
+          - path: app/models/legacy/**/*.rb
+            mutators:
+              - rails_association_dependent
+              - rails_normalizes_removal
+      YAML
+      enabled_config = Rbymtnts::Config.load(root: dir)
+      assert_equal(
+        Rbymtnts::Mutators::DEFAULT_NAMES + %w[rails_association_dependent rails_normalizes_removal],
+        enabled_config.generator_mutators
+      )
+      %w[rails_association_dependent rails_normalizes_removal].each do |mutator_name|
+        assert enabled_config.ignored?(build_mutation(file_path: "app/models/legacy/user.rb", mutator: mutator_name, method_scope: nil))
+        refute enabled_config.ignored?(build_mutation(file_path: "app/models/user.rb", mutator: mutator_name, method_scope: nil))
+      end
+
+      %w[rails_association_dependent rails_normalizes_removal].each do |mutator_name|
+        File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+          test_command: ruby -e true
+          enabled_mutators:
+            - #{mutator_name}
+          disabled_mutators:
+            - #{mutator_name}
+        YAML
+        err = assert_raises(Rbymtnts::ConfigError) { Rbymtnts::Config.load(root: dir) }
+        assert_match(/cannot be in both enabled_mutators and disabled_mutators: #{mutator_name}/, err.message)
+      end
+    end
   end
 
   private

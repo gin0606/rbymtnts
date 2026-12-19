@@ -3963,7 +3963,7 @@ class TestMutators < Minitest::Test
 
   def test_visibility_removal_is_optional_and_selectable
     refute_includes Rbymtnts::Generator.default_mutators.map(&:name), "visibility_removal"
-    assert_equal %w[alias_swap cardinality_swap visibility_removal rails_persistence argument_removal argument_swap symbol_literal], Rbymtnts::Mutators::OPTIONAL_NAMES
+    assert_equal %w[alias_swap cardinality_swap visibility_removal rails_persistence argument_removal argument_swap symbol_literal rails_association_dependent rails_normalizes_removal], Rbymtnts::Mutators::OPTIONAL_NAMES
     assert_equal %w[visibility_removal], Rbymtnts::Mutators.build(%w[visibility_removal]).map(&:name)
 
     source = "class Account\n  private\n  def pin; end\nend\n"
@@ -9540,6 +9540,637 @@ class TestMutators < Minitest::Test
     with_prism_parse_success_stub.call(["latest"]) do
       assert_equal "latest", Rbymtnts::Generator.resolve_prism_version("4.0.10")
     end
+  end
+
+  def test_rails_association_dependent_and_rails_normalizes_removal_are_optional_and_selectable
+    default_names = Rbymtnts::Generator.default_mutators.map(&:name)
+    refute_includes default_names, "rails_association_dependent"
+    refute_includes default_names, "rails_normalizes_removal"
+    assert_equal(
+      %w[rails_association_dependent rails_normalizes_removal],
+      Rbymtnts::Mutators.build(%w[rails_association_dependent rails_normalizes_removal]).map(&:name)
+    )
+
+    source = <<~RUBY
+      class Account < ApplicationRecord
+        has_many :webhooks, dependent: :destroy
+        normalizes :username, with: ->(u) { u.squish }
+      end
+    RUBY
+
+    default_mutators_hit = Rbymtnts::Generator.new.generate("app/models/account.rb", source).map(&:mutator)
+    refute_includes default_mutators_hit, "rails_association_dependent"
+    refute_includes default_mutators_hit, "rails_normalizes_removal"
+
+    selected = Rbymtnts::Generator.for_mutators(%w[rails_association_dependent rails_normalizes_removal])
+      .generate("app/models/account.rb", source)
+    assert_equal(
+      [
+        ["rails_association_dependent", ", dependent: :destroy", ""],
+        ["rails_association_dependent", ":destroy", ":delete_all"],
+        ["rails_association_dependent", ":destroy", ":nullify"],
+        ["rails_normalizes_removal", "normalizes :username, with: ->(u) { u.squish }", ""]
+      ],
+      selected.map { |m| [m.mutator, m.original, m.replacement] }
+    )
+    selected.each { |m| assert_nil m.method_scope }
+  end
+
+  def test_rails_association_dependent_removes_and_replaces_valid_dependent_options_across_models_and_concerns
+    source = <<~RUBY
+      class Account < ApplicationRecord
+        has_many :posts, dependent: :destroy
+        has_many :audit_logs, dependent: :delete_all, inverse_of: :account
+        has_many :exports, inverse_of: :account, dependent: :nullify
+        has_many :invoices, dependent: :restrict_with_exception
+        has_many :subscriptions, dependent: :restrict_with_error
+        has_many :archives, dependent: :destroy_async
+        has_many :active_posts, -> { where(active: true) }, dependent: :destroy, class_name: "Post"
+        has_many :scoped_splat, -> { all }, *EXTRA_SCOPE, dependent: :delete_all
+        has_many :extended_posts, dependent: :destroy do
+          def recent = limit(5)
+        end
+        has_many :forwarded_posts, dependent: :destroy, &POST_EXT
+        has_many(
+          :parenthesized_posts,
+          dependent: :destroy, # keep line
+        )
+        has_many :multiline_posts,
+          dependent: :destroy # keep trailing comment
+
+        has_one :profile, dependent: :destroy
+        has_one :token, dependent: :delete
+        has_one :avatar, dependent: :nullify
+        has_one :ledger, dependent: :restrict_with_exception
+        has_one :contract, dependent: :restrict_with_error
+        has_one :snapshot, dependent: :destroy_async
+        has_one :notification, as: :activity, dependent: :destroy
+
+        belongs_to :organization, dependent: :destroy, optional: true
+        belongs_to :creator, :dependent => :delete
+        belongs_to :tenant, "dependent": :"destroy_async"
+        has_many :tight_percent, dependent:%s(destroy)
+        has_many :tight_do, dependent: :"destroy"do
+          def active = self
+        end
+      rescue NameError
+        belongs_to :fallback_owner, dependent: %s(destroy)
+      ensure
+        belongs_to :cleanup_owner, dependent: :'delete'
+      end
+
+      class EnsureBoundaryAccount < ApplicationRecord
+        has_many :tight_ensure, dependent: :"destroy"ensure
+        nil
+      end
+
+      class LegacyAccount < ::ActiveRecord::Base
+        has_one :card, dependent: :delete
+      end
+
+      module Followable
+        extend ActiveSupport::Concern
+
+        included do
+          has_many :follows, dependent: :destroy, foreign_key: :target_account_id
+        end
+      end
+
+      module BracedFollowable
+        extend ::ActiveSupport::Concern
+        included { belongs_to :parent_follow, dependent: :destroy }
+      end
+
+      define_method(:build_ephemeral_model) do
+        class EphemeralRecord < ApplicationRecord
+          has_one :session, dependent: :delete
+        end
+      end
+    RUBY
+
+    mutations = Rbymtnts::Generator.for_mutators(%w[rails_association_dependent]).generate("app/models/account.rb", source)
+    expected = [
+      ["has_many :posts, dependent: :destroy", "has_many :posts"],
+      ["has_many :posts, dependent: :destroy", "has_many :posts, dependent: :delete_all"],
+      ["has_many :posts, dependent: :destroy", "has_many :posts, dependent: :nullify"],
+
+      ["has_many :audit_logs, dependent: :delete_all, inverse_of: :account", "has_many :audit_logs, inverse_of: :account"],
+      ["has_many :audit_logs, dependent: :delete_all, inverse_of: :account", "has_many :audit_logs, dependent: :destroy, inverse_of: :account"],
+      ["has_many :audit_logs, dependent: :delete_all, inverse_of: :account", "has_many :audit_logs, dependent: :nullify, inverse_of: :account"],
+
+      ["has_many :exports, inverse_of: :account, dependent: :nullify", "has_many :exports, inverse_of: :account"],
+      ["has_many :exports, inverse_of: :account, dependent: :nullify", "has_many :exports, inverse_of: :account, dependent: :destroy"],
+      ["has_many :exports, inverse_of: :account, dependent: :nullify", "has_many :exports, inverse_of: :account, dependent: :delete_all"],
+
+      ["has_many :invoices, dependent: :restrict_with_exception", "has_many :invoices"],
+      ["has_many :invoices, dependent: :restrict_with_exception", "has_many :invoices, dependent: :restrict_with_error"],
+      ["has_many :invoices, dependent: :restrict_with_exception", "has_many :invoices, dependent: :destroy"],
+
+      ["has_many :subscriptions, dependent: :restrict_with_error", "has_many :subscriptions"],
+      ["has_many :subscriptions, dependent: :restrict_with_error", "has_many :subscriptions, dependent: :restrict_with_exception"],
+      ["has_many :subscriptions, dependent: :restrict_with_error", "has_many :subscriptions, dependent: :destroy"],
+
+      ["has_many :archives, dependent: :destroy_async", "has_many :archives"],
+      ["has_many :archives, dependent: :destroy_async", "has_many :archives, dependent: :destroy"],
+      ["has_many :archives, dependent: :destroy_async", "has_many :archives, dependent: :nullify"],
+
+      ['has_many :active_posts, -> { where(active: true) }, dependent: :destroy, class_name: "Post"', 'has_many :active_posts, -> { where(active: true) }, class_name: "Post"'],
+      ['has_many :active_posts, -> { where(active: true) }, dependent: :destroy, class_name: "Post"', 'has_many :active_posts, -> { where(active: true) }, dependent: :delete_all, class_name: "Post"'],
+      ['has_many :active_posts, -> { where(active: true) }, dependent: :destroy, class_name: "Post"', 'has_many :active_posts, -> { where(active: true) }, dependent: :nullify, class_name: "Post"'],
+
+      ["has_many :scoped_splat, -> { all }, *EXTRA_SCOPE, dependent: :delete_all", "has_many :scoped_splat, -> { all }, *EXTRA_SCOPE"],
+      ["has_many :scoped_splat, -> { all }, *EXTRA_SCOPE, dependent: :delete_all", "has_many :scoped_splat, -> { all }, *EXTRA_SCOPE, dependent: :destroy"],
+      ["has_many :scoped_splat, -> { all }, *EXTRA_SCOPE, dependent: :delete_all", "has_many :scoped_splat, -> { all }, *EXTRA_SCOPE, dependent: :nullify"],
+
+      ["has_many :extended_posts, dependent: :destroy do", "has_many :extended_posts do"],
+      ["has_many :extended_posts, dependent: :destroy do", "has_many :extended_posts, dependent: :delete_all do"],
+      ["has_many :extended_posts, dependent: :destroy do", "has_many :extended_posts, dependent: :nullify do"],
+
+      ["has_many :forwarded_posts, dependent: :destroy, &POST_EXT", "has_many :forwarded_posts, &POST_EXT"],
+      ["has_many :forwarded_posts, dependent: :destroy, &POST_EXT", "has_many :forwarded_posts, dependent: :delete_all, &POST_EXT"],
+      ["has_many :forwarded_posts, dependent: :destroy, &POST_EXT", "has_many :forwarded_posts, dependent: :nullify, &POST_EXT"],
+
+      ["    :parenthesized_posts,\n    dependent: :destroy, # keep line\n", "    :parenthesized_posts,\n     # keep line\n"],
+      ["    dependent: :destroy, # keep line\n", "    dependent: :delete_all, # keep line\n"],
+      ["    dependent: :destroy, # keep line\n", "    dependent: :nullify, # keep line\n"],
+
+      ["  has_many :multiline_posts,\n    dependent: :destroy # keep trailing comment\n", "  has_many :multiline_posts\n     # keep trailing comment\n"],
+      ["    dependent: :destroy # keep trailing comment\n", "    dependent: :delete_all # keep trailing comment\n"],
+      ["    dependent: :destroy # keep trailing comment\n", "    dependent: :nullify # keep trailing comment\n"],
+
+      ["has_one :profile, dependent: :destroy", "has_one :profile"],
+      ["has_one :profile, dependent: :destroy", "has_one :profile, dependent: :delete"],
+      ["has_one :profile, dependent: :destroy", "has_one :profile, dependent: :nullify"],
+
+      ["has_one :token, dependent: :delete", "has_one :token"],
+      ["has_one :token, dependent: :delete", "has_one :token, dependent: :destroy"],
+      ["has_one :token, dependent: :delete", "has_one :token, dependent: :nullify"],
+
+      ["has_one :avatar, dependent: :nullify", "has_one :avatar"],
+      ["has_one :avatar, dependent: :nullify", "has_one :avatar, dependent: :destroy"],
+      ["has_one :avatar, dependent: :nullify", "has_one :avatar, dependent: :delete"],
+
+      ["has_one :ledger, dependent: :restrict_with_exception", "has_one :ledger"],
+      ["has_one :ledger, dependent: :restrict_with_exception", "has_one :ledger, dependent: :restrict_with_error"],
+      ["has_one :ledger, dependent: :restrict_with_exception", "has_one :ledger, dependent: :destroy"],
+
+      ["has_one :contract, dependent: :restrict_with_error", "has_one :contract"],
+      ["has_one :contract, dependent: :restrict_with_error", "has_one :contract, dependent: :restrict_with_exception"],
+      ["has_one :contract, dependent: :restrict_with_error", "has_one :contract, dependent: :destroy"],
+
+      ["has_one :snapshot, dependent: :destroy_async", "has_one :snapshot"],
+      ["has_one :snapshot, dependent: :destroy_async", "has_one :snapshot, dependent: :destroy"],
+      ["has_one :snapshot, dependent: :destroy_async", "has_one :snapshot, dependent: :nullify"],
+
+      ["has_one :notification, as: :activity, dependent: :destroy", "has_one :notification, as: :activity"],
+      ["has_one :notification, as: :activity, dependent: :destroy", "has_one :notification, as: :activity, dependent: :delete"],
+      ["has_one :notification, as: :activity, dependent: :destroy", "has_one :notification, as: :activity, dependent: :nullify"],
+
+      ["belongs_to :organization, dependent: :destroy, optional: true", "belongs_to :organization, optional: true"],
+      ["belongs_to :organization, dependent: :destroy, optional: true", "belongs_to :organization, dependent: :delete, optional: true"],
+
+      ["belongs_to :creator, :dependent => :delete", "belongs_to :creator"],
+      ["belongs_to :creator, :dependent => :delete", "belongs_to :creator, :dependent => :destroy"],
+
+      ['belongs_to :tenant, "dependent": :"destroy_async"', "belongs_to :tenant"],
+      ['belongs_to :tenant, "dependent": :"destroy_async"', 'belongs_to :tenant, "dependent": :"destroy"'],
+      ['belongs_to :tenant, "dependent": :"destroy_async"', 'belongs_to :tenant, "dependent": :"delete"'],
+
+      ["has_many :tight_percent, dependent:%s(destroy)", "has_many :tight_percent"],
+      ["has_many :tight_percent, dependent:%s(destroy)", "has_many :tight_percent, dependent:%s(delete_all)"],
+      ["has_many :tight_percent, dependent:%s(destroy)", "has_many :tight_percent, dependent:%s(nullify)"],
+
+      ['has_many :tight_do, dependent: :"destroy"do', "has_many :tight_do do"],
+      ['has_many :tight_do, dependent: :"destroy"do', 'has_many :tight_do, dependent: :"delete_all"do'],
+      ['has_many :tight_do, dependent: :"destroy"do', 'has_many :tight_do, dependent: :"nullify"do'],
+
+      ["belongs_to :fallback_owner, dependent: %s(destroy)", "belongs_to :fallback_owner"],
+      ["belongs_to :fallback_owner, dependent: %s(destroy)", "belongs_to :fallback_owner, dependent: %s(delete)"],
+
+      ["belongs_to :cleanup_owner, dependent: :'delete'", "belongs_to :cleanup_owner"],
+      ["belongs_to :cleanup_owner, dependent: :'delete'", "belongs_to :cleanup_owner, dependent: :'destroy'"],
+
+      ['has_many :tight_ensure, dependent: :"destroy"ensure', "has_many :tight_ensure ensure"],
+      ['has_many :tight_ensure, dependent: :"destroy"ensure', 'has_many :tight_ensure, dependent: :"delete_all"ensure'],
+      ['has_many :tight_ensure, dependent: :"destroy"ensure', 'has_many :tight_ensure, dependent: :"nullify"ensure'],
+
+      ["has_one :card, dependent: :delete", "has_one :card"],
+      ["has_one :card, dependent: :delete", "has_one :card, dependent: :destroy"],
+      ["has_one :card, dependent: :delete", "has_one :card, dependent: :nullify"],
+
+      ["has_many :follows, dependent: :destroy, foreign_key: :target_account_id", "has_many :follows, foreign_key: :target_account_id"],
+      ["has_many :follows, dependent: :destroy, foreign_key: :target_account_id", "has_many :follows, dependent: :delete_all, foreign_key: :target_account_id"],
+      ["has_many :follows, dependent: :destroy, foreign_key: :target_account_id", "has_many :follows, dependent: :nullify, foreign_key: :target_account_id"],
+
+      ["belongs_to :parent_follow, dependent: :destroy", "belongs_to :parent_follow"],
+      ["belongs_to :parent_follow, dependent: :destroy", "belongs_to :parent_follow, dependent: :delete"],
+
+      ["has_one :session, dependent: :delete", "has_one :session"],
+      ["has_one :session, dependent: :delete", "has_one :session, dependent: :destroy"],
+      ["has_one :session, dependent: :delete", "has_one :session, dependent: :nullify"]
+    ]
+
+    assert_equal expected.map { |from, to| replace_once(source, from, to) }, mutations.map { |m| m.apply(source) }
+    mutations.each do |mutation|
+      assert_equal "rails_association_dependent", mutation.mutator
+      assert_nil mutation.method_scope
+      refute_equal ":destroy_async", mutation.replacement
+      assert Prism.parse(mutation.apply(source), version: Rbymtnts::Generator::PRISM_VERSION).success?
+    end
+  end
+
+  def test_rails_association_dependent_skips_other_options_invalid_values_serializers_and_non_model_contexts
+    serializer_source = <<~RUBY
+      class AccountSerializer < ActiveModel::Serializer
+        has_many :statuses, dependent: :destroy
+        has_one :moved_to_account, dependent: :destroy
+        belongs_to :domain_block, dependent: :destroy
+        attributes :id, :username
+      end
+
+      class REST::StatusSerializer < REST::BaseSerializer
+        has_many :media_attachments, dependent: :destroy
+      end
+    RUBY
+
+    generator = Rbymtnts::Generator.for_mutators(%w[rails_association_dependent])
+    assert_empty generator.generate("app/serializers/account_serializer.rb", serializer_source)
+
+    source = <<~RUBY
+      class Account < ApplicationRecord
+        has_many :posts, inverse_of: :account, class_name: "Post", foreign_key: :author_id
+        has_many :tags, through: :taggings, source: :tag
+        belongs_to :report, optional: true, counter_cache: true, touch: true
+        has_one :address, as: :addressable
+
+        has_many :kept_nil, dependent: nil
+        has_many :kept_false, dependent: false
+        has_many :invalid_bool, dependent: true
+        has_many :invalid_str, dependent: "destroy"
+        has_many :dynamic_val, dependent: STRATEGY
+        has_many :wrong_for_many, dependent: :delete
+        has_one :wrong_for_one, dependent: :delete_all
+        belongs_to :wrong_nullify, dependent: :nullify
+        belongs_to :wrong_delete_all, dependent: :delete_all
+        belongs_to :wrong_restrict, dependent: :restrict_with_exception
+        has_many :unknown_sym, dependent: :cascade
+        has_one :async_with_guard, dependent: :destroy_async, ensuring_owner_was: :active?
+        has_many :async_with_leading_guard, ensuring_owner_was: :active?, dependent: :destroy_async
+        belongs_to :async_with_rocket_guard, dependent: :destroy_async, :ensuring_owner_was => :active?
+
+        has_and_belongs_to_many :roles, dependent: :destroy
+        has_many_attached :files, dependent: :destroy
+        attribute :flag, :boolean, default: true
+        serialize :preferences, coder: JSON
+
+        has_many
+        has_many()
+        has_many :no_keywords
+        has_many(:braced_hash, { dependent: :destroy })
+        has_many dependent: :destroy
+        has_many({ bad: 1 }, dependent: :destroy)
+        has_many :too, :many, :args, dependent: :destroy
+        has_many :string_key, "dependent" => :destroy, inverse_of: :account
+        has_many :interp_key, :"depen\#{suffix}" => :destroy
+        has_many :splat_only, **ASSOC_OPTS
+
+        self.has_many :with_self, dependent: :destroy
+        Account.has_many :with_const, dependent: :destroy
+        assigned = has_many :assigned_assoc, dependent: :destroy
+        has_many :conditional_assoc, dependent: :destroy if Rails.env.production?
+
+        with_options dependent: :destroy do
+          has_many :inside_with_options, dependent: :destroy
+        end
+
+        def setup_associations
+          has_many :inside_method, dependent: :destroy
+        end
+
+        class << self
+          has_many :inside_singleton, dependent: :destroy
+        end
+
+        class NestedPlain
+          has_many :inside_nested, dependent: :destroy
+        end
+      end
+
+      class PostsController < ApplicationController
+        has_many :in_controller, dependent: :destroy
+      end
+
+      class CustomModel < BaseRecord
+        has_many :in_custom_base, dependent: :destroy
+      end
+
+      class SubAccount < Account
+        has_many :in_subclass, dependent: :destroy
+      end
+
+      class FormObject
+        include ActiveModel::Model
+        has_many :in_form, dependent: :destroy
+      end
+
+      module Trackable
+        extend ActiveSupport::Concern
+        has_many :in_module_body, dependent: :destroy
+
+        class_methods do
+          has_many :in_class_methods, dependent: :destroy
+        end
+
+        included(base) do
+          has_many :in_included_with_arg, dependent: :destroy
+        end
+      end
+
+      module NotAConcern
+        included do
+          has_many :in_plain_module, dependent: :destroy
+        end
+      end
+
+      has_many :at_top_level, dependent: :destroy
+    RUBY
+
+    assert_empty generator.generate("app/models/account.rb", source)
+  end
+
+  def test_rails_association_dependent_handles_heredoc_overlaps_bom_crlf_and_non_utf8_encodings
+    heredoc_source = <<~RUBY
+      class Account < ApplicationRecord
+        note(<<~DOC); has_many :across_gap,
+          gap body
+        DOC
+          dependent: :destroy do
+          end
+        note(<<~DOC); has_many :across_pair, dependent:
+          pair body
+        DOC
+          :destroy
+        later_doc = <<~DOC
+          later body
+        DOC
+        note(<<~DOC); has_many :across_symbol, dependent: :"des\\
+          symbol body
+        DOC
+      troy"
+      end
+    RUBY
+
+    generator = Rbymtnts::Generator.for_mutators(%w[rails_association_dependent])
+    heredoc_mutations = generator.generate("app/models/account.rb", heredoc_source)
+    assert_equal(
+      [
+        [5, ":destroy", ":delete_all"],
+        [5, ":destroy", ":nullify"],
+        [10, ":destroy", ":delete_all"],
+        [10, ":destroy", ":nullify"]
+      ],
+      heredoc_mutations.map { |m| [m.start_line, m.original, m.replacement] }
+    )
+    heredoc_mutations.each do |mutation|
+      assert Prism.parse(mutation.apply(heredoc_source), version: Rbymtnts::Generator::PRISM_VERSION).success?
+    end
+
+    crlf_source = [
+      "\xEF\xBB\xBFclass Account口座 < ApplicationRecord",
+      "  has_many :明細, dependent: :destroy # 連動削除",
+      "end"
+    ].map { |line| "#{line}\r\n" }.join.b
+    crlf_mutations = generator.generate("app/models/crlf.rb", crlf_source)
+    assert_equal(
+      [
+        replace_once(crlf_source, ", dependent: :destroy #".b, " #".b),
+        replace_once(crlf_source, "dependent: :destroy #".b, "dependent: :delete_all #".b),
+        replace_once(crlf_source, "dependent: :destroy #".b, "dependent: :nullify #".b)
+      ],
+      crlf_mutations.map { |m| m.apply(crlf_source) }
+    )
+
+    euc_source = <<~RUBY.encode("EUC-JP")
+      # encoding: euc-jp
+      module Archivable保管
+        extend ActiveSupport::Concern
+        included do
+          belongs_to :親口座, dependent: :destroy # 親削除
+        end
+      end
+    RUBY
+    euc_mutations = []
+    assert_silent { euc_mutations = generator.generate("app/models/concerns/euc.rb", euc_source) }
+    assert_equal(
+      [
+        replace_once(euc_source.b, ", dependent: :destroy #".encode("EUC-JP").b, " #".encode("EUC-JP").b),
+        replace_once(euc_source.b, "dependent: :destroy #".encode("EUC-JP").b, "dependent: :delete #".encode("EUC-JP").b)
+      ],
+      euc_mutations.map { |m| m.apply(euc_source.b) }
+    )
+  end
+
+  def test_rails_normalizes_removal_removes_normalizes_declarations_in_models_and_concerns
+    source = <<~RUBY
+      class Account < ApplicationRecord
+        normalizes :username, with: ->(u) { trimmed = u.squish; trimmed.downcase }
+        normalizes :email, :recovery_email, with: ->(e) { e.strip.downcase }, apply_to_nil: true
+        normalizes :phone, "with": PhoneNormalizer
+        normalizes :domain, :with => :downcase.to_proc
+        normalizes(:handle, with:)
+        normalizes(*TEXT_COLUMNS, with: ->(v) { v.strip })
+        normalizes :slug, **SLUG_NORMALIZATION
+        normalizes :tag, :"wi\#{KEY_SUFFIX}" => ->(t) { t.strip }
+        normalizes(
+          :bio,
+          with: ->(b) { b.strip } # keep bio clean
+        )
+        normalizes :a, with: f; normalizes :b, with: g # pair
+      rescue NameError
+        normalizes :fallback_code, with: ->(c) { c.upcase }
+      end
+
+      class LegacyAccount < ::ActiveRecord::Base
+        normalizes :legacy_login, with: ->(v) { v.strip }
+      end
+
+      module Normalizable
+        extend ActiveSupport::Concern
+
+        included do
+          normalizes :display_name, with: ->(n) { n.squish }
+        end
+      end
+
+      module BracedNormalizable
+        extend ::ActiveSupport::Concern
+        included { normalizes :code, with: ->(c) { c.strip } }
+      end
+    RUBY
+
+    mutations = Rbymtnts::Generator.for_mutators(%w[rails_normalizes_removal]).generate("app/models/account.rb", source)
+    expected = [
+      [2, "normalizes :username, with: ->(u) { trimmed = u.squish; trimmed.downcase }"],
+      [3, "normalizes :email, :recovery_email, with: ->(e) { e.strip.downcase }, apply_to_nil: true"],
+      [4, 'normalizes :phone, "with": PhoneNormalizer'],
+      [5, "normalizes :domain, :with => :downcase.to_proc"],
+      [6, "normalizes(:handle, with:)"],
+      [7, "normalizes(*TEXT_COLUMNS, with: ->(v) { v.strip })"],
+      [8, "normalizes :slug, **SLUG_NORMALIZATION"],
+      [9, "normalizes :tag, :\"wi\#{KEY_SUFFIX}\" => ->(t) { t.strip }"],
+      [10, "normalizes(\n    :bio,\n    with: ->(b) { b.strip } # keep bio clean\n  )"],
+      [14, "normalizes :a, with: f"],
+      [14, "normalizes :b, with: g"],
+      [16, "normalizes :fallback_code, with: ->(c) { c.upcase }"],
+      [20, "normalizes :legacy_login, with: ->(v) { v.strip }"],
+      [27, "normalizes :display_name, with: ->(n) { n.squish }"],
+      [33, "normalizes :code, with: ->(c) { c.strip }"]
+    ]
+
+    assert_equal expected, mutations.map { |m| [m.start_line, m.original] }
+    mutations.each do |mutation|
+      assert_equal "rails_normalizes_removal", mutation.mutator
+      assert_equal "", mutation.replacement
+      assert_nil mutation.method_scope
+      assert Prism.parse(mutation.apply(source), version: Rbymtnts::Generator::PRISM_VERSION).success?
+    end
+  end
+
+  def test_rails_normalizes_removal_skips_non_models_methods_invalid_shapes_locals_defs_and_heredoc_overlaps
+    source = <<~RUBY
+      class Account < ApplicationRecord
+        normalizes :valid_control, with: ->(v) { v.strip }
+
+        normalizes
+        normalizes()
+        normalizes :missing_with
+        normalizes :missing_with_opt, apply_to_nil: true
+        normalizes with: ->(v) { v.strip }
+        normalizes({ bad: 1 }, with: ->(v) { v.strip })
+        normalizes(:braced_options, { with: ->(v) { v.strip } })
+        normalizes :string_with_key, "with" => ->(v) { v.strip }, apply_to_nil: true
+        normalizes :block_only do |v|
+          v.strip
+        end
+        normalizes def defined_only = nil
+
+        attribute :include_statuses, :boolean, default: true
+        serialize :settings, coder: JSON
+        encrypts :secret_token
+        normalize :wrong_singular, with: ->(v) { v.strip }
+
+        self.normalizes :with_self, with: ->(v) { v.strip }
+        Account.normalizes :with_const, with: ->(v) { v.strip }
+        saved = normalizes :assigned, with: ->(v) { v.strip }
+        normalizes :conditional_norm, with: ->(v) { v.strip } if Rails.env.production?
+
+        normalizes :captures_local, with: (stripper = ->(v) { v.strip })
+        normalizes :reuses_local, with: stripper
+        normalizes :defines_helper, with: (def self.clean(v) = v.strip; method(:clean))
+        normalizes :heredoc_outside, with: ->(v) { v.delete_prefix(<<~PREFIX) }
+          tmp_
+        PREFIX
+        tag(<<~DOC); normalizes(
+          doc
+        DOC
+          :after_heredoc_opener,
+          with: ->(v) { v.strip }
+        )
+
+        with_options apply_to_nil: true do
+          normalizes :in_with_options, with: ->(v) { v.strip }
+        end
+
+        def normalize_input
+          normalizes :in_instance_method, with: ->(v) { v.strip }
+        end
+
+        def self.configure_normalization
+          normalizes :in_class_method, with: ->(v) { v.strip }
+        end
+
+        class << self
+          normalizes :in_singleton_class, with: ->(v) { v.strip }
+        end
+
+        class InnerClass
+          normalizes :in_inner_class, with: ->(v) { v.strip }
+        end
+      end
+
+      class AccountSerializer < ActiveModel::Serializer
+        normalizes :in_serializer, with: ->(v) { v.strip }
+      end
+
+      class SignupForm
+        include ActiveModel::Model
+        normalizes :in_active_model, with: ->(v) { v.strip }
+      end
+
+      class PostsController < ApplicationController
+        normalizes :in_controller, with: ->(v) { v.strip }
+      end
+
+      class CustomRecord < BaseRecord
+        normalizes :in_custom_base, with: ->(v) { v.strip }
+      end
+
+      class SubAccount < Account
+        normalizes :in_subclass, with: ->(v) { v.strip }
+      end
+
+      module Normalizable
+        extend ActiveSupport::Concern
+        normalizes :in_module_body, with: ->(v) { v.strip }
+
+        class_methods do
+          normalizes :in_class_methods, with: ->(v) { v.strip }
+        end
+
+        included(base) do
+          normalizes :in_included_with_arg, with: ->(v) { v.strip }
+        end
+
+        included do
+          normalizes :concern_control, with: ->(v) { v.strip }
+          def helper_in_concern
+            normalizes :in_concern_method, with: ->(v) { v.strip }
+          end
+        end
+      end
+
+      module PlainModule
+        included do
+          normalizes :in_plain_module, with: ->(v) { v.strip }
+        end
+      end
+
+      normalizes :at_top_level, with: ->(v) { v.strip }
+    RUBY
+
+    generator = Rbymtnts::Generator.for_mutators(%w[rails_normalizes_removal])
+    mutations = generator.generate("app/models/account.rb", source)
+    assert_equal(
+      [
+        [2, "normalizes :valid_control, with: ->(v) { v.strip }"],
+        [28, "normalizes :reuses_local, with: stripper"],
+        [95, "normalizes :concern_control, with: ->(v) { v.strip }"]
+      ],
+      mutations.map { |m| [m.start_line, m.original] }
+    )
+
+    euc_source = <<~RUBY.encode("EUC-JP")
+      # encoding: euc-jp
+      class Account口座 < ApplicationRecord
+        normalizes :表示名, with: ->(名) { 名.strip } # 正規化
+      end
+    RUBY
+    euc_mutations = []
+    assert_silent { euc_mutations = generator.generate("app/models/euc.rb", euc_source) }
+    assert_equal(
+      [replace_once(euc_source.b, "normalizes :表示名, with: ->(名) { 名.strip } #".encode("EUC-JP").b, " #".encode("EUC-JP").b)],
+      euc_mutations.map { |m| m.apply(euc_source.b) }
+    )
   end
 
   private

@@ -1763,6 +1763,107 @@ class TestCLI < Minitest::Test
     end
   end
 
+  def test_enabled_mutators_lists_and_runs_rails_association_dependent_and_rails_normalizes_removal
+    Dir.mktmpdir do |dir|
+      write_file(dir, "support/ar_standin.rb", <<~RUBY)
+        class ApplicationRecord
+          def self.associations = (@associations ||= {})
+          def self.normalizers = (@normalizers ||= {})
+
+          def self.has_many(name, _scope = nil, **options)
+            associations[name] = options
+          end
+
+          def self.normalizes(*names, with:, apply_to_nil: false)
+            names.each { |name| normalizers[name] = [with, apply_to_nil] }
+          end
+        end
+
+        module ActiveModel
+          class Serializer
+            def self.has_many(*) = nil
+          end
+        end
+      RUBY
+
+      write_file(dir, "app/models/account.rb", <<~RUBY)
+        class Account < ApplicationRecord
+          has_many :webhooks, dependent: :destroy, inverse_of: :account
+          has_many :audit_logs, dependent: :nullify # rbymtnts:disable rails_association_dependent -- audit history stays
+          normalizes :username, with: ->(u) { u.strip.downcase }
+        end
+      RUBY
+
+      write_file(dir, "app/serializers/account_serializer.rb", <<~RUBY)
+        class AccountSerializer < ActiveModel::Serializer
+          has_many :webhooks, dependent: :destroy
+        end
+      RUBY
+
+      write_file(dir, "check_account.rb", <<~RUBY)
+        require_relative "support/ar_standin"
+        require_relative "app/models/account"
+        require_relative "app/serializers/account_serializer"
+
+        abort unless Account.associations[:webhooks] == {dependent: :destroy, inverse_of: :account}
+        fn, apply_to_nil = Account.normalizers.fetch(:username) { abort }
+        abort unless fn.call("  Alice ") == "alice" && apply_to_nil == false
+      RUBY
+
+      default_out = StringIO.new
+      default_err = StringIO.new
+      assert_equal 0, Rbymtnts::CLI.run(["--list"], stdout: default_out, stderr: default_err, root: dir)
+      refute_includes default_out.string, "[rails_association_dependent]"
+      refute_includes default_out.string, "[rails_normalizes_removal]"
+
+      disabled_defaults = Rbymtnts::Mutators::DEFAULT_NAMES.map { |name| "  - #{name}\n" }.join
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        test_command: #{RbConfig.ruby} --disable-gems check_account.rb
+        paths:
+          - app/**/*.rb
+        enabled_mutators:
+          - rails_association_dependent
+          - rails_normalizes_removal
+        disabled_mutators:
+        #{disabled_defaults.chomp}
+      YAML
+
+      list_out = StringIO.new
+      list_err = StringIO.new
+      assert_equal 0, Rbymtnts::CLI.run(["--list", "--format", "json", "--show-ignored"], stdout: list_out, stderr: list_err, root: dir)
+      assert_equal "", list_err.string
+      parsed_list = JSON.parse(list_out.string)
+      assert_equal 4, parsed_list["total"]
+      assert_equal 5, parsed_list["ignored"]
+      assert_equal(
+        [
+          ["app/models/account.rb", "rails_association_dependent", "dependent: :destroy, ", ""],
+          ["app/models/account.rb", "rails_association_dependent", ":destroy", ":delete_all"],
+          ["app/models/account.rb", "rails_association_dependent", ":destroy", ":nullify"],
+          ["app/models/account.rb", "rails_normalizes_removal", "normalizes :username, with: ->(u) { u.strip.downcase }", ""]
+        ],
+        parsed_list.fetch("mutations").map { |m| [m["file_path"], m["mutator"], m["original"], m["replacement"]] }
+      )
+
+      run_out = StringIO.new
+      run_err = StringIO.new
+      assert_equal 0, Rbymtnts::CLI.run(["--format", "json"], stdout: run_out, stderr: run_err, root: dir), run_err.string
+      summary = JSON.parse(run_out.string).fetch("summary")
+      assert_equal({"total" => 4, "killed" => 4, "survived" => 0, "timeout" => 0, "ignored" => 5, "score" => 100.0}, summary)
+
+      write_file(dir, "check_account.rb", <<~RUBY)
+        require_relative "support/ar_standin"
+        require_relative "app/models/account"
+
+        abort unless Account.associations[:webhooks] == {dependent: :destroy, inverse_of: :account}
+      RUBY
+      surv_out = StringIO.new
+      surv_err = StringIO.new
+      assert_equal 1, Rbymtnts::CLI.run([], stdout: surv_out, stderr: surv_err, root: dir)
+      assert_includes surv_out.string, "SURVIVED [rails_normalizes_removal] app/models/account.rb:4"
+    end
+  end
+
   private
 
   def at_jsonl_write(method, action, &block)

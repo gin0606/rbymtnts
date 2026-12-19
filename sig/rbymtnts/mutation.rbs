@@ -654,10 +654,14 @@ module Rbymtnts
       SEPARATOR_GAP: Regexp
       SPACES: Regexp
       HEREDOC_OPENER: Regexp
+      LINE_END: Regexp
+      OPEN_END: Regexp
+      WORD_CHARACTER: Regexp
 
       private
 
       def argument_list: (Prism::Node node) -> list?
+      def call_argument_list: (Prism::CallNode node) -> list
       def list_items: (
         Prism::ArgumentsNode? arguments,
         Prism::BlockArgumentNode? block_argument,
@@ -685,6 +689,16 @@ module Rbymtnts
         Prism::Location item,
         Prism::Location closing
       ) -> [Prism::Location, String]?
+      def remove_argument: (Prism::Node node, list list, Integer index) -> [Prism::Location, String]?
+      def open_ended?: (Prism::Node previous) -> bool
+      def removal_with_preceding_comma: (
+        Prism::Location location,
+        list list,
+        Prism::Location previous,
+        Prism::Location item,
+        wrap: bool
+      ) -> [Prism::Location, String]?
+      def line_ends_after?: (Prism::Location location, Integer offset) -> bool
       def separator_comma: (Prism::Location location, Integer from, Integer to) -> Integer?
       def heredoc_free?: (Prism::Node argument) -> bool
       def heredoc_opened_before?: (Prism::Location location, Integer offset) -> bool
@@ -700,9 +714,6 @@ module Rbymtnts
       include ArgumentList
 
       NAME: String
-      LINE_END: Regexp
-      OPEN_END: Regexp
-      WORD_CHARACTER: Regexp
 
       def name: () -> String
       def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
@@ -710,16 +721,6 @@ module Rbymtnts
       private
 
       def removable?: (Prism::Node item) -> bool
-      def removal: (Prism::Node node, ArgumentList::list list, Integer index) -> [Prism::Location, String]?
-      def removal_with_preceding_comma: (
-        Prism::Location location,
-        ArgumentList::list list,
-        Prism::Location previous,
-        Prism::Location item,
-        wrap: bool
-      ) -> [Prism::Location, String]?
-      def open_ended?: (Prism::Node previous) -> bool
-      def line_ends_after?: (Prism::Location location, Integer offset) -> bool
     end
 
     class ArgumentSwap
@@ -880,6 +881,42 @@ module Rbymtnts
       def positional_arguments: (Prism::CallNode call) -> Array[Prism::Node]
       def listed_names: (Prism::Node argument) -> Array[Prism::Node]
       def following_byte: (Prism::Location location) -> String
+    end
+
+    class RailsAssociationDependent
+      include ArgumentList
+      include ClassDeclaration
+
+      NAME: String
+      DEPENDENT_KEY: String
+      DESTROY_ASYNC_VALUE: String
+      ENSURING_OWNER_WAS_KEY: String
+      REPLACEMENTS_BY_MACRO: Hash[Symbol, Hash[String, Array[String]]]
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+
+      private
+
+      def association_call?: (Prism::CallNode call) -> bool
+      def mutate_dependent_options: (Prism::CallNode call) -> Array[[Prism::Location, String]]
+      def symbol_key?: (Prism::Node node, String expected) -> bool
+    end
+
+    class RailsNormalizesRemoval
+      include RailsDeclarationRemoval
+
+      NAME: String
+      WITH_KEY: String
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+
+      private
+
+      def normalizes_call?: (Prism::CallNode call) -> bool
+      def with_keyword?: (Prism::Node? node) -> bool
+      def with_key?: (Prism::Node key) -> bool
     end
   end
 
