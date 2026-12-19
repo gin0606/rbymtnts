@@ -82,6 +82,7 @@ module Rbymtnts
 
       if config.list?
         list_result = runner.list
+        emit_unmatched_ids_warning(list_result.unmatched_id_count)
         @stdout.write(
           reporter.format_list(
             list_result.mutations,
@@ -89,13 +90,11 @@ module Rbymtnts
             ignored_mutations: list_result.ignored_mutations
           )
         )
-        emit_unmatched_ids_warning(list_result.unmatched_id_count)
         return EXIT_OK
       end
 
-      run_result = runner.run
+      run_result = runner.run { |unmatched_count| emit_unmatched_ids_warning(unmatched_count) }
       @stdout.write(reporter.format(run_result))
-      emit_unmatched_ids_warning(run_result.unmatched_id_count)
       emit_timeout_warning(run_result.summary.timeout)
       run_result.passed? ? EXIT_OK : EXIT_UNRESOLVED
     end

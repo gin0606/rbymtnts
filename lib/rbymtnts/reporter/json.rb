@@ -17,7 +17,15 @@ module Rbymtnts
       end
 
       def self.serialize_file_digests(file_digests)
-        file_digests.transform_keys { |path| Mutation.utf8_display(path) }
+        digests = {} #: Hash[String, String]
+        file_digests.each do |path, digest|
+          key = Mutation.utf8_display(path)
+          if digests.key?(key)
+            raise ExecutionError, "Multiple file paths map to the same UTF-8 file_digests key: #{key.inspect}"
+          end
+          digests[key] = digest
+        end
+        digests
       end
 
       def self.serialize_result(result)

@@ -123,9 +123,9 @@ Positional `[PATH ...]` arguments accept files (optionally with `:LINE` or `:STA
   - Combined with `--base` or `--uncommitted`, the effective range is the intersection with changed lines (untracked files match all lines, so `untracked.rb:10-20` targets lines `10-20`; disjoint ranges yield `0` mutations).
   - Attaching `:LINE` to a directory or glob, reversed ranges (`20-10`), line numbers `<= 0`, or malformed syntax fails with exit code `2`.
 - **Mutation ID filtering (`--only-ids-file PATH`)**: Applies to active mutations after ignore rules (`disabled_mutators`, `ignore`, and inline `# rbymtnts:` directives), in both `--list` and normal runs.
-  - Each non-blank, non-`#`-comment line must match `/^[0-9a-f]{64}$/` (duplicate IDs are deduplicated; an empty or comment-only file selects `0` mutations).
+  - Leading and trailing spaces, tabs, and carriage returns are stripped from each line. Blank lines and lines starting with `#` are then ignored. Each remaining line must match `/^[0-9a-f]{64}$/` (duplicate IDs are deduplicated; an empty or comment-only file selects `0` mutations).
   - Missing files, directories, unreadable inputs, or invalid IDs fail with exit code `2`.
-  - If any requested ID does not match an active mutation, `rbymtnts` prints a warning with the unmatched count to `stderr` while keeping `stdout` clean.
+  - If any requested IDs do not match active mutations, `rbymtnts` warns once on `stderr` with the unmatched count as soon as discovery finishes, before writing results or running the baseline. You still get the warning if the baseline or output fails or the run is interrupted later.
 
 ## Exit Codes
 
@@ -135,7 +135,9 @@ Positional `[PATH ...]` arguments accept files (optionally with `:LINE` or `:STA
 | `1` | One or more mutations survived. |
 | `2` | Execution error (invalid CLI arguments or configuration, missing `test_command`, invalid comment directive, baseline test failure or timeout, or Git error). |
 
-On `SIGINT` or `SIGTERM`, `rbymtnts` terminates active worker process groups, removes temporary workspaces, and exits with `128 + signal_number` (e.g. `130` for `SIGINT`, `143` for `SIGTERM`). When `--output-jsonl PATH` is enabled, any mutation results that completed before interruption remain intact in `PATH` (without a `summary` line).
+On `SIGINT` or `SIGTERM` during a run, `rbymtnts` terminates active worker process groups, cleans up temporary workspaces, and exits with `128 + signal_number` (e.g. `130` for `SIGINT`, `143` for `SIGTERM`). With `--output-jsonl`, cancellation ends when the summary write begins (see [Streaming JSONL Output](#streaming-jsonl-output)).
+
+If the filesystem prevents a workspace from being removed, cleanup continues for the other workers and the affected directory may require manual removal. Outside signal interruption, the run reports an error (exit code `2`); on `SIGINT` or `SIGTERM`, the signal exit status takes precedence.
 
 ### Score & Timeouts
 
@@ -153,7 +155,7 @@ Counting timeouts as detected does not shorten wait time when a mutation loops u
 - `summary`: `{ "total", "killed", "survived", "timeout", "ignored", "score" }`
 - `baseline_duration`: baseline duration in seconds (`Float` or `null` when `total == 0`)
 - `timeout_seconds`: effective timeout per mutant in seconds (`Float` or `null` when `total == 0` and no timeout is configured)
-- `file_digests`: object mapping each discovered target file path (UTF-8 scrubbed relative path) to the lowercase SHA-256 hex digest of its raw source bytes
+- `file_digests`: object mapping each discovered target file path (UTF-8 scrubbed relative path) to the lowercase SHA-256 hex digest of its raw source bytes. If distinct paths have the same UTF-8 display name, both JSON and JSONL reporting fail with exit code `2` rather than dropping a digest.
 - `mutations`: array of mutation result objects, each containing:
   - Definition fields: `id`, `file_path`, `start_line`, `end_line`, `mutator`, `method_scope`, `original`, `replacement`, `before_lines`, `after_lines`
     - `id`: deterministic 64-character lowercase SHA-256 hex identifier derived from the ASCII-8BIT concatenation `"v1\0" + file_path + "\0" + mutator + "\0" + start_offset + "\0" + end_offset + "\0" + replacement_bytes` (raw relative path bytes before UTF-8 scrubbing, 0-based byte offsets as decimal ASCII strings, and raw replacement bytes), stable across `-j` parallelism and unrelated target files
@@ -187,7 +189,7 @@ Recording `exit_status`, `termsig`, and `--include-output` excerpts does not cha
   - `mutation` (written once per completed mutation, in completion order under `-j 2+`): `{ "type": "mutation", ... }` containing the same definition fields (`id`, `file_path`, `start_line`, `end_line`, `mutator`, `method_scope`, `original`, `replacement`, `before_lines`, `after_lines`), execution fields (`status`, `duration`, `exit_status`, `termsig`), and optional `--include-output` fields (`stdout_excerpt`, `stderr_excerpt`) as `--format json` entries
   - `summary` (written once on normal completion, including when 0 active mutations are generated): `{ "type": "summary", "total": ..., "killed": ..., "survived": ..., "timeout": ..., "ignored": ..., "score": ..., "baseline_duration": ..., "timeout_seconds": ... }`
 - On baseline failure (`BaselineError`), `PATH` contains only the `header` line (no `summary`).
-- On `SIGINT` or `SIGTERM`, `PATH` retains any `header` and completed `mutation` lines written before interruption (0 bytes if interrupted during target discovery before `header` is written), without a `summary` or truncated JSON lines.
+- Before the summary write begins, `SIGINT` or `SIGTERM` leaves only the `header` and completed `mutation` lines in `PATH` (0 bytes if interrupted during discovery). Once the summary write begins, the runner ignores these signals through file close and keeps the normal result and exit status.
 - `IOError` or `SystemCallError` while writing to `PATH` fails the run with exit code `2` instead of being silently ignored.
 
 ## Configuration (`.rbymtnts.yml`)

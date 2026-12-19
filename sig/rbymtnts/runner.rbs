@@ -44,7 +44,7 @@ module Rbymtnts
     ) -> void
 
     def list: () -> ListResult
-    def run: () -> RunResult
+    def run: () ?{ (Integer unmatched_id_count) -> void } -> RunResult
 
     private
 
@@ -106,7 +106,7 @@ module Rbymtnts
       Float timeout,
       Hash[String, String] env
     ) -> MutationResult
-    def with_signal_handling: [T] () { () -> T } -> T
+    def with_signal_handling: [T] () { (^() -> void) -> T } -> T
     def start_signal_monitor: (IO read_io) -> Thread
     def notify_interrupted: (String sig) -> void
     def reset_signal_state: () -> void

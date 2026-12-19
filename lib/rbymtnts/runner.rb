@@ -38,9 +38,10 @@ module Rbymtnts
       test_command = @config.test_command
       raise ConfigError, "test_command is required" if test_command.nil?
 
-      with_jsonl_writer do |jsonl|
-        with_signal_handling do
+      with_signal_handling do |begin_summary|
+        with_jsonl_writer do |jsonl|
           sources, mutations, ignored_count, unmatched_id_count, ignored_mutations = discover_mutations
+          yield unmatched_id_count if block_given?
           check_cancelled!
           file_digests = build_file_digests(sources)
           jsonl&.write_header(file_digests: file_digests)
@@ -68,8 +69,12 @@ module Rbymtnts
             )
           end
 
-          check_cancelled!
-          jsonl&.write_summary(run_result)
+          if jsonl
+            begin_summary.call
+            jsonl.write_summary(run_result)
+          else
+            check_cancelled!
+          end
           run_result
         end
       end
@@ -590,8 +595,11 @@ module Rbymtnts
       previous_handlers = {} #: Hash[String, untyped]
       begin
         monitor = start_signal_monitor(read_io)
+        committing_summary = false
         SIGNAL_BYTES.each do |sig_name, byte|
           prev = Signal.trap(sig_name) do
+            next if committing_summary
+
             @pending_signal ||= sig_name
             write_io.write_nonblock(byte)
           rescue IO::WaitWritable, IOError, Errno::EPIPE
@@ -605,12 +613,15 @@ module Rbymtnts
           end
         end
 
+        begin_summary = -> {
+          # Stop accepting signals before checking for one already received.
+          committing_summary = true
+          check_cancelled!
+        }
         begin
-          result = yield
-          check_cancelled!
-          result
+          yield(begin_summary)
         rescue => e
-          check_cancelled!
+          check_cancelled! unless committing_summary
           raise e
         end
       ensure

@@ -2198,18 +2198,21 @@ class TestRunner < Minitest::Test
     end
   end
 
-  # SUSPECTED_BUG: UTF-8 replacement collapses distinct paths into a single digest.
-  # Both reports promise metadata for every discovered file and should reject this ambiguity.
-  def test_suspected_bug_json_and_jsonl_silently_replace_colliding_file_digests
-    digests = {"lib/\xFE.rb".b => "a" * 64, "lib/\xFF.rb".b => "b" * 64}
-    result = Rbymtnts::RunResult.new(results: [], file_digests: digests)
-    report = Rbymtnts::Reporter::Json.new.format(result)
-    io = StringIO.new
-    Rbymtnts::Reporter::Jsonl.new(io).write_header(file_digests: digests)
+  def test_json_and_jsonl_reject_colliding_file_digest_keys_before_writing
+    ["a" * 64, "b" * 64].each do |second_digest|
+      digests = {"lib/\xFE.rb".b => "a" * 64, "lib/\xFF.rb".b => second_digest}
+      result = Rbymtnts::RunResult.new(results: [], file_digests: digests)
+      json_error = assert_raises(Rbymtnts::ExecutionError) { Rbymtnts::Reporter::Json.new.format(result) }
+      assert_includes json_error.message, "same UTF-8 file_digests key"
+      assert_includes json_error.message, "lib/\uFFFD.rb"
 
-    expected = {"lib/\uFFFD.rb" => "b" * 64}
-    assert_equal expected, JSON.parse(report).fetch("file_digests")
-    assert_equal expected, JSON.parse(io.string).fetch("file_digests")
+      io = StringIO.new
+      jsonl_error = assert_raises(Rbymtnts::ExecutionError) do
+        Rbymtnts::Reporter::Jsonl.new(io).write_header(file_digests: digests)
+      end
+      assert_equal json_error.message, jsonl_error.message
+      assert_empty io.string
+    end
   end
 
   def test_mutation_ids_are_stable_across_parallelism_and_other_files_and_file_digests_cover_discovered_targets

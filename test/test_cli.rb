@@ -827,29 +827,69 @@ class TestCLI < Minitest::Test
     end
   end
 
-  # SUSPECTED_BUG: SIGINT during the summary write returns 130 despite a complete summary.
-  # The JSONL contract excludes summaries from interrupted runs, so a committed report should
-  # keep the normal exit status.
-  def test_suspected_bug_sigint_during_jsonl_summary_leaves_summary_and_returns_130
+  def test_sigint_during_jsonl_summary_keeps_the_normal_report_and_exit_status
     Dir.mktmpdir do |dir|
       write_file(dir, "lib/flag.rb", "true\n")
       path = File.join(dir, "results.jsonl")
       out = StringIO.new
       err = StringIO.new
-      interrupt = TracePoint.new(:call) do |event|
-        if event.defined_class == Rbymtnts::Reporter::Jsonl && event.method_id == :write_summary
-          Process.kill("INT", Process.pid)
-        end
-      end
-      code = interrupt.enable(target_thread: Thread.current) do
+      code = at_jsonl_write(:write_summary, -> { Process.kill("INT", Process.pid) }) do
         Rbymtnts::CLI.run(["--test-command", "true", "--output-jsonl", path], stdout: out, stderr: err, root: dir)
       end
 
-      assert_equal 130, code, err.string
-      assert_empty out.string
+      assert_equal 1, code, err.string
+      assert_includes out.string, "SURVIVED [boolean] lib/flag.rb:1"
+      refute_includes err.string, "Interrupted"
       records = File.readlines(path).map { |line| JSON.parse(line) }
       assert_equal %w[header mutation summary], records.map { |record| record.fetch("type") }
       assert_equal 1, records.last.fetch("survived")
+    end
+  end
+
+  def test_sigint_during_jsonl_close_keeps_the_normal_report_and_exit_status
+    Dir.mktmpdir do |dir|
+      project = File.join(dir, "project")
+      write_file(project, "lib/flag.rb", "true\n")
+      path = File.expand_path(File.join(dir, "results.jsonl"))
+      out = StringIO.new
+      err = StringIO.new
+      close_signaled = false
+      trace = TracePoint.new(:c_call) do |event|
+        if event.method_id == :close && event.self.is_a?(File) && event.self.path == path
+          close_signaled = true
+          Process.kill("INT", Process.pid)
+        end
+      end
+      code = trace.enable(target_thread: Thread.current) do
+        Rbymtnts::CLI.run(["--test-command", "true", "--output-jsonl", path], stdout: out, stderr: err, root: project)
+      end
+
+      assert close_signaled
+      assert_equal 1, code, err.string
+      assert_includes out.string, "SURVIVED [boolean] lib/flag.rb:1"
+      refute_includes err.string, "Interrupted"
+      records = File.readlines(path).map { |line| JSON.parse(line) }
+      assert_equal %w[header mutation summary], records.map { |record| record.fetch("type") }
+      assert_equal 1, records.last.fetch("survived")
+    end
+  end
+
+  def test_sigterm_during_jsonl_summary_does_not_mask_write_failure
+    Dir.mktmpdir do |dir|
+      write_file(dir, "lib/empty.rb", "nil\n")
+      path = File.join(dir, "results.jsonl")
+      err = StringIO.new
+      fail_write = -> {
+        Process.kill("TERM", Process.pid)
+        raise IOError, "summary write failed"
+      }
+      code = at_jsonl_write(:write_summary, fail_write) do
+        Rbymtnts::CLI.run(["--test-command", "true", "--output-jsonl", path], stdout: StringIO.new, stderr: err, root: dir)
+      end
+
+      assert_equal 2, code
+      assert_equal "Error: summary write failed\n", err.string
+      assert_equal ["header"], File.readlines(path).map { |line| JSON.parse(line).fetch("type") }
     end
   end
 
@@ -1119,6 +1159,50 @@ class TestCLI < Minitest::Test
     end
   end
 
+  def test_line_ranges_select_the_expected_mutation_ids_in_both_list_and_run
+    with_clean_git_env do
+      Dir.mktmpdir do |dir|
+        init_git_repo(dir)
+        tracked = "lib/flags.rb"
+        untracked = "lib/new.rb"
+        write_file(dir, tracked, "nil\nfalse\ntrue\n")
+        run_git!(dir, "add", tracked)
+        run_git!(dir, "commit", "-m", "initial")
+        write_file(dir, tracked, "true\nfalse\ntrue\n")
+        write_file(dir, untracked, "true\nfalse\ntrue\n")
+
+        # Derive the expected IDs from the fixture's byte offsets, independently of discovery.
+        boolean_id = ->(path, from, to, replacement) {
+          Digest::SHA256.hexdigest(["v1", path, "boolean", from, to, replacement].join("\0"))
+        }
+        first = boolean_id.call(tracked, 0, 4, "false")
+        second = boolean_id.call(tracked, 5, 10, "true")
+        third = boolean_id.call(tracked, 11, 15, "false")
+        new_second = boolean_id.call(untracked, 5, 10, "true")
+        [
+          [["#{tracked}:2"], [second]],
+          [["#{tracked}:2-3"], [second, third]],
+          [["#{tracked}:1", "#{tracked}:3"], [first, third]],
+          [["#{tracked}:1", tracked], [first, second, third]],
+          [["--base", "main", "#{tracked}:1-2"], [first]],
+          [["--base", "main", "#{tracked}:2"], []],
+          [["--base", "main", "#{untracked}:2"], [new_second]],
+          [["--uncommitted", "#{untracked}:2"], [new_second]]
+        ].each do |targets, expected|
+          [["--list"], ["--test-command", "true"]].each do |mode|
+            args = ["--format", "json", *mode, *targets]
+            out = StringIO.new
+            err = StringIO.new
+            code = Rbymtnts::CLI.run(args, stdout: out, stderr: err, root: dir)
+            assert_equal (mode.first == "--list" || expected.empty?) ? 0 : 1, code, err.string
+            ids = JSON.parse(out.string).fetch("mutations").map { |mutation| mutation.fetch("id") }
+            assert_equal expected.sort, ids.sort, args.inspect
+          end
+        end
+      end
+    end
+  end
+
   def test_only_ids_file_and_stdin_filtering_with_unmatched_warnings
     Dir.mktmpdir do |dir|
       write_file(dir, "lib/pair.rb", <<~RUBY)
@@ -1150,7 +1234,7 @@ class TestCLI < Minitest::Test
 
       # 1. File input with comment/blank lines + 1 unmatched ID in --list --format json
       ids_file = File.join(dir, "only.ids")
-      File.write(ids_file, "\n# select first boolean only\n#{first_bool["id"]}\n#{unknown_id_1}\n")
+      File.write(ids_file, "\n \t# select first boolean only\n \t#{first_bool["id"]}\t \r\n#{unknown_id_1}\n")
       out_list = StringIO.new
       err_list = StringIO.new
       code_list = Rbymtnts::CLI.run(
@@ -1197,8 +1281,8 @@ class TestCLI < Minitest::Test
       assert_equal 1, parsed_stdin.dig("summary", "survived")
       refute_includes out_stdin.string, "Warning:"
       assert_equal(
-        "Warning: 2 mutation IDs from --only-ids-file did not match any active mutation.",
-        err_stdin.string.lines.last&.chomp
+        ["Warning: 2 mutation IDs from --only-ids-file did not match any active mutation.\n"],
+        err_stdin.string.lines.grep(/^Warning:/)
       )
 
       # 4. Normal execution when 0 requested IDs match: skips baseline, exits 0, emits stderr warning, keeps JSON stdout clean
@@ -1236,9 +1320,7 @@ class TestCLI < Minitest::Test
     end
   end
 
-  # SUSPECTED_BUG: Baseline failure suppresses the documented warning for unmatched IDs
-  # even though discovery has already established which requested IDs are missing.
-  def test_suspected_bug_baseline_failure_loses_unmatched_id_warning
+  def test_unmatched_id_warning_precedes_a_failing_baseline
     Dir.mktmpdir do |dir|
       write_file(dir, "lib/flag.rb", "true\n")
       list = StringIO.new
@@ -1257,7 +1339,42 @@ class TestCLI < Minitest::Test
       assert_equal 2, code
       assert_empty out.string
       assert_includes err.string, "Baseline test command failed (exited with status 1)"
-      refute_includes err.string, "Warning:"
+      assert_equal "Warning: 1 mutation ID from --only-ids-file did not match any active mutation.\n", err.string.lines.first
+      assert_equal 1, err.string.lines.grep(/^Warning:/).size
+    end
+  end
+
+  def test_unmatched_id_warning_survives_list_write_failure_and_jsonl_failure_or_interrupt
+    Dir.mktmpdir do |dir|
+      write_file(dir, "lib/flag.rb", "true\n")
+      args = ["--only-ids-file", "-"]
+      ids = "#{"f" * 64}\n"
+      warning = "Warning: 1 mutation ID from --only-ids-file did not match any active mutation.\n"
+      out = StringIO.new
+      out.close
+      err = StringIO.new
+      assert_equal 2, Rbymtnts::CLI.run([*args, "--list"], stdin: StringIO.new(ids), stdout: out, stderr: err, root: dir)
+      assert_equal [warning], err.string.lines.grep(/^Warning:/)
+      assert_includes err.string, "Error:"
+
+      path = File.join(dir, "results.jsonl")
+      [
+        [-> { raise IOError, "header write failed" }, 2, "Error: header write failed"],
+        [-> { Process.kill("INT", Process.pid) }, 130, "Interrupted (SIGINT)"]
+      ].each do |action, status, message|
+        out = StringIO.new
+        err = StringIO.new
+        code = at_jsonl_write(:write_header, action) do
+          Rbymtnts::CLI.run(
+            [*args, "--test-command", "true", "--output-jsonl", path],
+            stdin: StringIO.new(ids), stdout: out, stderr: err, root: dir
+          )
+        end
+        assert_equal status, code
+        assert_empty out.string
+        assert_equal [warning], err.string.lines.grep(/^Warning:/)
+        assert_includes err.string, message
+      end
     end
   end
 
@@ -1588,6 +1705,13 @@ class TestCLI < Minitest::Test
   end
 
   private
+
+  def at_jsonl_write(method, action, &block)
+    trace = TracePoint.new(:call) do |event|
+      action.call if event.defined_class == Rbymtnts::Reporter::Jsonl && event.method_id == method
+    end
+    trace.enable(target_thread: Thread.current, &block)
+  end
 
   def write_file(root, rel_path, content)
     full = File.join(root, rel_path)
