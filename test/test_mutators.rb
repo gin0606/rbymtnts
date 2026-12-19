@@ -3963,7 +3963,7 @@ class TestMutators < Minitest::Test
 
   def test_visibility_removal_is_optional_and_selectable
     refute_includes Rbymtnts::Generator.default_mutators.map(&:name), "visibility_removal"
-    assert_equal %w[alias_swap cardinality_swap visibility_removal rails_persistence argument_removal argument_swap symbol_literal rails_association_dependent rails_normalizes_removal logical_side_removal range_boundary], Rbymtnts::Mutators::OPTIONAL_NAMES
+    assert_equal %w[alias_swap cardinality_swap visibility_removal rails_persistence argument_removal argument_swap symbol_literal rails_association_dependent rails_normalizes_removal logical_side_removal range_boundary rails_ar_order rails_ar_query], Rbymtnts::Mutators::OPTIONAL_NAMES
     assert_equal %w[visibility_removal], Rbymtnts::Mutators.build(%w[visibility_removal]).map(&:name)
 
     source = "class Account\n  private\n  def pin; end\nend\n"
@@ -11165,6 +11165,847 @@ class TestMutators < Minitest::Test
     RUBY
 
     assert_empty Rbymtnts::Generator.for_mutators(["range_boundary"]).generate("lib/excluded_ranges.rb", source)
+  end
+
+  def test_rails_ar_order_reverses_symbol_and_string_directions_in_keyword_and_hash_arguments
+    refute_includes Rbymtnts::Generator.default_mutators.map(&:name), "rails_ar_order"
+    assert_equal ["rails_ar_order"], Rbymtnts::Mutators.build(["rails_ar_order"]).map(&:name)
+
+    direct_mutator = Rbymtnts::Mutators::RailsArOrder.new
+    assert_equal "rails_ar_order", direct_mutator.name
+    assert_equal [], direct_mutator.mutate(Prism.parse("42\n", version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first)
+    assert_equal [], direct_mutator.mutate(Prism.parse("where(id: :desc)\n", version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first)
+    assert_equal [], direct_mutator.mutate(Prism.parse("order(id: :invalid)\n", version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first)
+    assert_equal [[":desc", ":asc"]],
+      direct_mutator.mutate(Prism.parse("order(id: :desc)\n", version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first).map { |loc, rep| [loc.slice, rep] }
+
+    source = <<~RUBY
+      class FeedSorter
+        def self.apply(relation)
+          [
+            relation.order(id: :desc),
+            relation.reorder(created_at: :asc, id: :desc),
+            relation.order({rank: :ASC, score: :DESC}),
+            relation.reorder(:name => :"asc", "items.id" => :'desc', :code => %s(asc)),
+            relation.order(posts: {published_at: :desc, id: :asc}),
+            relation.order(({priority: (:desc)})),
+            relation.order(id: "desc", title: 'ASC', tag: "\\x64esc"),
+            order(id: :asc),
+            reorder(id: :desc),
+            relation&.order(id: :desc),
+            relation
+              .where(active: true)
+              .order(id: :asc)
+              .limit(5)
+          ]
+        end
+      end
+    RUBY
+
+    generator = Rbymtnts::Generator.for_mutators(["rails_ar_order"])
+    mutations = generator.generate("app/queries/feed_sorter.rb", source)
+    expected = [
+      [4, "FeedSorter.apply", ":desc", ":asc"],
+      [5, "FeedSorter.apply", ":asc", ":desc"],
+      [5, "FeedSorter.apply", ":desc", ":asc"],
+      [6, "FeedSorter.apply", ":ASC", ":DESC"],
+      [6, "FeedSorter.apply", ":DESC", ":ASC"],
+      [7, "FeedSorter.apply", ':"asc"', ':"desc"'],
+      [7, "FeedSorter.apply", ":'desc'", ":'asc'"],
+      [7, "FeedSorter.apply", "%s(asc)", "%s(desc)"],
+      [8, "FeedSorter.apply", ":desc", ":asc"],
+      [8, "FeedSorter.apply", ":asc", ":desc"],
+      [9, "FeedSorter.apply", ":desc", ":asc"],
+      [10, "FeedSorter.apply", "desc", "asc"],
+      [10, "FeedSorter.apply", "ASC", "DESC"],
+      [10, "FeedSorter.apply", '"\\x64esc"', '"asc"'],
+      [11, "FeedSorter.apply", ":asc", ":desc"],
+      [12, "FeedSorter.apply", ":desc", ":asc"],
+      [13, "FeedSorter.apply", ":desc", ":asc"],
+      [16, "FeedSorter.apply", ":asc", ":desc"]
+    ]
+
+    assert_equal expected, mutations.map { |m| [m.start_line, m.method_scope, m.original, m.replacement] }
+    mutations.each do |mutation|
+      assert_equal "rails_ar_order", mutation.mutator
+      mutated = mutation.apply(source)
+      assert Prism.parse(mutated, version: Rbymtnts::Generator::PRISM_VERSION).success?, mutation.inspect
+      assert RubyVM::InstructionSequence.compile(mutated)
+    end
+
+    eval_source = <<~RUBY
+      class MiniSorter
+        def self.sorted_ids(rows)
+          sort_with(rows, order(id: :desc))
+        end
+
+        def self.order(spec) = spec
+
+        def self.sort_with(rows, applied)
+          key, dir = applied.first
+          sorted = rows.sort_by { |r| r.fetch(key) }
+          (dir == :desc || dir == "desc") ? sorted.reverse.map { |r| r[:id] } : sorted.map { |r| r[:id] }
+        end
+      end
+    RUBY
+    eval_muts = generator.generate("lib/mini_sorter.rb", eval_source)
+    assert_equal 1, eval_muts.size
+
+    mod_orig = Module.new
+    mod_orig.module_eval(eval_source, __FILE__, __LINE__) # standard:disable Security/Eval
+    assert_equal [3, 2, 1], mod_orig::MiniSorter.sorted_ids([{id: 2}, {id: 1}, {id: 3}])
+
+    mod_mut = Module.new
+    mod_mut.module_eval(eval_muts.fetch(0).apply(eval_source), __FILE__, __LINE__) # standard:disable Security/Eval
+    assert_equal [1, 2, 3], mod_mut::MiniSorter.sorted_ids([{id: 2}, {id: 1}, {id: 3}])
+  end
+
+  def test_rails_ar_order_reverses_sql_direction_keywords_preserving_case_and_encodings
+    source = <<~'RUBY'
+      class SqlOrderSample
+        def apply(relation, table, col, role, status)
+          [
+            relation.order("created_at DESC"),
+            relation.order("created_at asc"),
+            relation.reorder("created_at Asc, id Desc"),
+            relation.order("score aSc, rank dEsC"),
+            relation.order("created_at ASC", "id DESC"),
+            relation.order(("published_at DESC")),
+            relation.order("COALESCE(published_at, created_at) DESC NULLS LAST"),
+            relation.order("CASE WHEN status = 'DESC' THEN 0 ELSE 1 END ASC"),
+            relation.order("ROW_NUMBER() OVER (ORDER BY score DESC) ASC"),
+            relation.order("1 DESC"),
+            relation.order(Arel.sql("id DESC")),
+            relation.reorder(::Arel.sql("CASE WHEN status = ? THEN 0 ELSE 1 END ASC", status)),
+            relation.order(Arel.sql("#{table}.id DESC")),
+            relation.order("#{table}.created_at DESC"),
+            relation.order("#{col} asc"),
+            relation.order(%("#{table}"."#{col}" DESC)),
+            relation.order("CASE WHEN role = '#{role}' THEN 0 ELSE 1 END ASC"),
+            relation.order("\"users\".\"desc\" ASC"),
+            relation.order("\"desc\" desc, id"),
+            relation.order(<<~SQL),
+              created_at DESC,
+              id asc
+            SQL
+            relation&.reorder("updated_at DESC"),
+            relation.order("'' DESC, \"\" ASC, `` DESC, [] ASC"),
+            relation.order("id /**/ DESC, name --\n ASC"),
+            relation.order("created_at " "DESC"),
+            relation.order("#{table}.created_at DESC, " \
+              "#{table}.id ASC"),
+            relation.order("created_at #{col} " "DESC"),
+            relation.order(Arel.sql("#{table}.score DESC, " \
+              "id asc"))
+          ]
+        end
+      end
+    RUBY
+
+    generator = Rbymtnts::Generator.for_mutators(["rails_ar_order"])
+    mutations = generator.generate("app/queries/sql_order_sample.rb", source)
+    expected = [
+      [4, "SqlOrderSample#apply", "DESC", "ASC"],
+      [5, "SqlOrderSample#apply", "asc", "desc"],
+      [6, "SqlOrderSample#apply", "Asc", "Desc"],
+      [6, "SqlOrderSample#apply", "Desc", "Asc"],
+      [7, "SqlOrderSample#apply", "aSc", "desc"],
+      [7, "SqlOrderSample#apply", "dEsC", "asc"],
+      [8, "SqlOrderSample#apply", "ASC", "DESC"],
+      [8, "SqlOrderSample#apply", "DESC", "ASC"],
+      [9, "SqlOrderSample#apply", "DESC", "ASC"],
+      [10, "SqlOrderSample#apply", "DESC", "ASC"],
+      [11, "SqlOrderSample#apply", "ASC", "DESC"],
+      [12, "SqlOrderSample#apply", "DESC", "ASC"],
+      [12, "SqlOrderSample#apply", "ASC", "DESC"],
+      [13, "SqlOrderSample#apply", "DESC", "ASC"],
+      [14, "SqlOrderSample#apply", "DESC", "ASC"],
+      [15, "SqlOrderSample#apply", "ASC", "DESC"],
+      [16, "SqlOrderSample#apply", "DESC", "ASC"],
+      [17, "SqlOrderSample#apply", "DESC", "ASC"],
+      [18, "SqlOrderSample#apply", "asc", "desc"],
+      [19, "SqlOrderSample#apply", "DESC", "ASC"],
+      [20, "SqlOrderSample#apply", "ASC", "DESC"],
+      [21, "SqlOrderSample#apply", "ASC", "DESC"],
+      [22, "SqlOrderSample#apply", "desc", "asc"],
+      [24, "SqlOrderSample#apply", "DESC", "ASC"],
+      [25, "SqlOrderSample#apply", "asc", "desc"],
+      [27, "SqlOrderSample#apply", "DESC", "ASC"],
+      [28, "SqlOrderSample#apply", "DESC", "ASC"],
+      [28, "SqlOrderSample#apply", "ASC", "DESC"],
+      [28, "SqlOrderSample#apply", "DESC", "ASC"],
+      [28, "SqlOrderSample#apply", "ASC", "DESC"],
+      [29, "SqlOrderSample#apply", "DESC", "ASC"],
+      [29, "SqlOrderSample#apply", "ASC", "DESC"],
+      [30, "SqlOrderSample#apply", "DESC", "ASC"],
+      [31, "SqlOrderSample#apply", "DESC", "ASC"],
+      [32, "SqlOrderSample#apply", "ASC", "DESC"],
+      [33, "SqlOrderSample#apply", "DESC", "ASC"],
+      [34, "SqlOrderSample#apply", "DESC", "ASC"],
+      [35, "SqlOrderSample#apply", "asc", "desc"]
+    ]
+
+    assert_equal expected, mutations.map { |m| [m.start_line, m.method_scope, m.original, m.replacement] }
+    mutations.each do |mutation|
+      assert_equal "rails_ar_order", mutation.mutator
+      mutated = mutation.apply(source)
+      assert Prism.parse(mutated, version: Rbymtnts::Generator::PRISM_VERSION).success?, mutation.inspect
+      assert RubyVM::InstructionSequence.compile(mutated)
+    end
+
+    assert_includes mutations.fetch(21).apply(source), '"\\"users\\".\\"desc\\" DESC"'
+    assert_includes mutations.fetch(22).apply(source), '"\\"desc\\" asc, id"'
+
+    crlf_source = "\xEF\xBB\xBFUser.order(\"created_at DESC\") # 並び順\r\n".b
+    crlf_mutations = generator.generate("lib/crlf_order.rb", crlf_source)
+    assert_equal [replace_once(crlf_source, "DESC".b, "ASC".b)], crlf_mutations.map { |m| m.apply(crlf_source) }
+
+    euc_source = <<~RUBY.encode("EUC-JP")
+      # encoding: euc-jp
+      User.order("名前 ASC")
+    RUBY
+    euc_mutations = []
+    assert_silent { euc_mutations = generator.generate("lib/euc_order.rb", euc_source) }
+    assert_equal [replace_once(euc_source.b, "ASC".encode("EUC-JP").b, "DESC".encode("EUC-JP").b)],
+      euc_mutations.map { |m| m.apply(euc_source.b) }
+
+    sjis_source = <<~RUBY.encode("Shift_JIS")
+      # encoding: shift_jis
+      User.order("表 DESC")
+    RUBY
+    sjis_mutations = []
+    assert_silent { sjis_mutations = generator.generate("lib/sjis_order.rb", sjis_source) }
+    assert_equal [replace_once(sjis_source.b, "DESC".encode("Shift_JIS").b, "ASC".encode("Shift_JIS").b)],
+      sjis_mutations.map { |m| m.apply(sjis_source.b) }
+  end
+
+  def test_rails_ar_order_skips_column_names_blocks_and_non_order_calls
+    source = <<~'RUBY'
+      class ExcludedOrders
+        ASC = "id ASC"
+        DESC = "id DESC"
+
+        def skipped(relation, desc, asc, opts, blk)
+          [
+            relation.where(id: :desc),
+            relation.sort_by_key(id: :asc),
+            relation.order,
+            relation.order(),
+            relation.order(()),
+            relation.order((1; :desc)),
+            relation.order(id: :desc) { |x| x },
+            relation.order(id: :desc, &blk),
+            relation.order(:desc, :asc),
+            relation.order(desc:, asc:),
+            relation.order(**opts),
+            relation.order(**{id: :desc}),
+            relation.order(id: :Asc),
+            relation.order(id: "Asc"),
+            relation.order(id: 1),
+            relation.order(id: <<~DIR),
+              desc
+            DIR
+            relation.order("desc"),
+            relation.order("asc"),
+            relation.order("items.desc"),
+            relation.order("items.desc NULLS LAST"),
+            relation.order("LOWER(desc)"),
+            relation.order("ORDER BY desc"),
+            relation.order("NOT desc"),
+            relation.order("active AND desc"),
+            relation.order("active OR desc"),
+            relation.order("id ascending"),
+            relation.order("id cascadesc"),
+            relation.order("CASE WHEN desc IS NULL THEN 1 ELSE 0 END"),
+            relation.order("CASE WHEN desc = 1 THEN 1 ELSE 0 END"),
+            relation.order('"desc", `asc`, [desc], "", ``, [], \'\''),
+            relation.order("CASE WHEN status = 'DESC' THEN 1 ELSE 0 END"),
+            relation.order("CASE " \
+              "WHEN label = '#{opts}" \
+              " DESC, other' THEN 0 ELSE 1 END"),
+            relation.order("id -- DESC"),
+            relation.order("id --\n, desc"),
+            relation.order("id -- DESC\n, name"),
+            relation.order("id /* DESC */"),
+            relation.order("/* #{opts} " \
+              "id DESC, other */ name"),
+            relation.order("id /**/"),
+            relation.order("id /* unclosed DESC"),
+            relation.order("id 'unclosed DESC"),
+            relation.order('id "unclosed DESC'),
+            relation.order("id `unclosed DESC"),
+            relation.order("id [unclosed DESC"),
+            relation.order("id + DESC"),
+            relation.order("id DESC EXTRA"),
+            relation.order("id DESC #{opts}"),
+            relation.order("id DESC 1"),
+            relation.order("id DE" "SC"),
+            relation.order("#{opts}desc"),
+            relation.order("id \x44ESC"),
+            relation.order("\xFF DESC"),
+            relation.order("valid #{opts} \xFF DESC"),
+            relation.order("#{opts}"),
+            relation.order(<<~ASC),
+              #{opts}
+              DESC
+            ASC
+            relation.order(<<~DESC),
+              id
+              ASC
+            DESC
+            relation.order(Other.sql("id DESC")),
+            relation.order(Arel.grouping("id DESC")),
+            relation.order(Arel.sql),
+            relation.order(Arel.sql(123)),
+            relation.order(Arel.sql("id DESC") { |x| x })
+          ]
+        end
+
+        def column_named_desc_with_real_direction(relation)
+          [
+            relation.order(desc: :asc),
+            relation.order("desc ASC"),
+            relation.order("id DESC, desc"),
+            relation.order("description DESC")
+          ]
+        end
+      end
+    RUBY
+
+    generator = Rbymtnts::Generator.for_mutators(["rails_ar_order"])
+    mutations = generator.generate("app/queries/excluded_orders.rb", source)
+    assert_equal(
+      [
+        ["ExcludedOrders#column_named_desc_with_real_direction", ":asc", ":desc"],
+        ["ExcludedOrders#column_named_desc_with_real_direction", "ASC", "DESC"],
+        ["ExcludedOrders#column_named_desc_with_real_direction", "DESC", "ASC"],
+        ["ExcludedOrders#column_named_desc_with_real_direction", "DESC", "ASC"]
+      ],
+      mutations.map { |m| [m.method_scope, m.original, m.replacement] }
+    )
+    assert_includes mutations.fetch(0).apply(source), "relation.order(desc: :desc)"
+    assert_includes mutations.fetch(1).apply(source), 'relation.order("desc DESC")'
+    assert_includes mutations.fetch(2).apply(source), 'relation.order("id ASC, desc")'
+    assert_includes mutations.fetch(3).apply(source), 'relation.order("description ASC")'
+  end
+
+  def test_rails_ar_query_rewrites_where_not_and_removes_chained_distinct_unscoped_limit_and_offset
+    refute_includes Rbymtnts::Generator.default_mutators.map(&:name), "rails_ar_query"
+    assert_equal ["rails_ar_query"], Rbymtnts::Mutators.build(["rails_ar_query"]).map(&:name)
+
+    direct_mutator = Rbymtnts::Mutators::RailsArQuery.new
+    assert_equal "rails_ar_query", direct_mutator.name
+    assert_equal [], direct_mutator.mutate(Prism.parse("42\n", version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first)
+    prog_not = Prism.parse("User.where.not(a: 1)\n", version: Rbymtnts::Generator::PRISM_VERSION).value
+    assert_equal [], direct_mutator.mutate(prog_not)
+    assert_equal [[".not", ""]],
+      direct_mutator.mutate(prog_not.statements.body.first).map { |loc, rep| [loc.slice, rep] }
+    prog_lim = Prism.parse("User.limit(10)\n", version: Rbymtnts::Generator::PRISM_VERSION).value
+    assert_equal [], direct_mutator.mutate(prog_lim)
+    assert_equal [[".limit(10)", ""]],
+      direct_mutator.mutate(prog_lim.statements.body.first).map { |loc, rep| [loc.slice, rep] }
+
+    source = <<~RUBY
+      class QueryBuilder
+        def self.filtered(relation, max_items, start_at)
+          a = relation.where.not(deleted_at: nil)
+          b = where.not(archived: true)
+          c = relation.where.not "status = ?", "banned"
+          d = relation.where().not(muted: true)
+          e = relation.distinct
+          f = relation.distinct()
+          g = relation.distinct(true)
+          h = relation.unscoped
+          i = relation.unscoped()
+          j = relation.limit(max_items)
+          k = relation.limit 5
+          l = relation.offset(start_at)
+          m = relation.offset 10
+          n = relation.unscoped.where.not(banned: true).distinct.limit(20).offset(5).order(:id)
+          [a, b, c, d, e, f, g, h, i, j, k, l, m, n]
+        end
+      end
+    RUBY
+
+    generator = Rbymtnts::Generator.for_mutators(["rails_ar_query"])
+    mutations = generator.generate("app/queries/query_builder.rb", source)
+    expected = [
+      [3, "QueryBuilder.filtered", ".not", ""],
+      [4, "QueryBuilder.filtered", ".not", ""],
+      [5, "QueryBuilder.filtered", ".not", ""],
+      [6, "QueryBuilder.filtered", "().not", ""],
+      [7, "QueryBuilder.filtered", ".distinct", ""],
+      [8, "QueryBuilder.filtered", ".distinct()", ""],
+      [9, "QueryBuilder.filtered", ".distinct(true)", ""],
+      [10, "QueryBuilder.filtered", ".unscoped", ""],
+      [11, "QueryBuilder.filtered", ".unscoped()", ""],
+      [12, "QueryBuilder.filtered", ".limit(max_items)", ""],
+      [13, "QueryBuilder.filtered", ".limit 5", ""],
+      [14, "QueryBuilder.filtered", ".offset(start_at)", ""],
+      [15, "QueryBuilder.filtered", ".offset 10", ""],
+      [16, "QueryBuilder.filtered", ".offset(5)", ""],
+      [16, "QueryBuilder.filtered", ".limit(20)", ""],
+      [16, "QueryBuilder.filtered", ".distinct", ""],
+      [16, "QueryBuilder.filtered", ".not", ""],
+      [16, "QueryBuilder.filtered", ".unscoped", ""]
+    ]
+
+    assert_equal expected, mutations.map { |m| [m.start_line, m.method_scope, m.original, m.replacement] }
+    mutations.each do |mutation|
+      assert_equal "rails_ar_query", mutation.mutator
+      mutated = mutation.apply(source)
+      assert Prism.parse(mutated, version: Rbymtnts::Generator::PRISM_VERSION).success?, mutation.inspect
+      assert RubyVM::InstructionSequence.compile(mutated)
+    end
+
+    eval_source = <<~RUBY
+      class MiniRel
+        def initialize(rows, default_active: true)
+          @rows = rows
+          @default_active = default_active
+        end
+
+        def unscoped = MiniRel.new(@rows, default_active: false)
+
+        def where(cond = :__chain__)
+          return WhereChain.new(self) if cond == :__chain__
+
+          select_rows { |r| cond.all? { |k, v| r[k] == v } }
+        end
+
+        def where_not(cond)
+          select_rows { |r| !cond.all? { |k, v| r[k] == v } }
+        end
+
+        def distinct = MiniRel.new(active_rows.uniq, default_active: false)
+        def offset(n) = MiniRel.new(active_rows.drop(n), default_active: false)
+        def limit(n) = MiniRel.new(active_rows.take(n), default_active: false)
+        def ids = active_rows.map { |r| r[:id] }
+
+        private
+
+        def active_rows
+          @default_active ? @rows.select { |r| r[:active] } : @rows
+        end
+
+        def select_rows(&pred)
+          MiniRel.new(active_rows.select(&pred), default_active: false)
+        end
+
+        class WhereChain
+          def initialize(rel) = @rel = rel
+          def not(cond) = @rel.where_not(cond)
+        end
+      end
+
+      module SampleQueries
+        def self.run(rel)
+          rel.unscoped.where.not(muted: true).distinct.offset(1).limit(2).ids
+        end
+      end
+    RUBY
+
+    rows = [
+      {id: 1, active: false, muted: false},
+      {id: 2, active: true, muted: true},
+      {id: 3, active: true, muted: false},
+      {id: 3, active: true, muted: false},
+      {id: 4, active: true, muted: false},
+      {id: 5, active: true, muted: false}
+    ]
+    eval_muts = generator.generate("lib/sample_queries.rb", eval_source)
+    assert_equal 5, eval_muts.size
+
+    mod_orig = Module.new
+    mod_orig.module_eval(eval_source, __FILE__, __LINE__) # standard:disable Security/Eval
+    orig_result = mod_orig::SampleQueries.run(mod_orig::MiniRel.new(rows))
+    assert_equal [3, 4], orig_result
+
+    eval_muts.each do |mutation|
+      mod_mut = Module.new
+      mod_mut.module_eval(mutation.apply(eval_source), __FILE__, __LINE__) # standard:disable Security/Eval
+      mut_result = mod_mut::SampleQueries.run(mod_mut::MiniRel.new(rows))
+      refute_equal orig_result, mut_result, "Expected behavioral change for #{mutation.original.inspect}"
+    end
+  end
+
+  def test_rails_ar_query_preserves_valid_syntax_across_multiline_chains_safe_navigation_and_token_boundaries
+    source = <<~RUBY
+      class SyntaxChains
+        def leading_dot(relation, cond, other)
+          a = relation
+            .where(active: true) # keep comment
+            # keep standalone comment
+            .unscoped
+            .where
+            .not(
+              banned: true
+            )
+            .distinct
+            .offset(
+              5
+            )
+            .limit(10)
+          b = relation
+            .where(active: true)
+            .limit(10) if cond
+          c = relation
+            .unscoped # dropped when joining modifier
+            .limit(10)if cond
+          d = wrap(
+            relation
+              .where(active: true)
+              .limit(10),
+            other: other
+          )
+          e = [
+            relation
+              .unscoped,
+            other
+          ]
+          f = [
+            relation
+              .limit(10),
+          ]
+          [a, b, c, d, e, f]
+        end
+
+        def trailing_dot(relation)
+          x = relation.
+            unscoped.
+            where.
+            not(banned: true).
+            distinct.
+            offset(5).
+            limit(10)
+          y = relation.
+            unscoped
+            .distinct
+          z = relation&.
+            unscoped.
+            distinct
+          [x, y, z]
+        end
+
+        def safe_nav(relation)
+          [
+            relation&.where&.not(deleted_at: nil),
+            relation&.where.not(deleted_at: nil),
+            relation.where&.not(deleted_at: nil),
+            relation&.unscoped&.distinct&.offset(5)&.limit(10)&.to_a
+          ]
+        end
+
+        def same_line_heredoc(relation)
+          [
+            relation.where.not("body = ?", <<~SQL),
+              archived
+            SQL
+            [<<~TXT, relation.limit(10)]
+              note
+            TXT
+          ]
+        end
+
+        def token_boundaries(relation, other, cond)
+          x = relation.limit(10)if cond
+          y = relation!.limit(10)== other
+          [x, y]
+        end
+
+        def compact_end(rel) = begin; rel.limit(10)end
+      end
+    RUBY
+
+    direct_mutator = Rbymtnts::Mutators::RailsArQuery.new
+    parsed_prog = Prism.parse(source, version: Rbymtnts::Generator::PRISM_VERSION).value
+    stack = [parsed_prog]
+    while (current = stack.pop)
+      direct_mutator.mutate(current).each do |loc, rep|
+        mutated = Rbymtnts::Mutation.replace_bytes(source.b, loc.start_offset, loc.end_offset, rep.b)
+        assert Prism.parse_success?(mutated, version: Rbymtnts::Generator::PRISM_VERSION),
+          "Direct mutate returned invalid syntax for #{loc.slice.inspect} -> #{rep.inspect}"
+      end
+      stack.concat(current.compact_child_nodes.reverse)
+    end
+
+    generator = Rbymtnts::Generator.for_mutators(["rails_ar_query"])
+    mutations = generator.generate("app/queries/syntax_chains.rb", source)
+    assert_equal 32, mutations.size
+
+    col0_source = "rel # keep col0 comment\n.limit(10)\n.offset(5)\n"
+    col0_mutations = generator.generate("app/queries/col0.rb", col0_source)
+    assert_equal [[2, 2, ".limit(10)", "#"], [3, 3, ".offset(5)", ""]],
+      col0_mutations.map { |m| [m.start_line, m.end_line, m.original, m.replacement] }.sort_by(&:first)
+
+    mutations.each do |mutation|
+      assert_equal "rails_ar_query", mutation.mutator
+      refute_includes ["\n".b, "\r".b], source.b.byteslice(mutation.start_offset, 1),
+        "start_offset must not point at newline byte: #{mutation.inspect}"
+      mutated = mutation.apply(source)
+      assert Prism.parse(mutated, version: Rbymtnts::Generator::PRISM_VERSION).success?,
+        "Syntax error in Prism for #{mutation.inspect}:\n#{mutated}"
+      assert RubyVM::InstructionSequence.compile(mutated)
+    end
+
+    unscoped_mut = mutations.find { |m| m.start_line == 6 && m.end_line == 6 }
+    assert_equal [".unscoped", "#"], [unscoped_mut.original, unscoped_mut.replacement]
+    assert_includes unscoped_mut.apply(source), ".where(active: true) # keep comment\n      # keep standalone comment\n      #\n      .where"
+
+    where_not_mut = mutations.find { |m| m.start_line == 7 && m.end_line == 8 }
+    assert_equal ["where\n      .not", "where"], [where_not_mut.original, where_not_mut.replacement]
+
+    multiline_offset_mut = mutations.find { |m| m.start_line == 12 && m.end_line == 14 }
+    assert_equal [".offset(\n        5\n      )", "#\n#\n#"], [multiline_offset_mut.original, multiline_offset_mut.replacement]
+
+    end_limit_mut = mutations.find { |m| m.start_line == 15 && m.end_line == 15 }
+    assert_equal [".limit(10)", ""], [end_limit_mut.original, end_limit_mut.replacement]
+
+    join_space_mut = mutations.find { |m| m.start_line == 20 && m.end_line == 21 && m.original.include?(".limit(10)") }
+    assert_equal ["d # dropped when joining modifier\n      .limit(10)", "d "],
+      [join_space_mut.original, join_space_mut.replacement]
+
+    comma_call_mut = mutations.find { |m| m.start_line == 24 && m.end_line == 25 }
+    assert_equal [")\n        .limit(10)", ")"], [comma_call_mut.original, comma_call_mut.replacement]
+
+    comma_array_mut = mutations.find { |m| m.start_line == 29 && m.end_line == 30 }
+    assert_equal ["n\n        .unscoped", "n"], [comma_array_mut.original, comma_array_mut.replacement]
+
+    trailing_comma_mut = mutations.find { |m| m.start_line == 34 && m.end_line == 35 }
+    assert_equal ["n\n        .limit(10)", "n"], [trailing_comma_mut.original, trailing_comma_mut.replacement]
+
+    trailing_muts = mutations.select { |m| m.method_scope == "SyntaxChains#trailing_dot" }
+    assert_equal(
+      [
+        [46, 47, ".\n      limit(10)", ""],
+        [46, 46, "offset(5).", ""],
+        [45, 45, "distinct.", ""],
+        [43, 44, ".\n      not", ""],
+        [42, 42, "unscoped.", ""],
+        [50, 50, ".distinct", ""],
+        [48, 49, ".\n      unscoped", ""],
+        [52, 53, ".\n      distinct", ""],
+        [51, 52, "&.\n      unscoped", ""]
+      ],
+      trailing_muts.map { |m| [m.start_line, m.end_line, m.original, m.replacement] }
+    )
+
+    heredoc_muts = mutations.select { |m| m.method_scope == "SyntaxChains#same_line_heredoc" }
+    assert_equal [[68, 68, ".not", ""], [71, 71, ".limit(10)", ""]],
+      heredoc_muts.map { |m| [m.start_line, m.end_line, m.original, m.replacement] }
+
+    boundary_muts = mutations.select { |m| m.method_scope == "SyntaxChains#token_boundaries" || m.method_scope == "SyntaxChains#compact_end" }
+    assert_equal [[".limit(10)", " "], [".limit(10)", " "], [".limit(10)", " "]],
+      boundary_muts.map { |m| [m.original, m.replacement] }
+    assert_includes boundary_muts.fetch(0).apply(source), "x = relation if cond"
+    assert_includes boundary_muts.fetch(1).apply(source), "y = relation! == other"
+    assert_includes boundary_muts.fetch(2).apply(source), "begin; rel end"
+
+    directive_source = <<~RUBY
+      def chain_with_directives(relation)
+        a = relation
+          .where(active: true) # rbymtnts:disable -- must not disable next line
+          .unscoped # rbymtnts:disable rails_ar_query -- keep unscoped only
+          .distinct
+          # rbymtnts:disable-next-line rails_ar_query -- keep offset only
+          .offset(1)
+          .limit(2)
+        b = relation.
+          unscoped. # rbymtnts:disable rails_ar_query -- keep trailing unscoped only
+          distinct.
+          limit(2)
+        [a, b]
+      end
+    RUBY
+    directives = Rbymtnts::CommentDirectives.parse(directive_source, file_path: "app/queries/directives.rb")
+    active_dirs, ignored_dirs = generator.generate_with_ignored("app/queries/directives.rb", directive_source) do |m|
+      directives.ignore_match(m)
+    end
+    assert_equal(
+      [
+        [8, 8, ".limit(2)", ""],
+        [5, 5, ".distinct", "#"],
+        [11, 12, ".\n    limit(2)", ""],
+        [11, 11, "distinct.", ""]
+      ],
+      active_dirs.map { |m| [m.start_line, m.end_line, m.original, m.replacement] }
+    )
+    assert_equal(
+      [
+        [7, 6, ".offset(1)"],
+        [4, 4, ".unscoped"],
+        [10, 10, "unscoped."]
+      ],
+      ignored_dirs.map { |ig| [ig.mutation.start_line, ig.directive_line, ig.mutation.original] }
+    )
+
+    diff_filtered, diff_ignored = generator.generate_filtered(
+      "app/queries/directives.rb",
+      directive_source,
+      line_ranges: [3..4, 10..10]
+    ) { false }
+    assert_equal 0, diff_ignored
+    assert_equal [[4, 4, ".unscoped"], [10, 10, "unscoped."]],
+      diff_filtered.map { |m| [m.start_line, m.end_line, m.original] }
+
+    crlf_source = "\xEF\xBB\xBFrel\r\n  .where\r\n  .not(a: 1)\r\n  .limit(10)\r\n  .offset(5)\r\n".b
+    crlf_mutations = generator.generate("lib/crlf_query.rb", crlf_source)
+    assert_equal 3, crlf_mutations.size
+    assert_equal(
+      [
+        "#{+"\xEF\xBB\xBF".b}rel\r\n  .where\r\n  .not(a: 1)\r\n  .limit(10)\r\n  \r\n".b,
+        "#{+"\xEF\xBB\xBF".b}rel\r\n  .where\r\n  .not(a: 1)\r\n  #\r\n  .offset(5)\r\n".b,
+        "#{+"\xEF\xBB\xBF".b}rel\r\n  .where(a: 1)\r\n  .limit(10)\r\n  .offset(5)\r\n".b
+      ],
+      crlf_mutations.map { |m| m.apply(crlf_source) }
+    )
+
+    euc_source = <<~RUBY.encode("EUC-JP")
+      # encoding: euc-jp
+      集合.where.not(削除: true).limit(5)
+    RUBY
+    euc_mutations = []
+    assert_silent { euc_mutations = generator.generate("lib/euc_query.rb", euc_source) }
+    assert_equal(
+      [
+        replace_once(euc_source.b, ".limit(5)".encode("EUC-JP").b, "".b),
+        replace_once(euc_source.b, ".not".encode("EUC-JP").b, "".b)
+      ],
+      euc_mutations.map { |m| m.apply(euc_source.b) }
+    )
+  end
+
+  def test_rails_ar_query_skips_eager_loading_non_ar_calls_blocks_and_unsafe_arguments
+    source = <<~RUBY
+      class ExcludedQueries
+        def eager_loading_and_non_ar(relation, items)
+          [
+            relation.includes(:posts),
+            relation.preload(:profile),
+            relation.eager_load(:comments),
+            relation.includes(:posts).preload(:profile).eager_load(:comments),
+            items.select { |x| x > 0 },
+            items.reject { |x| x < 0 },
+            relation.joins(:posts),
+            relation.where(active: true),
+            relation.pluck(:id),
+            relation.group(:role),
+            relation.having("count(*) > 1")
+          ]
+        end
+
+        def blocks_receivers_and_arity(relation, where, args, blk)
+          [
+            relation.unscoped { relation.all },
+            relation.distinct { |x| x },
+            relation.limit(10) { |x| x },
+            relation.limit(10, &blk),
+            relation.where { 1 }.not(a: 1),
+            relation.where(&blk).not(a: 1),
+            relation.where.not(a: 1) { |x| x },
+            distinct,
+            unscoped,
+            limit(10),
+            offset(5),
+            relation::limit(10),
+            where.not(a: 1),
+            (relation.where).not(a: 1),
+            relation.where.or(relation),
+            relation.having.not(a: 1),
+            relation.where.not,
+            relation.where(a: 1).not(b: 2),
+            relation.unscoped(true),
+            relation.distinct(1, 2),
+            relation.distinct(on: :id),
+            relation.limit,
+            relation.limit(),
+            relation.limit(1, 2),
+            relation.limit(max: 10),
+            relation.limit(*args),
+            relation.offset,
+            relation.offset(),
+            relation.offset(1, 2),
+            relation.offset(x: 1, y: 2)
+          ]
+        end
+
+        def forward(...)
+          target.limit(...)
+        end
+
+        class EmptyScope; end
+
+        def scope_heredoc_and_precedence_guards(relation, limits)
+          where = [10] if false
+          local_shadow_where = where().not [0]
+          empty_proc = proc {}
+          assigned = relation.limit(n = 10)
+          sole_numbered = -> { relation.limit(_1) }
+          max_numbered_lambda = -> { [_1, relation.limit(_2)] }
+          mixed_numbered_block = limits.map { [_1, relation.limit(_1 + _2)] }
+          sole_it = -> { relation.offset(it) }
+          in_arg_heredoc = relation.limit(<<~NUM.to_i)
+            10
+          NUM
+          crossed_empty_delim = [<<"", relation.where
+          keep_me
+
+            .not(a: 1)]
+
+          crossed_empty_chain = [<<"", relation.
+          keep_me
+
+            limit(10)]
+
+          crossed_where_parens = [<<~TXT, relation.where(
+            body
+          TXT
+          ).not(a: 1)]
+          crossed_where_not = [<<~TXT, relation.where
+            body
+          TXT
+            .not(a: 1)]
+          crossed_limit_parens = [<<~TXT, relation.limit(
+            body
+          TXT
+            10)]
+          crossed_trailing_chain = [<<~TXT, relation.
+            body
+          TXT
+            limit(10)]
+          subtraction = rel_method.limit(10) -1
+          shared_numbered = limits.map { relation.where(id: _1).limit(_1) }
+          sibling_numbered = limits.map { tmp = _1; [tmp, relation.limit(_1)] }
+          shared_lambda = -> { relation.where(id: _1).limit(_1) }
+          shared_it = limits.map { relation.where(id: it).offset(it) }
+          [where, local_shadow_where, empty_proc, assigned, n, sole_numbered, max_numbered_lambda, mixed_numbered_block, sole_it, in_arg_heredoc, crossed_empty_delim, crossed_empty_chain, crossed_where_parens, crossed_where_not, crossed_limit_parens, crossed_trailing_chain, subtraction, shared_numbered, sibling_numbered, shared_lambda, shared_it]
+        end
+      end
+    RUBY
+
+    generator = Rbymtnts::Generator.for_mutators(["rails_ar_query"])
+    mutations = generator.generate("app/queries/excluded_queries.rb", source)
+    assert_equal(
+      [
+        *([["ExcludedQueries#scope_heredoc_and_precedence_guards", ".offset(it)", ""]] if RUBY_VERSION < "3.4"),
+        ["ExcludedQueries#scope_heredoc_and_precedence_guards", ".limit(_1)", ""],
+        ["ExcludedQueries#scope_heredoc_and_precedence_guards", ".limit(_1)", ""],
+        ["ExcludedQueries#scope_heredoc_and_precedence_guards", ".limit(_1)", ""],
+        ["ExcludedQueries#scope_heredoc_and_precedence_guards", ".offset(it)", ""]
+      ],
+      mutations.map { |m| [m.method_scope, m.original, m.replacement] }
+    )
+    mutations.each do |mutation|
+      mutated = mutation.apply(source)
+      assert Prism.parse(mutated, version: Rbymtnts::Generator::PRISM_VERSION).success?, mutation.inspect
+      prev_verbose = $VERBOSE
+      begin
+        $VERBOSE = nil
+        assert RubyVM::InstructionSequence.compile(mutated)
+      ensure
+        $VERBOSE = prev_verbose
+      end
+    end
   end
 
   private

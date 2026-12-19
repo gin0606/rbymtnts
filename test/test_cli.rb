@@ -1949,6 +1949,196 @@ class TestCLI < Minitest::Test
     end
   end
 
+  def test_enabled_mutators_lists_and_runs_rails_ar_order_and_rails_ar_query
+    Dir.mktmpdir do |dir|
+      write_file(dir, "support/relation_standin.rb", <<~RUBY)
+        class RelationStandin
+          def initialize(rows, default_filter: nil)
+            @all_rows = rows
+            @default_filter = default_filter
+            @use_default = true
+            @filters = []
+            @distinct_flag = false
+            @offset_val = 0
+            @limit_val = nil
+            @order_spec = nil
+          end
+
+          def unscoped
+            dup_with { @use_default = false }
+          end
+
+          def where(cond = :__chain__)
+            return WhereChain.new(self) if cond == :__chain__
+
+            dup_with { @filters << [true, cond] }
+          end
+
+          def add_where_not(cond)
+            dup_with { @filters << [false, cond] }
+          end
+
+          def includes(*) = self
+
+          def distinct
+            dup_with { @distinct_flag = true }
+          end
+
+          def offset(n)
+            dup_with { @offset_val = n }
+          end
+
+          def limit(n)
+            dup_with { @limit_val = n }
+          end
+
+          def order(spec)
+            dup_with { @order_spec = spec }
+          end
+
+          def to_a
+            list = @all_rows.dup
+            list.select!(&@default_filter) if @use_default && @default_filter
+            @filters.each do |positive, cond|
+              list.select! do |row|
+                matched = cond.all? { |k, v| row[k] == v }
+                positive ? matched : !matched
+              end
+            end
+            if @order_spec
+              key, dir = @order_spec.first
+              list = list.sort_by { |row| row.fetch(key) }
+              list.reverse! if dir == :desc
+            end
+            list = list.uniq if @distinct_flag
+            list = list.drop(@offset_val) if @offset_val > 0
+            list = list.take(@limit_val) if @limit_val
+            list
+          end
+
+          private
+
+          def dup_with(&block)
+            copy = dup
+            copy.instance_variable_set(:@filters, @filters.dup)
+            copy.instance_eval(&block)
+            copy
+          end
+
+          class WhereChain
+            def initialize(rel) = @rel = rel
+            def not(cond) = @rel.add_where_not(cond)
+          end
+        end
+      RUBY
+
+      write_file(dir, "app/queries/timeline_query.rb", <<~RUBY)
+        class TimelineQuery
+          def self.recent(relation)
+            _ignored = relation.order(score: :asc) # rbymtnts:disable rails_ar_order -- covered separately
+            relation
+              .offset(0) # rbymtnts:disable rails_ar_query -- baseline offset overridden below
+              .unscoped
+              .includes(:author)
+              .where.not(muted: true)
+              .order(id: :desc)
+              .distinct
+              .offset(1)
+              .limit(2)
+          end
+        end
+      RUBY
+
+      write_file(dir, "check_timeline.rb", <<~RUBY)
+        require_relative "support/relation_standin"
+        require_relative "app/queries/timeline_query"
+
+        rows = [
+          {id: 1, muted: false, archived: true},
+          {id: 2, muted: false, archived: false},
+          {id: 3, muted: true, archived: false},
+          {id: 4, muted: false, archived: false},
+          {id: 4, muted: false, archived: false},
+          {id: 5, muted: false, archived: true}
+        ]
+        rel = RelationStandin.new(rows, default_filter: ->(r) { !r[:archived] })
+        ids = TimelineQuery.recent(rel).to_a.map { |r| r[:id] }
+        abort unless ids == [4, 2]
+      RUBY
+
+      default_out = StringIO.new
+      default_err = StringIO.new
+      assert_equal 0, Rbymtnts::CLI.run(["--list"], stdout: default_out, stderr: default_err, root: dir)
+      refute_includes default_out.string, "[rails_ar_order]"
+      refute_includes default_out.string, "[rails_ar_query]"
+
+      disabled_defaults = Rbymtnts::Mutators::DEFAULT_NAMES.map { |name| "  - #{name}\n" }.join
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        test_command: #{RbConfig.ruby} --disable-gems check_timeline.rb
+        paths:
+          - app/**/*.rb
+        enabled_mutators:
+          - rails_ar_order
+          - rails_ar_query
+        disabled_mutators:
+        #{disabled_defaults.chomp}
+      YAML
+
+      list_out = StringIO.new
+      list_err = StringIO.new
+      assert_equal 0, Rbymtnts::CLI.run(["--list", "--format", "json", "--show-ignored"], stdout: list_out, stderr: list_err, root: dir)
+      assert_equal "", list_err.string
+      parsed_list = JSON.parse(list_out.string)
+      assert_equal 6, parsed_list["total"]
+      assert_equal(
+        [
+          ["inline_directive", "rails_ar_order", ":asc", ":desc"],
+          ["inline_directive", "rails_ar_query", ".offset(0)", ""]
+        ],
+        parsed_list.fetch("ignored_mutations")
+          .select { |m| m["ignore_source"] == "inline_directive" }
+          .map { |m| [m["ignore_source"], m["mutator"], m["original"], m["replacement"]] }
+      )
+      assert_equal(
+        [
+          ["app/queries/timeline_query.rb", "rails_ar_query", ".limit(2)", ""],
+          ["app/queries/timeline_query.rb", "rails_ar_query", ".offset(1)", "#"],
+          ["app/queries/timeline_query.rb", "rails_ar_query", ".distinct", "#"],
+          ["app/queries/timeline_query.rb", "rails_ar_order", ":desc", ":asc"],
+          ["app/queries/timeline_query.rb", "rails_ar_query", ".not", ""],
+          ["app/queries/timeline_query.rb", "rails_ar_query", ".unscoped", "#"]
+        ],
+        parsed_list.fetch("mutations").map { |m| [m["file_path"], m["mutator"], m["original"], m["replacement"]] }
+      )
+
+      run_out = StringIO.new
+      run_err = StringIO.new
+      assert_equal 0, Rbymtnts::CLI.run(["--format", "json"], stdout: run_out, stderr: run_err, root: dir), run_err.string
+      summary = JSON.parse(run_out.string).fetch("summary")
+      assert_equal 6, summary["total"]
+      assert_equal 6, summary["killed"]
+      assert_equal 0, summary["survived"]
+      assert_equal 100.0, summary["score"]
+
+      write_file(dir, "check_timeline.rb", <<~RUBY)
+        require_relative "support/relation_standin"
+        require_relative "app/queries/timeline_query"
+
+        rows = [
+          {id: 2, muted: false, archived: false},
+          {id: 4, muted: false, archived: false}
+        ]
+        rel = RelationStandin.new(rows, default_filter: ->(r) { !r[:archived] })
+        abort if TimelineQuery.recent(rel).to_a.empty?
+      RUBY
+      surv_out = StringIO.new
+      surv_err = StringIO.new
+      assert_equal 1, Rbymtnts::CLI.run([], stdout: surv_out, stderr: surv_err, root: dir)
+      assert_includes surv_out.string, "SURVIVED [rails_ar_order] app/queries/timeline_query.rb:9"
+      assert_includes surv_out.string, "SURVIVED [rails_ar_query]"
+    end
+  end
+
   private
 
   def at_jsonl_write(method, action, &block)

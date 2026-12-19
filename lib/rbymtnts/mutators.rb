@@ -43,7 +43,9 @@ module Rbymtnts
       RailsAssociationDependent::NAME => RailsAssociationDependent,
       RailsNormalizesRemoval::NAME => RailsNormalizesRemoval,
       LogicalSideRemoval::NAME => LogicalSideRemoval,
-      RangeBoundary::NAME => RangeBoundary
+      RangeBoundary::NAME => RangeBoundary,
+      RailsArOrder::NAME => RailsArOrder,
+      RailsArQuery::NAME => RailsArQuery
     }.freeze
 
     REGISTRY = DEFAULT_REGISTRY.merge(OPTIONAL_REGISTRY).freeze

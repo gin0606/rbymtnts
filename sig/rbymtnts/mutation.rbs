@@ -1092,6 +1092,166 @@ module Rbymtnts
         Integer kept_len
       ) -> bool
     end
+
+    class RailsArOrder
+      include HeredocGuard
+
+      type sql_token = Symbol | SqlWordToken
+      type sql_span = [Prism::StringNode, Integer, Integer]
+
+      NAME: String
+      TARGET_NAMES: Array[Symbol]
+      AREL_MODULE: Array[Symbol]
+      INTERPOLATION_PLACEHOLDER: String
+      DIRECTION_MAP: Hash[String, String]
+      SQL_DIRECTION_PATTERN: Regexp
+      SQL_TOKEN_PATTERN: Regexp
+      SQL_QUOTED_STARTS: Array[String]
+      SQL_PREFIX_KEYWORDS: Array[String]
+
+      class SqlWordToken
+        @text: String
+        @part: Prism::StringNode
+        @start_byte: Integer
+        @end_byte: Integer
+
+        attr_reader text: String
+        attr_reader part: Prism::StringNode
+        attr_reader start_byte: Integer
+        attr_reader end_byte: Integer
+
+        def initialize: (text: String, part: Prism::StringNode, start_byte: Integer, end_byte: Integer) -> void
+      end
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+
+      private
+
+      def unwrap_parens: (Prism::Node node) -> Prism::Node
+      def mutate_order_argument: (Prism::Node argument) -> Array[[Prism::Location, String]]
+      def mutate_arel_sql_call: (Prism::CallNode call) -> Array[[Prism::Location, String]]
+      def mutate_hash_elements: (Prism::KeywordHashNode | Prism::HashNode hash_node) -> Array[[Prism::Location, String]]
+      def mutate_hash_value: (Prism::Node value) -> Array[[Prism::Location, String]]
+      def mutate_direction_symbol: (Prism::SymbolNode node) -> Array[[Prism::Location, String]]
+      def mutate_direction_string: (Prism::StringNode node) -> Array[[Prism::Location, String]]
+      def mutate_sql_string: (
+        Prism::StringNode | Prism::InterpolatedStringNode outer_node
+      ) -> Array[[Prism::Location, String]]
+      def extract_sql_parts: (Prism::StringNode | Prism::InterpolatedStringNode node) -> Array[Prism::Node]
+      def collect_string_parts: (Array[Prism::Node] parts) -> Array[Prism::StringNode]
+      def valid_sql_parts?: (Array[Prism::StringNode] string_parts) -> bool
+      def tokenize_sql_parts: (Array[Prism::Node] parts, Encoding encoding) -> Array[sql_token]
+      def join_sql_parts: (Array[Prism::Node] parts, Encoding encoding) -> [String, Array[sql_span]]
+      def build_sql_token: (MatchData match, Array[sql_span] spans) -> sql_token?
+      def classify_sql_punctuation: (String text) -> Symbol
+      def sql_direction_token?: (Array[sql_token] tokens, SqlWordToken token, Integer idx) -> bool
+      def valid_preceding_sql_token?: (sql_token prev_token) -> bool
+      def valid_following_sql_token?: (sql_token? next_token) -> bool
+      def flip_sql_direction: (String word) -> String
+      def resolve_sql_keyword_location: (
+        Prism::StringNode | Prism::InterpolatedStringNode outer_node,
+        SqlWordToken token,
+        String target
+      ) -> Prism::Location?
+      def matching_unescaped_replacement?: (
+        String source_bytes,
+        Integer part_start,
+        Integer cand_offset,
+        Integer word_len,
+        String target_bytes,
+        String expected_unesc
+      ) -> bool
+      def find_string_part_at: (Prism::Node root, Integer part_start) -> Prism::StringNode?
+    end
+
+    class RailsArQuery
+      include ArgumentList
+
+      type spine_step = [Integer, Integer]
+
+      NAME: String
+      CALL_OPERATORS: Array[String]
+      REPLACEMENT_CANDIDATES: Array[String]
+
+      class CallContext
+        @source_bytes: String
+        @spine: Array[spine_step]
+        @enclosing_implicit_reads: Hash[Symbol, Integer]
+        @heredoc_lines: Set[Integer]
+        @following_op: Prism::Location?
+
+        attr_reader source_bytes: String
+        attr_reader spine: Array[spine_step]
+        attr_reader enclosing_implicit_reads: Hash[Symbol, Integer]
+        attr_reader heredoc_lines: Set[Integer]
+        attr_reader following_op: Prism::Location?
+
+        def initialize: (
+          source_bytes: String,
+          spine: Array[spine_step],
+          enclosing_implicit_reads: Hash[Symbol, Integer],
+          heredoc_lines: Set[Integer],
+          following_op: Prism::Location?
+        ) -> void
+      end
+
+      @program_contexts: Hash[Prism::Node, CallContext]?
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+
+      private
+
+      def target_call?: (Prism::CallNode call) -> bool
+      def where_not_call?: (Prism::CallNode call) -> bool
+      def chain_removal_call?: (Prism::CallNode call) -> bool
+      def single_positional_argument?: (Prism::ArgumentsNode? arguments) -> bool
+      def positional_argument?: (Prism::Node node) -> bool
+      def record_program: (Prism::ProgramNode program) -> Hash[Prism::Node, CallContext]
+      def record_following_operator: (Hash[Prism::Node, Prism::Location] following_ops, Prism::CallNode call) -> void
+      def push_context_children: (
+        Array[[Prism::Node, Array[spine_step]]] stack,
+        Hash[Prism::Node, Hash[Symbol, Integer]] reads_map,
+        Prism::Node node,
+        Array[spine_step] spine,
+        Hash[Symbol, Integer] implicit_reads
+      ) -> void
+      def block_or_lambda?: (Prism::Node node) -> bool
+      def tally_implicit_reads: (Prism::Node node) -> Hash[Symbol, Integer]
+      def mutate_where_not: (Prism::CallNode node, CallContext context) -> Array[[Prism::Location, String]]
+      def where_not_removal_target: (
+        Prism::Location location,
+        Prism::Location where_msg,
+        Prism::Location not_msg
+      ) -> [Prism::Location, String]
+      def mutate_chain_removal: (Prism::CallNode node, CallContext context) -> Array[[Prism::Location, String]]
+      def removable_call_arguments?: (Prism::ArgumentsNode arguments, CallContext context) -> bool
+      def implicit_params_safe?: (Prism::ArgumentsNode arguments, CallContext context) -> bool
+      def chain_removal_candidates: (
+        Prism::Location loc,
+        Prism::Location recv_loc,
+        Prism::Location op_loc,
+        Prism::Location msg_loc,
+        Prism::Location? following_op
+      ) -> Array[[Prism::Location, String]]
+      def append_receiver_join_candidates: (
+        Array[[Prism::Location, String]] candidates,
+        Prism::Location loc,
+        Prism::Location recv_loc,
+        Integer end_offset
+      ) -> void
+      def heredoc_crossed?: (Prism::Location del_loc, Set[Integer] heredoc_lines) -> bool
+      def valid_where_not?: (Prism::CallNode node, Prism::Location del_loc, String rep_bytes, CallContext context) -> bool
+      def valid_chain_removal?: (
+        Prism::Node receiver,
+        Prism::Location del_loc,
+        String rep_bytes,
+        CallContext context
+      ) -> bool
+      def mutated_spine_target: (CallContext context, Prism::Location del_loc, String rep_bytes) -> Prism::Node?
+      def node_at_spine: (Prism::Node root, Array[spine_step] spine) -> Prism::Node?
+    end
   end
 
   class Generator
