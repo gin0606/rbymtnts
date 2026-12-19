@@ -6713,6 +6713,35 @@ class TestMutators < Minitest::Test
     end
   end
 
+  def test_argument_removal_preserves_multiline_empty_comments_eof_and_closed_preceding_arguments
+    generator = Rbymtnts::Generator.for_mutators(["argument_removal"])
+
+    empty_comment_source = "command a,\n  b #\n"
+    assert_equal(
+      ["command(\n  b) #\n", "command a\n   #\n"],
+      generator.generate("lib/a.rb", empty_comment_source).map { |m| m.apply(empty_comment_source) }
+    )
+
+    eof_without_newline_source = "command a,\n  b"
+    assert_equal(
+      ["command(\n  b)", "command a\n  "],
+      generator.generate("lib/b.rb", eof_without_newline_source).map { |m| m.apply(eof_without_newline_source) }
+    )
+
+    closed_preceding_source = "command :sym, b\ncommand (1..2), b\ncommand a * 2, b\n"
+    assert_equal(
+      [
+        "command(b)\ncommand (1..2), b\ncommand a * 2, b\n",
+        "command :sym\ncommand (1..2), b\ncommand a * 2, b\n",
+        "command :sym, b\ncommand(b)\ncommand a * 2, b\n",
+        "command :sym, b\ncommand (1..2)\ncommand a * 2, b\n",
+        "command :sym, b\ncommand (1..2), b\ncommand(b)\n",
+        "command :sym, b\ncommand (1..2), b\ncommand a * 2\n"
+      ],
+      generator.generate("lib/c.rb", closed_preceding_source).map { |m| m.apply(closed_preceding_source) }
+    )
+  end
+
   def test_argument_swap_swaps_each_pair_of_positional_arguments_once
     source = <<~RUBY
       class Runner
