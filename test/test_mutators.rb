@@ -4458,7 +4458,8 @@ class TestMutators < Minitest::Test
   class RailsContextProbe
     include Rbymtnts::Mutators::RailsContext
 
-    public :rails_model_class?, :rails_controller_class?, :concern_block_calls, :block_statements
+    public :rails_model_class?, :rails_controller_class?, :rails_concern?, :rails_controller_concern?,
+      :concern_block_calls, :block_statements
   end
 
   def test_rails_context_recognizes_models_and_controllers_by_explicit_direct_superclass
@@ -4519,6 +4520,148 @@ class TestMutators < Minitest::Test
       .merge(controllers.to_h { |name| [name, [false, true]] })
       .merge(others.to_h { |name| [name, [false, false]] })
     assert_equal expected.sort, kinds.sort
+  end
+
+  def test_rails_context_recognizes_custom_controller_superclasses_and_controller_concerns
+    controller_source = <<~RUBY
+      class Api::V1::FiltersController < Api::BaseController; end
+      class RootAdminController < ::Admin::BaseController; end
+      class IndirectController < PostsController; end
+      class CustomWebController < CustomWeb::Base; end
+      class MetalController < ActionController::Metal; end
+      class User < ApplicationRecord; end
+      class SelfScoped < self::BaseController; end
+      class Wrapped < (BaseController); end
+      class Indexed < Api::BaseController[1]; end
+      class PlainClass; end
+    RUBY
+    parsed_controllers = Prism.parse(controller_source, version: Rbymtnts::Generator::PRISM_VERSION).value
+
+    classify = lambda do |probe, root = parsed_controllers|
+      matched = []
+      each_namespace_node(root) do |node|
+        next if node.is_a?(Prism::SingletonClassNode)
+
+        matched << node.constant_path.slice if probe.rails_controller_class?(node)
+      end
+      matched
+    end
+
+    in_controllers_probe = RailsContextProbe.new(file_path: "app/controllers/api/v1/filters_controller.rb")
+    assert_equal "app/controllers/api/v1/filters_controller.rb", in_controllers_probe.rails_file_path
+    assert_equal %w[Api::V1::FiltersController RootAdminController IndirectController], classify.call(in_controllers_probe)
+    assert_equal %w[Api::V1::FiltersController RootAdminController IndirectController],
+      classify.call(RailsContextProbe.new(file_path: "./app/controllers/posts_controller.rb"))
+
+    [
+      nil,
+      "app/models/filter.rb",
+      "app/controllers_helper/filters_controller.rb",
+      "lib/app/controllers/filters_controller.rb",
+      "/app/controllers/filters_controller.rb",
+      "lib/flow_controller.rb"
+    ].each do |non_controller_path|
+      assert_empty classify.call(RailsContextProbe.new(file_path: non_controller_path)),
+        "Expected no heuristic *Controller match for #{non_controller_path.inspect}"
+    end
+
+    configured_probe = RailsContextProbe.new(
+      rails_controller_superclasses: ["CustomWeb::Base", "::ActionController::Metal"],
+      file_path: "packs/web/custom_controller.rb"
+    )
+    assert_equal %w[CustomWebController MetalController], classify.call(configured_probe)
+
+    euc_base = "Custom基底Base".encode("EUC-JP")
+    euc_source = "# encoding: euc-jp\nclass PostsController < Custom基底Base; end\nclass Other < Other別Base; end\n".encode("EUC-JP")
+    euc_probe = RailsContextProbe.new(rails_controller_superclasses: [euc_base])
+    assert_equal ["PostsController"], classify.call(euc_probe, Prism.parse(euc_source, version: Rbymtnts::Generator::PRISM_VERSION).value)
+
+    extended_only = Object.new.extend(Rbymtnts::Mutators::RailsContext)
+    refute extended_only.send(:rails_controller_class?, parsed_controllers.statements.body.first)
+
+    concern_source = <<~RUBY
+      module Authenticatable
+        extend ActiveSupport::Concern
+
+        def require_user!
+          head :unauthorized
+        end
+      end
+
+      module BracedConcern
+        extend ::ActiveSupport::Concern
+        included { before_action :auth }
+
+        module NestedPlain
+          def helper = nil
+        end
+      end
+
+      module MultiExtendConcern
+        extend Helpers, ActiveSupport::Concern
+      end
+
+      module IncludedNotExtended
+        include ActiveSupport::Concern
+      end
+
+      module ReceiverExtend
+        self.extend ActiveSupport::Concern
+      end
+
+      module AliasedExtend
+        Concern = ActiveSupport::Concern
+        extend Concern
+      end
+
+      module PlainModule
+        def helper = nil
+      end
+
+      class ClassWithConcern
+        extend ActiveSupport::Concern
+      end
+    RUBY
+    parsed_concerns = Prism.parse(concern_source, version: Rbymtnts::Generator::PRISM_VERSION).value
+    concern_flags = lambda do |file_path|
+      probe = RailsContextProbe.new(file_path: file_path)
+      result = {}
+      each_namespace_node(parsed_concerns) do |node|
+        result[node.constant_path.slice] = [probe.rails_concern?(node), probe.rails_controller_concern?(node)]
+      end
+      result
+    end
+
+    true_concerns = %w[Authenticatable BracedConcern MultiExtendConcern]
+    non_concerns = %w[NestedPlain IncludedNotExtended ReceiverExtend AliasedExtend PlainModule ClassWithConcern]
+
+    ["app/controllers/concerns/authenticatable.rb", "./app/controllers/api/authenticatable.rb"].each do |ctrl_path|
+      expected_ctrl = true_concerns.to_h { |n| [n, [true, true]] }.merge(non_concerns.to_h { |n| [n, [false, false]] })
+      assert_equal expected_ctrl.sort, concern_flags.call(ctrl_path).sort
+    end
+
+    [nil, "app/models/concerns/trackable.rb", "lib/trackable.rb", "app/controllers_helper/c.rb"].each do |other_path|
+      expected_other = true_concerns.to_h { |n| [n, [true, false]] }.merge(non_concerns.to_h { |n| [n, [false, false]] })
+      assert_equal expected_other.sort, concern_flags.call(other_path).sort
+    end
+
+    non_array_err = assert_raises(ArgumentError) do
+      Rbymtnts::Mutators::RailsContext.parse_controller_superclasses("Api::Base")
+    end
+    assert_equal "rails_controller_superclasses must be an Array", non_array_err.message
+
+    [
+      123, "", "::", "::::Api::Base", "Api::", "Api::::Base", "foo", "Api::base",
+      "self::Base", "(Api::Base)", "Api :: Base", "Api::Base # comment", "Api::Base\n",
+      "BEGIN", "A\xFF".b, (+"A\xFF").force_encoding("UTF-8")
+    ].each do |invalid_path|
+      assert_nil Rbymtnts::Mutators::RailsContext.parse_constant_path(invalid_path),
+        "Expected nil for #{invalid_path.inspect}"
+      err = assert_raises(ArgumentError) do
+        Rbymtnts::Mutators.build(["boolean"], rails_controller_superclasses: [invalid_path])
+      end
+      assert_equal "Invalid controller superclass constant path: #{invalid_path.inspect}", err.message
+    end
   end
 
   def test_rails_context_returns_concern_blocks_in_source_order_with_their_direct_statements
@@ -5594,11 +5737,82 @@ class TestMutators < Minitest::Test
     RUBY
 
     generator = Rbymtnts::Generator.for_mutators(%w[rails_callback_removal])
-    expected_controls = [[2, "before_action :controller_control"], [41, "after_save :model_control"], [107, "before_action :concern_control"]]
+    expected_outside_controllers = [
+      [2, "before_action :controller_control"],
+      [41, "after_save :model_control"],
+      [107, "before_action :concern_control"]
+    ]
+    expected_in_controllers = [
+      [2, "before_action :controller_control"],
+      [41, "after_save :model_control"],
+      [86, "before_action :indirect_controller"],
+      [90, "before_action :prefixed"],
+      [107, "before_action :concern_control"]
+    ]
 
-    # Only the control declarations written directly in the controller body, the model body and the concern's included block remain.
-    assert_equal expected_controls, generator.generate("app/controllers/posts_controller.rb", source).map { |m| [m.start_line, m.original] }
-    assert_equal expected_controls, generator.generate("lib/posts_controller.rb", source).map { |m| [m.start_line, m.original] }
+    assert_equal expected_in_controllers, generator.generate("app/controllers/posts_controller.rb", source).map { |m| [m.start_line, m.original] }
+    assert_equal expected_outside_controllers, generator.generate("lib/posts_controller.rb", source).map { |m| [m.start_line, m.original] }
+  end
+
+  def test_rails_callback_removal_targets_custom_base_controllers_under_app_controllers_or_configured_superclasses
+    mastodon_filter_source = <<~RUBY
+      class Api::V1::FiltersController < Api::BaseController
+        before_action -> { doorkeeper_authorize! :read, :"read:filters" }, except: [:create, :update, :destroy]
+        before_action -> { doorkeeper_authorize! :write, :"write:filters" }, only: [:create, :update, :destroy]
+        before_action :require_user!
+        before_action :set_filter, only: [:show, :update, :destroy]
+        after_save :ignored_model_callback_in_controller
+      end
+    RUBY
+
+    non_rails_controller_source = <<~RUBY
+      class FlowController < BaseController
+        def self.before_action(*) = nil
+        before_action :prepare_step
+      end
+    RUBY
+
+    generator = Rbymtnts::Generator.for_mutators(%w[rails_callback_removal])
+    controller_mutations = generator.generate("app/controllers/api/v1/filters_controller.rb", mastodon_filter_source)
+    assert_equal(
+      [
+        [2, 'before_action -> { doorkeeper_authorize! :read, :"read:filters" }, except: [:create, :update, :destroy]'],
+        [3, 'before_action -> { doorkeeper_authorize! :write, :"write:filters" }, only: [:create, :update, :destroy]'],
+        [4, "before_action :require_user!"],
+        [5, "before_action :set_filter, only: [:show, :update, :destroy]"]
+      ],
+      controller_mutations.map { |m| [m.start_line, m.original] }
+    )
+
+    assert_empty generator.generate("lib/flow_controller.rb", non_rails_controller_source)
+    assert_empty generator.generate("app/services/filters_controller.rb", mastodon_filter_source)
+
+    custom_pack_source = <<~RUBY
+      class Billing::InvoicesController < CustomWeb::Base
+        before_action :authenticate_merchant!
+        skip_before_action :verify_ip, only: :webhook
+      end
+    RUBY
+    assert_empty generator.generate("packs/billing/controllers/invoices_controller.rb", custom_pack_source)
+
+    configured_generator = Rbymtnts::Generator.for_mutators(
+      %w[rails_callback_removal],
+      rails_controller_superclasses: ["CustomWeb::Base"]
+    )
+    assert_equal(
+      [
+        [2, "before_action :authenticate_merchant!"],
+        [3, "skip_before_action :verify_ip, only: :webhook"]
+      ],
+      configured_generator.generate("packs/billing/controllers/invoices_controller.rb", custom_pack_source).map { |m| [m.start_line, m.original] }
+    )
+
+    default_configured = Rbymtnts::Generator.new(
+      mutators: Rbymtnts::Generator.default_mutators(rails_controller_superclasses: ["::CustomWeb::Base"])
+    )
+    callback_removals = default_configured.generate("packs/billing/controllers/invoices_controller.rb", custom_pack_source)
+      .select { |m| m.mutator == "rails_callback_removal" }
+    assert_equal [2, 3], callback_removals.map(&:start_line)
   end
 
   def test_rails_callback_removal_keeps_definitions_and_skips_class_body_locals_and_heredoc_overlaps
@@ -8634,6 +8848,43 @@ class TestMutators < Minitest::Test
       end
     RUBY
     assert_equal %w[:v1 :v2 :v3 :v4 :v5 :v6 :v7 :v8 :v9 :v10 :v11], generator.generate("app/a.rb", source).map(&:original)
+  end
+
+  def test_symbol_literal_protects_controller_declaration_names_in_custom_base_controllers
+    source = <<~RUBY
+      class Api::V1::FiltersController < Api::BaseController
+        layout :api_layout, only: :index
+        helper_method :current_account, %i[logged_in?]
+        helper :formatting
+        before_action :require_user!, only: [:show, :update]
+        skip_before_action :verify_authenticity_token, raise: :strict
+        has_many :unprotected_model_dsl_in_controller
+      end
+    RUBY
+
+    generator = Rbymtnts::Generator.for_mutators(["symbol_literal"])
+    assert_equal(
+      %w[:index :show :update :strict :unprotected_model_dsl_in_controller],
+      generator.generate("app/controllers/api/v1/filters_controller.rb", source).map(&:original)
+    )
+
+    assert_equal(
+      %w[
+        :api_layout :index :current_account logged_in? :formatting
+        :require_user! :show :update :verify_authenticity_token :strict
+        :unprotected_model_dsl_in_controller
+      ],
+      generator.generate("lib/filters_controller.rb", source).map(&:original)
+    )
+
+    configured_generator = Rbymtnts::Generator.for_mutators(
+      ["symbol_literal"],
+      rails_controller_superclasses: ["Api::BaseController"]
+    )
+    assert_equal(
+      %w[:index :show :update :strict :unprotected_model_dsl_in_controller],
+      configured_generator.generate("lib/filters_controller.rb", source).map(&:original)
+    )
   end
 
   def test_symbol_literal_keeps_an_operator_symbol_apart_from_the_code_after_it

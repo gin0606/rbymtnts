@@ -9,11 +9,15 @@ module Rbymtnts
     DEFAULT_FORMAT = "text"
     VALID_FORMATS = %w[text json].freeze
     DEFAULT_COPY_EXCLUDE = %w[.git tmp log node_modules .bundle vendor/bundle .axon].freeze
-    ALLOWED_KEYS = %w[test_command paths exclude jobs timeout copy_exclude enabled_mutators disabled_mutators ignore].freeze
+    ALLOWED_KEYS = %w[
+      test_command paths exclude jobs timeout copy_exclude
+      enabled_mutators disabled_mutators rails_controller_superclasses ignore
+    ].freeze
     MUTATION_ID_PATTERN = /\A[0-9a-f]{64}\z/
 
     attr_reader :test_command, :paths, :exclude, :jobs, :timeout, :copy_exclude, :enabled_mutators, :disabled_mutators,
-      :ignore, :list, :base, :uncommitted, :format, :include_output, :show_ignored, :output_jsonl, :only_ids
+      :rails_controller_superclasses, :ignore, :list, :base, :uncommitted, :format, :include_output, :show_ignored,
+      :output_jsonl, :only_ids
 
     def self.default_paths(root)
       %w[lib app].filter_map do |dir|
@@ -60,6 +64,10 @@ module Rbymtnts
       copy_exclude = (DEFAULT_COPY_EXCLUDE + user_copy_exclude).uniq
       enabled_mutators = validate_mutator_names(data["enabled_mutators"], "enabled_mutators", default: [])
       disabled_mutators = validate_mutator_names(data["disabled_mutators"], "disabled_mutators", default: [])
+      rails_controller_superclasses = validate_controller_superclasses(
+        data["rails_controller_superclasses"],
+        default: []
+      )
       ignore = validate_ignore_rules(data["ignore"], default: [])
 
       build_config = lambda do |resolved_only_ids|
@@ -72,6 +80,7 @@ module Rbymtnts
           copy_exclude: copy_exclude,
           enabled_mutators: enabled_mutators,
           disabled_mutators: disabled_mutators,
+          rails_controller_superclasses: rails_controller_superclasses,
           ignore: ignore,
           list: list,
           base: base,
@@ -290,6 +299,24 @@ module Rbymtnts
       names.uniq.freeze
     end
 
+    def self.validate_controller_superclasses(value, default: nil)
+      return default.dup.freeze if value.nil? && !default.nil?
+
+      unless value.is_a?(Array) && value.all? { |item| item.is_a?(String) && item.valid_encoding? && !item.strip.empty? }
+        raise ConfigError, "rails_controller_superclasses must be an array of non-empty strings"
+      end
+
+      value.map do |item|
+        segments = Mutators::RailsContext.parse_constant_path(item)
+        if segments.nil?
+          raise ConfigError,
+            "Invalid constant path in rails_controller_superclasses: #{Mutation.utf8_display(item).inspect}"
+        end
+
+        segments.join("::").freeze
+      end.uniq.freeze
+    end
+
     def self.validate_ignore_rules(value, default: nil)
       return default.dup.freeze if value.nil? && !default.nil?
 
@@ -360,6 +387,7 @@ module Rbymtnts
       copy_exclude:,
       enabled_mutators: [],
       disabled_mutators: [],
+      rails_controller_superclasses: [],
       ignore: [],
       list: false,
       base: nil,
@@ -402,6 +430,7 @@ module Rbymtnts
       unless overlap.empty?
         raise ConfigError, "Mutator(s) cannot be in both enabled_mutators and disabled_mutators: #{overlap.join(", ")}"
       end
+      @rails_controller_superclasses = self.class.validate_controller_superclasses(rails_controller_superclasses)
       @ignore = self.class.validate_ignore_rules(ignore)
       @only_ids = self.class.validate_only_ids(only_ids)
     end

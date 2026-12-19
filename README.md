@@ -206,6 +206,7 @@ Unknown configuration keys are rejected with exit code `2`.
 | `copy_exclude` | Array of Strings | `[.git, tmp, log, node_modules, .bundle, vendor/bundle, .axon]` | Additional path/glob patterns (matching dotfiles) skipped when copying the project into temporary workspaces. Merged with defaults (even `copy_exclude: []` keeps the default exclusions); matched paths are also excluded from mutation discovery. |
 | `enabled_mutators` | Array of Strings | `[]` | Opt-in mutator identifiers added to the default mutator set. Enabling an already-default mutator is allowed; listing the same identifier in both `enabled_mutators` and `disabled_mutators`, or using an unknown identifier, fails with exit code `2`. |
 | `disabled_mutators` | Array of Strings | `[]` | Mutator identifiers disabled globally across all files. Disabling an unselected opt-in mutator is allowed (unselected opt-in mutators are not generated or counted in `ignored`). |
+| `rails_controller_superclasses` | Array of Strings | `[]` | Additional Ruby constant paths (e.g. `Api::Base`, `ActionController::Metal`; optional leading `::` is normalized) matched against the superclass written in `class ... < ...` as [Rails controller](#rails-models-controllers-and-concerns) base classes in any file path. Invalid constant paths fail with exit code `2`. |
 | `ignore` | Array of Mappings | `[]` | Fine-grained ignore rules (see below). |
 
 ### Ignore Rules (`ignore`)
@@ -234,6 +235,8 @@ enabled_mutators:
   - alias_swap
 disabled_mutators:
   - safe_navigation
+rails_controller_superclasses:
+  - CustomWeb::Base
 ignore:
   - path: app/services/audit_logger.rb
     mutators:
@@ -435,7 +438,12 @@ Rules:
 
 ### Rails Models, Controllers, and Concerns
 
-`rails_validation_removal`, `rails_callback_removal`, and `rails_scope_removal` treat a class as a Rails model only when it directly inherits from `ApplicationRecord` or `ActiveRecord::Base`, and `rails_callback_removal` treats a class as a Rails controller only when it directly inherits from `ApplicationController`, `ActionController::Base`, or `ActionController::API`, as written in its own `class` definition (relative or `::`-prefixed); other files are not read. Constant aliases and custom or indirect base classes (`class Admin < User`, `class Widget < BaseRecord`, `class PostsController < Admin::BaseController`) are not treated as models or controllers, and classes nested inside a model or controller are judged by their own superclass.
+Rails-aware mutators (`rails_validation_removal`, `rails_callback_removal`, `rails_scope_removal`, and `symbol_literal`) judge each `class` from the superclass constant path written in its own `class` definition (with or without a leading `::`) and its file path, without reading other files or resolving enclosing `module` namespaces or constant aliases:
+
+- **Rails models**: Classes directly inheriting from `ApplicationRecord` or `ActiveRecord::Base`. Custom or indirect model base classes (`class Admin < User`, `class Widget < BaseRecord`) are not treated as models.
+- **Rails controllers**: Classes directly inheriting from `ApplicationController`, `ActionController::Base`, `ActionController::API`, or any constant path listed in `rails_controller_superclasses` (in any file path, matching the literal path after `<`—so `module Api; class UsersController < Base` writes `Base`, not `Api::Base`), as well as classes in files under `app/controllers/` whose direct superclass is a static constant path ending in `Controller` (such as `class Api::V1::FiltersController < Api::BaseController`). Classes outside `app/controllers/` inheriting from unlisted `*Controller` base classes, and classes under `app/controllers/` inheriting from non-`*Controller` base classes not listed in `rails_controller_superclasses` (such as `ActionController::Metal`), are not treated as controllers.
+
+Classes nested inside a model or controller are judged by their own superclass.
 
 ### `ActiveSupport::Concern` Blocks
 

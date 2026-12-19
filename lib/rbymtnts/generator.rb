@@ -15,12 +15,12 @@ module Rbymtnts
 
     PRISM_VERSION = resolve_prism_version.freeze
 
-    def self.default_mutators
-      Mutators.default_mutators
+    def self.default_mutators(rails_controller_superclasses: [])
+      Mutators.default_mutators(rails_controller_superclasses: rails_controller_superclasses)
     end
 
-    def self.for_mutators(names)
-      new(mutators: Mutators.build(names))
+    def self.for_mutators(names, rails_controller_superclasses: [])
+      new(mutators: Mutators.build(names, rails_controller_superclasses: rails_controller_superclasses))
     end
 
     def self.parse_source(binary, file_path: nil)
@@ -57,6 +57,13 @@ module Rbymtnts
     def generate_partitioned(file_path, source_bytes, line_ranges: nil)
       binary = source_bytes.b
       parse_result = self.class.parse_source(binary, file_path: file_path)
+
+      @mutators.each do |mutator|
+        case mutator
+        when Mutators::RailsContext
+          mutator.rails_file_path = file_path
+        end
+      end
 
       source_encoding = parse_result.source.encoding
       mutations = [] #: Array[Mutation]

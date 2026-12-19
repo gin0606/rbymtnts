@@ -58,8 +58,8 @@ module Rbymtnts
     OPTIONAL_NAMES: Array[String]
     NAMES: Array[String]
 
-    def self.default_mutators: () -> Array[_Mutator]
-    def self.build: (Array[String] names) -> Array[_Mutator]
+    def self.default_mutators: (?rails_controller_superclasses: Array[String]) -> Array[_Mutator]
+    def self.build: (Array[String] names, ?rails_controller_superclasses: Array[String]) -> Array[_Mutator]
 
     module BinaryOperator
       private
@@ -102,13 +102,31 @@ module Rbymtnts
 
       MODEL_SUPERCLASSES: Array[Array[Symbol]]
       CONTROLLER_SUPERCLASSES: Array[Array[Symbol]]
+      CONTROLLER_PATH_PREFIX: String
       CONCERN_MODULE: Array[Symbol]
       CONCERN_BLOCK_NAMES: Array[Symbol]
 
+      @rails_controller_superclasses: Array[Array[Symbol]]?
+      @rails_file_path: String?
+
+      def self.parse_constant_path: (untyped value) -> Array[Symbol]?
+      def self.parse_controller_superclasses: (untyped values) -> Array[Array[Symbol]]
+      def self.constant_path_segments: (Prism::Node? node) -> Array[Symbol]?
+      private def self.encode_utf8_string: (untyped value) -> String?
+
+      attr_accessor rails_file_path: String?
+
+      def initialize: (?rails_controller_superclasses: Array[String], ?file_path: String?) -> void
+      def rails_controller_superclasses=: (Array[String] values) -> Array[Array[Symbol]]
+
       private
 
+      def configured_controller_superclasses: () -> Array[Array[Symbol]]
+      def rails_controller_file?: () -> bool
       def rails_model_class?: (Prism::Node node) -> bool
       def rails_controller_class?: (Prism::Node node) -> bool
+      def rails_concern?: (Prism::Node node) -> bool
+      def rails_controller_concern?: (Prism::Node node) -> bool
       def model_declaration_statements: (Prism::Node node) -> Array[Prism::Node]
       def controller_declaration_statements: (Prism::Node node) -> Array[Prism::Node]
       def rails_declaration_statements: (Prism::Node node) { (Prism::ClassNode klass) -> bool } -> Array[Prism::Node]
@@ -116,6 +134,7 @@ module Rbymtnts
       def block_statements: (Prism::CallNode call) -> Array[Prism::Node]
       def concern_extend?: (Prism::CallNode call) -> bool
       def concern_block_call?: (Prism::CallNode call) -> bool
+      def constant_path_segments: (Prism::Node? node) -> Array[Symbol]?
       def constant_path?: (Prism::Node? node, Array[Symbol] segments) -> bool
     end
 
@@ -869,8 +888,8 @@ module Rbymtnts
 
     @mutators: Array[Mutators::_Mutator]
 
-    def self.default_mutators: () -> Array[Mutators::_Mutator]
-    def self.for_mutators: (Array[String] names) -> Generator
+    def self.default_mutators: (?rails_controller_superclasses: Array[String]) -> Array[Mutators::_Mutator]
+    def self.for_mutators: (Array[String] names, ?rails_controller_superclasses: Array[String]) -> Generator
     def self.parse_source: (String binary, ?file_path: String?) -> Prism::ParseResult
     def self.resolve_prism_version: (?String ruby_version) -> String
 

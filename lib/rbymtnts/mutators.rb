@@ -47,16 +47,22 @@ module Rbymtnts
     OPTIONAL_NAMES = OPTIONAL_REGISTRY.keys.freeze
     NAMES = REGISTRY.keys.freeze
 
-    def self.default_mutators
-      build(DEFAULT_NAMES)
+    def self.default_mutators(rails_controller_superclasses: [])
+      build(DEFAULT_NAMES, rails_controller_superclasses: rails_controller_superclasses)
     end
 
-    def self.build(names)
+    def self.build(names, rails_controller_superclasses: [])
+      RailsContext.parse_controller_superclasses(rails_controller_superclasses)
       names.map do |name|
         klass = REGISTRY.fetch(name) do
           raise ArgumentError, "Unknown mutator: #{name.inspect}"
         end
-        klass.new
+        mutator = klass.new
+        case mutator
+        when RailsContext
+          mutator.rails_controller_superclasses = rails_controller_superclasses
+        end
+        mutator
       end
     end
   end

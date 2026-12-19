@@ -1704,6 +1704,65 @@ class TestCLI < Minitest::Test
     end
   end
 
+  def test_cli_applies_custom_controller_recognition_and_rails_controller_superclasses_config
+    Dir.mktmpdir do |dir|
+      write_file(dir, "app/controllers/api/v1/filters_controller.rb", <<~RUBY)
+        class Api::V1::FiltersController < Api::BaseController
+          before_action :require_user!
+          layout :api
+        end
+      RUBY
+      write_file(dir, "packs/web/billing_controller.rb", <<~RUBY)
+        class BillingController < CustomWeb::Base
+          before_action :require_merchant!
+          layout :billing
+        end
+      RUBY
+      write_file(dir, "lib/flow_controller.rb", <<~RUBY)
+        class FlowController < BaseController
+          before_action :prepare_flow
+        end
+      RUBY
+
+      disabled_others = (Rbymtnts::Mutators::DEFAULT_NAMES - ["rails_callback_removal"])
+        .map { |name| "  - #{name}\n" }.join
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        paths:
+          - app/**/*.rb
+          - packs/**/*.rb
+          - lib/**/*.rb
+        enabled_mutators:
+          - symbol_literal
+        disabled_mutators:
+        #{disabled_others.chomp}
+        rails_controller_superclasses:
+          - CustomWeb::Base
+      YAML
+
+      out = StringIO.new
+      err = StringIO.new
+      code = Rbymtnts::CLI.run(["--list", "--format", "json"], stdout: out, stderr: err, root: dir)
+      assert_equal 0, code
+      assert_equal "", err.string
+
+      listed = JSON.parse(out.string).fetch("mutations").map { |m| [m["file_path"], m["mutator"], m["original"]] }
+      assert_equal(
+        [
+          ["app/controllers/api/v1/filters_controller.rb", "rails_callback_removal", "before_action :require_user!"],
+          ["lib/flow_controller.rb", "symbol_literal", ":prepare_flow"],
+          ["packs/web/billing_controller.rb", "rails_callback_removal", "before_action :require_merchant!"]
+        ],
+        listed
+      )
+
+      write_file(dir, ".rbymtnts.yml", "rails_controller_superclasses:\n  - not_a_constant\n")
+      bad_out = StringIO.new
+      bad_err = StringIO.new
+      assert_equal 2, Rbymtnts::CLI.run(["--list"], stdout: bad_out, stderr: bad_err, root: dir)
+      assert_match(/Invalid constant path in rails_controller_superclasses: "not_a_constant"/, bad_err.string)
+    end
+  end
+
   private
 
   def at_jsonl_write(method, action, &block)

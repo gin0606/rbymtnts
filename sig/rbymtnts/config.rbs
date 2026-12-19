@@ -20,6 +20,7 @@ module Rbymtnts
     attr_reader copy_exclude: Array[String]
     attr_reader enabled_mutators: Array[String]
     attr_reader disabled_mutators: Array[String]
+    attr_reader rails_controller_superclasses: Array[String]
     attr_reader ignore: Array[IgnoreRule]
     attr_reader list: bool
     attr_reader base: String?
@@ -72,6 +73,7 @@ module Rbymtnts
     def self.validate_format: (untyped value) -> String
     def self.validate_string_array: (untyped value, String name, ?default: Array[String]?) -> Array[String]
     def self.validate_mutator_names: (untyped value, String name, ?allow_empty: bool, ?default: Array[String]?) -> Array[String]
+    def self.validate_controller_superclasses: (untyped value, ?default: Array[String]?) -> Array[String]
     def self.validate_ignore_rules: (untyped value, ?default: Array[IgnoreRule]?) -> Array[IgnoreRule]
 
     private def self.read_only_ids_stdin: (_Input stdin) -> String
@@ -89,6 +91,7 @@ module Rbymtnts
       copy_exclude: Array[String],
       ?enabled_mutators: Array[String],
       ?disabled_mutators: Array[String],
+      ?rails_controller_superclasses: Array[String],
       ?ignore: Array[IgnoreRule],
       ?list: bool,
       ?base: String?,

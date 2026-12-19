@@ -4,25 +4,118 @@ require "prism"
 
 module Rbymtnts
   module Mutators
-    # Recognizes Rails models, controllers and ActiveSupport::Concern modules from what a single
-    # class or module node itself writes, without following other files, constant aliases or
-    # custom base classes. Nested classes and modules are judged on their own.
+    # Recognizes Rails models, controllers and ActiveSupport::Concern modules from a single
+    # class or module node and its file path, without reading other files or following constant
+    # aliases. Nested classes and modules are judged on their own.
     module RailsContext
       include BodyStatements
 
       MODEL_SUPERCLASSES = [%i[ApplicationRecord], %i[ActiveRecord Base]].freeze
       CONTROLLER_SUPERCLASSES = [%i[ApplicationController], %i[ActionController Base], %i[ActionController API]].freeze
+      CONTROLLER_PATH_PREFIX = "app/controllers/"
       CONCERN_MODULE = %i[ActiveSupport Concern].freeze
       CONCERN_BLOCK_NAMES = %i[included class_methods].freeze
 
+      def self.parse_constant_path(value)
+        utf8 = encode_utf8_string(value)
+        return nil if utf8.nil?
+
+        normalized = utf8.delete_prefix("::")
+        parse_result = Prism.parse(normalized, version: Generator::PRISM_VERSION)
+        return nil unless parse_result.success?
+
+        case parse_result.value.statements.body
+        in [node]
+          segments = constant_path_segments(node)
+          (segments && segments.join("::") == normalized) ? segments.freeze : nil
+        else
+          nil
+        end
+      end
+
+      def self.parse_controller_superclasses(values)
+        unless values.is_a?(Array)
+          raise ArgumentError, "rails_controller_superclasses must be an Array"
+        end
+
+        values.map do |item|
+          segments = parse_constant_path(item)
+          if segments.nil?
+            raise ArgumentError, "Invalid controller superclass constant path: #{item.inspect}"
+          end
+
+          segments
+        end.uniq.freeze
+      end
+
+      def self.constant_path_segments(node)
+        names = [] #: Array[Symbol]
+        while node.is_a?(Prism::ConstantPathNode)
+          names.unshift(Mutation.utf8_display(node.name.to_s).to_sym)
+          node = node.parent
+          return names if node.nil?
+        end
+        return nil unless node.is_a?(Prism::ConstantReadNode)
+
+        names.unshift(Mutation.utf8_display(node.name.to_s).to_sym)
+      end
+
+      def self.encode_utf8_string(value)
+        return nil unless value.is_a?(String)
+
+        value.encode(Encoding::UTF_8)
+      rescue EncodingError
+        nil
+      end
+      private_class_method :encode_utf8_string
+
+      attr_accessor :rails_file_path
+
+      def initialize(rails_controller_superclasses: [], file_path: nil)
+        self.rails_controller_superclasses = rails_controller_superclasses
+        self.rails_file_path = file_path
+      end
+
+      def rails_controller_superclasses=(values)
+        @rails_controller_superclasses = RailsContext.parse_controller_superclasses(values)
+      end
+
       private
+
+      def configured_controller_superclasses
+        @rails_controller_superclasses || []
+      end
+
+      def rails_controller_file?
+        path = @rails_file_path
+        !path.nil? && PathMatcher.normalize(path).start_with?(CONTROLLER_PATH_PREFIX)
+      end
 
       def rails_model_class?(node)
         node.is_a?(Prism::ClassNode) && MODEL_SUPERCLASSES.any? { |path| constant_path?(node.superclass, path) }
       end
 
       def rails_controller_class?(node)
-        node.is_a?(Prism::ClassNode) && CONTROLLER_SUPERCLASSES.any? { |path| constant_path?(node.superclass, path) }
+        return false unless node.is_a?(Prism::ClassNode)
+
+        segments = constant_path_segments(node.superclass)
+        return false if segments.nil?
+
+        CONTROLLER_SUPERCLASSES.include?(segments) ||
+          configured_controller_superclasses.include?(segments) ||
+          (rails_controller_file? && segments.last.to_s.end_with?("Controller"))
+      end
+
+      def rails_concern?(node)
+        return false unless node.is_a?(Prism::ModuleNode)
+
+        extract_body_statements(node.body).any? do |stmt|
+          stmt.is_a?(Prism::CallNode) && stmt.receiver.nil? && concern_extend?(stmt)
+        end
+      end
+
+      def rails_controller_concern?(node)
+        rails_controller_file? && rails_concern?(node)
       end
 
       def model_declaration_statements(node)
@@ -80,18 +173,13 @@ module Rbymtnts
         CONCERN_BLOCK_NAMES.include?(call.name) && call.arguments.nil? && call.block.is_a?(Prism::BlockNode)
       end
 
+      def constant_path_segments(node)
+        RailsContext.constant_path_segments(node)
+      end
+
       # Whether the node spells exactly the constant path, written relatively or from the top level (`::`).
       def constant_path?(node, segments)
-        names = [] #: Array[Symbol?]
-        while node.is_a?(Prism::ConstantPathNode)
-          names.unshift(node.name)
-          node = node.parent
-          return names == segments if node.nil?
-        end
-        return false unless node.is_a?(Prism::ConstantReadNode)
-
-        names.unshift(node.name)
-        names == segments
+        constant_path_segments(node) == segments
       end
     end
   end

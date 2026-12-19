@@ -15,7 +15,10 @@ module Rbymtnts
     def initialize(config:, root: Dir.pwd, generator: nil, command_runner: CommandRunner.new, progress: nil, jsonl: nil)
       @config = config
       @root = File.expand_path(root)
-      @generator = generator || Generator.for_mutators(config.generator_mutators)
+      @generator = generator || Generator.for_mutators(
+        config.generator_mutators,
+        rails_controller_superclasses: config.rails_controller_superclasses
+      )
       @command_runner = command_runner
       @progress = progress
       @jsonl = jsonl

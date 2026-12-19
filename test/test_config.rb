@@ -2189,6 +2189,95 @@ class TestConfig < Minitest::Test
     assert_equal "ignored_mutations size (1) must match ignored_count (0)", run_mismatch.message
   end
 
+  def test_loads_and_validates_rails_controller_superclasses
+    Dir.mktmpdir do |dir|
+      default_cfg = Rbymtnts::Config.load(root: dir, list: true)
+      assert_equal [], default_cfg.rails_controller_superclasses
+      assert_predicate default_cfg.rails_controller_superclasses, :frozen?
+
+      File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+        test_command: ruby -e true
+        rails_controller_superclasses:
+          - Api::BaseController
+          - "::Api::BaseController"
+          - CustomWeb::Base
+          - "::ActionController::Metal"
+      YAML
+
+      cfg = Rbymtnts::Config.load(root: dir)
+      assert_equal %w[Api::BaseController CustomWeb::Base ActionController::Metal], cfg.rails_controller_superclasses
+      assert_predicate cfg.rails_controller_superclasses, :frozen?
+      cfg.rails_controller_superclasses.each { |item| assert_predicate item, :frozen? }
+
+      [
+        "rails_controller_superclasses: Api::Base\n",
+        "rails_controller_superclasses: 123\n",
+        "rails_controller_superclasses:\n  - ''\n",
+        "rails_controller_superclasses:\n  - '   '\n",
+        "rails_controller_superclasses:\n  - 42\n"
+      ].each do |bad_yaml|
+        File.write(File.join(dir, ".rbymtnts.yml"), "test_command: ruby -e true\n#{bad_yaml}")
+        err = assert_raises(Rbymtnts::ConfigError, "Expected ConfigError for #{bad_yaml.inspect}") do
+          Rbymtnts::Config.load(root: dir)
+        end
+        assert_equal "rails_controller_superclasses must be an array of non-empty strings", err.message
+      end
+
+      %w[foo Api::base :: ::::Api::Base Api:: self::Base (Api::Base) Api\ ::\ Base BEGIN].each do |bad_const|
+        File.write(
+          File.join(dir, ".rbymtnts.yml"),
+          "test_command: ruby -e true\nrails_controller_superclasses:\n  - #{bad_const.inspect}\n"
+        )
+        err = assert_raises(Rbymtnts::ConfigError, "Expected ConfigError for #{bad_const.inspect}") do
+          Rbymtnts::Config.load(root: dir)
+        end
+        assert_equal "Invalid constant path in rails_controller_superclasses: #{bad_const.inspect}", err.message
+      end
+    end
+
+    direct_cfg = Rbymtnts::Config.new(
+      test_command: "ruby -e true",
+      paths: ["lib/**/*.rb"],
+      exclude: [],
+      jobs: 1,
+      timeout: nil,
+      copy_exclude: [],
+      rails_controller_superclasses: ["::CustomBase", "CustomBase"]
+    )
+    assert_equal ["CustomBase"], direct_cfg.rails_controller_superclasses
+    assert_predicate direct_cfg.rails_controller_superclasses, :frozen?
+
+    invalid_utf8 = (+"A\xFF").force_encoding("UTF-8")
+    [nil, "CustomBase", [nil], [""], ["  "], [invalid_utf8]].each do |bad_arg|
+      err = assert_raises(Rbymtnts::ConfigError) do
+        Rbymtnts::Config.new(
+          test_command: "ruby -e true",
+          paths: ["lib/**/*.rb"],
+          exclude: [],
+          jobs: 1,
+          timeout: nil,
+          copy_exclude: [],
+          rails_controller_superclasses: bad_arg
+        )
+      end
+      assert_equal "rails_controller_superclasses must be an array of non-empty strings", err.message
+    end
+
+    bad_binary = "A\xFF".b
+    err_bin = assert_raises(Rbymtnts::ConfigError) do
+      Rbymtnts::Config.new(
+        test_command: "ruby -e true",
+        paths: ["lib/**/*.rb"],
+        exclude: [],
+        jobs: 1,
+        timeout: nil,
+        copy_exclude: [],
+        rails_controller_superclasses: [bad_binary]
+      )
+    end
+    assert_match(/\AInvalid constant path in rails_controller_superclasses: /, err_bin.message)
+  end
+
   private
 
   def build_mutation(file_path:, mutator:, method_scope:)
