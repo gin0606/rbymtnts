@@ -4,10 +4,9 @@ require "prism"
 
 module Rbymtnts
   module Mutators
-    class RailsCallbackRemoval
+    module RailsCallbackDeclaration
       include RailsDeclarationRemoval
 
-      NAME = "rails_callback_removal"
       # The action callback class methods of AbstractController::Callbacks in Rails 8.1.
       SKIP_ACTION_NAMES = %i[skip_before_action skip_after_action skip_around_action].freeze
       CONTROLLER_NAMES = (%i[
@@ -25,22 +24,18 @@ module Rbymtnts
       ].freeze
       CONCERN_NAMES = (CONTROLLER_NAMES + MODEL_NAMES).freeze
 
-      def name
-        NAME
-      end
+      private
 
       # A concern's included blocks declare on the classes that include it, which are not looked
       # up, so they may hold the callbacks of either models or controllers.
-      def mutate(node)
+      def callback_declaration_target(node)
         if rails_model_class?(node)
-          mutate_rails_declarations(model_declaration_statements(node)) { |call| callback_call?(call, MODEL_NAMES) }
+          [model_declaration_statements(node), MODEL_NAMES]
         else
           names = rails_controller_class?(node) ? CONTROLLER_NAMES : CONCERN_NAMES
-          mutate_rails_declarations(controller_declaration_statements(node)) { |call| callback_call?(call, names) }
+          [controller_declaration_statements(node), names]
         end
       end
-
-      private
 
       # Rails registers nothing without a method name, object or block, and the skip_*_action
       # methods ignore a block, so other shapes are same-name DSLs or no-ops.
@@ -50,6 +45,21 @@ module Rbymtnts
         return true if !call.block.nil? && !SKIP_ACTION_NAMES.include?(call.name)
 
         non_option_arguments?(call)
+      end
+    end
+
+    class RailsCallbackRemoval
+      include RailsCallbackDeclaration
+
+      NAME = "rails_callback_removal"
+
+      def name
+        NAME
+      end
+
+      def mutate(node)
+        statements, names = callback_declaration_target(node)
+        mutate_rails_declarations(statements) { |call| callback_call?(call, names) }
       end
     end
   end

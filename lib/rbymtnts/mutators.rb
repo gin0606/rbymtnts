@@ -45,7 +45,9 @@ module Rbymtnts
       LogicalSideRemoval::NAME => LogicalSideRemoval,
       RangeBoundary::NAME => RangeBoundary,
       RailsArOrder::NAME => RailsArOrder,
-      RailsArQuery::NAME => RailsArQuery
+      RailsArQuery::NAME => RailsArQuery,
+      RailsValidationOption::NAME => RailsValidationOption,
+      RailsCallbackOption::NAME => RailsCallbackOption
     }.freeze
 
     REGISTRY = DEFAULT_REGISTRY.merge(OPTIONAL_REGISTRY).freeze

@@ -550,35 +550,46 @@ module Rbymtnts
       def after_heredoc_opener?: (Prism::CallNode call) -> bool
     end
 
-    class RailsValidationRemoval
+    module RailsValidationDeclaration
       include RailsDeclarationRemoval
 
-      NAME: String
       TARGET_NAMES: Array[Symbol]
-
-      def name: () -> String
-      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
 
       private
 
       def validation_call?: (Prism::CallNode call) -> bool
     end
 
-    class RailsCallbackRemoval
-      include RailsDeclarationRemoval
+    class RailsValidationRemoval
+      include RailsValidationDeclaration
 
       NAME: String
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+    end
+
+    module RailsCallbackDeclaration
+      include RailsDeclarationRemoval
+
       SKIP_ACTION_NAMES: Array[Symbol]
       CONTROLLER_NAMES: Array[Symbol]
       MODEL_NAMES: Array[Symbol]
       CONCERN_NAMES: Array[Symbol]
 
-      def name: () -> String
-      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
-
       private
 
+      def callback_declaration_target: (Prism::Node node) -> [Array[Prism::Node], Array[Symbol]]
       def callback_call?: (Prism::CallNode call, Array[Symbol] names) -> bool
+    end
+
+    class RailsCallbackRemoval
+      include RailsCallbackDeclaration
+
+      NAME: String
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
     end
 
     class RailsScopeRemoval
@@ -1251,6 +1262,119 @@ module Rbymtnts
       ) -> bool
       def mutated_spine_target: (CallContext context, Prism::Location del_loc, String rep_bytes) -> Prism::Node?
       def node_at_spine: (Prism::Node root, Array[spine_step] spine) -> Prism::Node?
+    end
+
+    module RailsOptionMutation : Object, ClassDeclaration
+      include CollectionLiteral
+
+      type assoc_elements = Array[Prism::AssocNode | Prism::AssocSplatNode]
+
+      ON_KEY: String
+      ON_REPLACEMENTS: Hash[String, String]
+
+      private
+
+      def mutate_call_options: (
+        Prism::CallNode call,
+        removable_keys: Array[String],
+        ?key_replacements: Hash[String, String]?,
+        ?replace_on: bool
+      ) -> Array[[Prism::Location, String]]
+                             | (
+        Prism::CallNode call,
+        removable_keys: Array[String],
+        ?key_replacements: Hash[String, String]?,
+        ?replace_on: bool
+      ) { (assoc_elements) -> Array[[Prism::Location, String]] } -> Array[[Prism::Location, String]]
+      def mutate_keyword_options: (
+        Prism::CallNode call,
+        assoc_elements peers,
+        Array[String] removable_keys,
+        Hash[String, String]? key_replacements,
+        bool replace_on
+      ) -> Array[[Prism::Location, String]]
+      def mutate_hash_options: (
+        Prism::HashNode hash_node,
+        Array[String] removable_keys,
+        Hash[String, String]? key_replacements,
+        bool replace_on
+      ) -> Array[[Prism::Location, String]]
+      def mutate_option_list: (
+        Array[Prism::Node] | assoc_elements items,
+        assoc_elements peers,
+        Array[String] removable_keys,
+        Hash[String, String]? key_replacements,
+        bool replace_on
+      ) { (Array[[Prism::Location, String]], Prism::AssocNode, Array[bool], Integer) -> void } -> Array[[Prism::Location, String]]
+      def append_hash_removal: (
+        Array[[Prism::Location, String]] mutations,
+        Prism::HashNode hash_node,
+        assoc_elements elements,
+        Array[bool] shared,
+        Integer index
+      ) -> void
+      def append_option_mutations: (
+        Array[[Prism::Location, String]] mutations,
+        Prism::AssocNode item,
+        assoc_elements peers,
+        Array[String] removable_keys,
+        Hash[String, String]? key_replacements,
+        bool replace_on
+      ) { () -> void } -> void
+      def append_key_replacement: (
+        Array[[Prism::Location, String]] mutations,
+        Prism::AssocNode item,
+        Prism::SymbolNode key,
+        assoc_elements peers,
+        String? target_key
+      ) -> void
+      def append_on_replacement: (
+        Array[[Prism::Location, String]] mutations,
+        String key_name,
+        Prism::Node? value
+      ) -> void
+      def replace_option_key: (Prism::AssocNode item, Prism::SymbolNode key, String target_key) -> [Prism::Location, String]
+      def replace_symbol: (Prism::SymbolNode symbol_node, String target) -> [Prism::Location, String]
+      def has_symbol_key?: (assoc_elements elements, String expected) -> bool
+      def option_removable?: (Prism::Node item) -> bool
+      def defines_method?: (Prism::Node root) -> bool
+    end
+
+    class RailsValidationOption
+      include RailsOptionMutation
+      include RailsValidationDeclaration
+
+      NAME: String
+      VALIDATES_MACROS: Array[Symbol]
+      UNIQUENESS_KEY: String
+      SCOPE_KEY: String
+      CONDITION_KEYS: Array[String]
+      UNIQUENESS_KEYS: Array[String]
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+
+      private
+
+      def mutate_validation_call: (Prism::CallNode call) -> Array[[Prism::Location, String]]
+      def mutate_validator_subhash: (Prism::AssocNode | Prism::AssocSplatNode entry) -> Array[[Prism::Location, String]]
+    end
+
+    class RailsCallbackOption
+      include RailsOptionMutation
+      include RailsCallbackDeclaration
+
+      NAME: String
+      CONTROLLER_REMOVABLE_KEYS: Array[String]
+      MODEL_REMOVABLE_KEYS: Array[String]
+      ACTION_KEY_REPLACEMENTS: Hash[String, String]
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+
+      private
+
+      def mutate_callback_call: (Prism::CallNode call) -> Array[[Prism::Location, String]]
     end
   end
 

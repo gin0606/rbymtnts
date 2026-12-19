@@ -2139,6 +2139,149 @@ class TestCLI < Minitest::Test
     end
   end
 
+  def test_enabled_mutators_lists_and_runs_rails_validation_option_and_rails_callback_option
+    Dir.mktmpdir do |dir|
+      write_file(dir, "support/rails_standin.rb", <<~RUBY)
+        class ApplicationRecord
+          def self.validations
+            @validations ||= []
+          end
+
+          def self.callbacks
+            @callbacks ||= []
+          end
+
+          def self.validates(*attrs, **opts)
+            validations << [attrs, opts]
+          end
+
+          def self.before_validation(*names, **opts)
+            callbacks << [names, opts]
+          end
+        end
+
+        module Api
+          class BaseController
+            def self.before_actions
+              @before_actions ||= []
+            end
+
+            def self.before_action(*names, **opts)
+              before_actions << [names, opts]
+            end
+          end
+        end
+      RUBY
+
+      write_file(dir, "app/models/membership.rb", <<~RUBY)
+        require_relative "../../support/rails_standin"
+
+        class Membership < ApplicationRecord
+          validates :nickname, presence: true, if: :legacy? # rbymtnts:disable rails_validation_option -- legacy path
+          validates :user_id, uniqueness: { scope: :team_id }, on: :create
+          before_validation :assign_token, on: :create, unless: :imported?
+        end
+      RUBY
+
+      write_file(dir, "app/controllers/api/memberships_controller.rb", <<~RUBY)
+        require_relative "../../../support/rails_standin"
+
+        class Api::MembershipsController < Api::BaseController
+          before_action :audit_ping, only: :index # rbymtnts:disable rails_callback_option -- audit probe
+          before_action :require_owner!, only: [:create, :destroy], if: :write_protected?
+        end
+      RUBY
+
+      write_file(dir, "check_declarations.rb", <<~RUBY)
+        require_relative "app/models/membership"
+        require_relative "app/controllers/api/memberships_controller"
+
+        v_attrs, v_opts = Membership.validations.fetch(1)
+        abort unless v_attrs == [:user_id]
+        abort unless v_opts == {uniqueness: {scope: :team_id}, on: :create}
+
+        cb_names, cb_opts = Membership.callbacks.fetch(0)
+        abort unless cb_names == [:assign_token]
+        abort unless cb_opts == {on: :create, unless: :imported?}
+
+        act_names, act_opts = Api::MembershipsController.before_actions.fetch(1)
+        abort unless act_names == [:require_owner!]
+        abort unless act_opts == {only: [:create, :destroy], if: :write_protected?}
+      RUBY
+
+      default_out = StringIO.new
+      default_err = StringIO.new
+      assert_equal 0, Rbymtnts::CLI.run(["--list"], stdout: default_out, stderr: default_err, root: dir)
+      refute_includes default_out.string, "[rails_validation_option]"
+      refute_includes default_out.string, "[rails_callback_option]"
+
+      disabled_defaults = Rbymtnts::Mutators::DEFAULT_NAMES.map { |name| "  - #{name}\n" }.join
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        test_command: #{RbConfig.ruby} --disable-gems check_declarations.rb
+        paths:
+          - app/**/*.rb
+        enabled_mutators:
+          - rails_validation_option
+          - rails_callback_option
+        disabled_mutators:
+        #{disabled_defaults.chomp}
+      YAML
+
+      list_out = StringIO.new
+      list_err = StringIO.new
+      assert_equal 0, Rbymtnts::CLI.run(["--list", "--format", "json", "--show-ignored"], stdout: list_out, stderr: list_err, root: dir)
+      assert_equal "", list_err.string
+      parsed_list = JSON.parse(list_out.string)
+      assert_equal 9, parsed_list["total"]
+      assert_equal(
+        [
+          ["inline_directive", "rails_callback_option", ", only: :index", ""],
+          ["inline_directive", "rails_callback_option", "only:", "except:"],
+          ["inline_directive", "rails_validation_option", ", if: :legacy?", ""]
+        ],
+        parsed_list.fetch("ignored_mutations")
+          .select { |m| m["ignore_source"] == "inline_directive" }
+          .map { |m| [m["ignore_source"], m["mutator"], m["original"], m["replacement"]] }
+      )
+      assert_equal(
+        [
+          ["app/controllers/api/memberships_controller.rb", "rails_callback_option", "only: [:create, :destroy], ", ""],
+          ["app/controllers/api/memberships_controller.rb", "rails_callback_option", "only:", "except:"],
+          ["app/controllers/api/memberships_controller.rb", "rails_callback_option", ", if: :write_protected?", ""],
+          ["app/models/membership.rb", "rails_validation_option", ", on: :create", ""],
+          ["app/models/membership.rb", "rails_validation_option", ":create", ":update"],
+          ["app/models/membership.rb", "rails_validation_option", "{ scope: :team_id }", "{}"],
+          ["app/models/membership.rb", "rails_callback_option", "on: :create, ", ""],
+          ["app/models/membership.rb", "rails_callback_option", ":create", ":update"],
+          ["app/models/membership.rb", "rails_callback_option", ", unless: :imported?", ""]
+        ],
+        parsed_list.fetch("mutations").map { |m| [m["file_path"], m["mutator"], m["original"], m["replacement"]] }
+      )
+
+      run_out = StringIO.new
+      run_err = StringIO.new
+      assert_equal 0, Rbymtnts::CLI.run(["--format", "json"], stdout: run_out, stderr: run_err, root: dir), run_err.string
+      summary = JSON.parse(run_out.string).fetch("summary")
+      assert_equal 9, summary["total"]
+      assert_equal 9, summary["killed"]
+      assert_equal 0, summary["survived"]
+      assert_equal 100.0, summary["score"]
+
+      write_file(dir, "check_declarations.rb", <<~RUBY)
+        require_relative "app/models/membership"
+        require_relative "app/controllers/api/memberships_controller"
+
+        abort if Membership.validations.empty?
+        abort if Api::MembershipsController.before_actions.empty?
+      RUBY
+      surv_out = StringIO.new
+      surv_err = StringIO.new
+      assert_equal 1, Rbymtnts::CLI.run([], stdout: surv_out, stderr: surv_err, root: dir)
+      assert_includes surv_out.string, "SURVIVED [rails_validation_option] app/models/membership.rb:5"
+      assert_includes surv_out.string, "SURVIVED [rails_callback_option] app/controllers/api/memberships_controller.rb:5"
+    end
+  end
+
   private
 
   def at_jsonl_write(method, action, &block)

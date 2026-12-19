@@ -3963,7 +3963,7 @@ class TestMutators < Minitest::Test
 
   def test_visibility_removal_is_optional_and_selectable
     refute_includes Rbymtnts::Generator.default_mutators.map(&:name), "visibility_removal"
-    assert_equal %w[alias_swap cardinality_swap visibility_removal rails_persistence argument_removal argument_swap symbol_literal rails_association_dependent rails_normalizes_removal logical_side_removal range_boundary rails_ar_order rails_ar_query], Rbymtnts::Mutators::OPTIONAL_NAMES
+    assert_equal %w[alias_swap cardinality_swap visibility_removal rails_persistence argument_removal argument_swap symbol_literal rails_association_dependent rails_normalizes_removal logical_side_removal range_boundary rails_ar_order rails_ar_query rails_validation_option rails_callback_option], Rbymtnts::Mutators::OPTIONAL_NAMES
     assert_equal %w[visibility_removal], Rbymtnts::Mutators.build(%w[visibility_removal]).map(&:name)
 
     source = "class Account\n  private\n  def pin; end\nend\n"
@@ -12006,6 +12006,909 @@ class TestMutators < Minitest::Test
         $VERBOSE = prev_verbose
       end
     end
+  end
+
+  def test_rails_validation_option_and_rails_callback_option_are_optional_and_selectable
+    default_names = Rbymtnts::Generator.default_mutators.map(&:name)
+    refute_includes default_names, "rails_validation_option"
+    refute_includes default_names, "rails_callback_option"
+    assert_equal(
+      %w[rails_validation_option rails_callback_option],
+      Rbymtnts::Mutators.build(%w[rails_validation_option rails_callback_option]).map(&:name)
+    )
+
+    source = <<~RUBY
+      class Follow < ApplicationRecord
+        validates :account_id, uniqueness: { scope: :target_account_id }, if: :active?
+        before_validation :set_uri, on: :create
+      end
+    RUBY
+
+    default_hit = Rbymtnts::Generator.new.generate("app/models/follow.rb", source).map(&:mutator)
+    refute_includes default_hit, "rails_validation_option"
+    refute_includes default_hit, "rails_callback_option"
+
+    selected = Rbymtnts::Generator.for_mutators(%w[rails_validation_option rails_callback_option])
+      .generate("app/models/follow.rb", source)
+    assert_equal(
+      [
+        ["rails_validation_option", ", if: :active?", ""],
+        ["rails_validation_option", "{ scope: :target_account_id }", "{}"],
+        ["rails_callback_option", ", on: :create", ""],
+        ["rails_callback_option", ":create", ":update"]
+      ],
+      selected.map { |m| [m.mutator, m.original, m.replacement] }
+    )
+    selected.each { |m| assert_nil m.method_scope }
+
+    combined = Rbymtnts::Generator.for_mutators(
+      Rbymtnts::Mutators::DEFAULT_NAMES + %w[rails_validation_option rails_callback_option]
+    ).generate("app/models/follow.rb", source)
+    emptied = combined.select { |m| m.replacement == "{}" }
+    assert_equal 1, emptied.size
+  end
+
+  def test_rails_validation_option_mutates_conditions_contexts_and_uniqueness_scope_preserving_syntax
+    source = <<~RUBY
+      class Account < ApplicationRecord
+        validates :website, presence: true, if: :website?
+        validates! :token, presence: true, unless: :guest?, on: :create
+        validate :check_quota, if: -> { active? }, on: :update
+        validate if: :strict_mode? do
+          errors.add(:base, :invalid)
+        end
+        validate(on: :create) { errors.add(:base, :invalid) }
+        validate on: :update, &:verify_state
+        validates_with CustomValidator, if: :enabled?
+        validates_each :tags, unless: :skip_tags? do |record, attr, val|
+          record.errors.add(attr) if val.nil?
+        end
+        validates_associated :profile, on: :create
+        validates_absence_of :legacy_id, if: :modern?
+        validates_acceptance_of :terms, on: :create
+        validates_comparison_of :end_at, greater_than: :start_at, unless: :open_ended?
+        validates_confirmation_of :password, if: :password_required?
+        validates_exclusion_of :subdomain, in: %w[admin], on: :update
+        validates_format_of :code, with: /\\A[a-z]+\\z/, if: :code?
+        validates_inclusion_of :role, in: %w[member owner], unless: :system?
+        validates_length_of :bio, maximum: 500, if: :bio?
+        validates_size_of :handle, minimum: 2, unless: :anonymous?
+        validates_numericality_of :quota, only_integer: true, on: :create
+        validates_presence_of :email, if: :human?
+        validates_uniqueness_of :slug, scope: :organization_id, if: :published?
+
+        validates :account_id, uniqueness: { scope: :target_account_id }
+        validates :handle_lc, uniqueness: { scope: [:domain, :tenant_id], case_sensitive: false }
+        validates :external_id, uniqueness: { case_sensitive: false, scope: :provider_id }
+        validates :scoped_parens, uniqueness: ({ scope: :group_id })
+        validates! :strict_email, uniqueness: { scope: :org_id, if: :verify_uniq?, unless: :imported?, on: :create }
+        validates :password, length: { minimum: 8, if: :enforce_len?, on: :update }
+        validates :published_slug, presence: true, on: :publish
+        validates :multi_ctx, presence: true, on: [:create, :update]
+
+        validates :delim_sym, presence: true, "if": :check_a?, 'unless': :check_b?, :on => %s(create)
+        validates :quoted_on, presence: true, on: :"update"
+        validates :paren_on, presence: true, on: (:create)
+        validates :tight_percent, presence: true, on:%s(update)
+        validates_each :tight_do, on: :"create"do |r, a, _v|
+          r.errors.add(a)
+        end
+        validates :braced_opts, { presence: true, if: :braced?, on: :create }
+        validates :braced_uniq, { uniqueness: { scope: :braced_org_id } }
+        validate({ unless: :skip_braced? }) { errors.add(:base) }
+
+        on = :create
+        scope = :workspace_id
+        validates(:punned_attr, presence: true, on:, uniqueness: { scope: })
+        _ = [on, scope]
+
+        validates :unparen_multiline,
+          presence: true,
+          if: :multiline_if? # keep trailing comment
+        validates(
+          :paren_trailing_comma,
+          uniqueness: {
+            scope: :blog_id, # inner comment
+          },
+          on: :create, # outer comment
+        )
+        validates(
+          :multi_elem_trailing_comma,
+          uniqueness: {
+            case_sensitive: false,
+            scope: :tenant_id,
+          },
+        )
+        validates :splat_mix, presence: true, **EXTRA_RULES, if: :splat_cond?
+      rescue NameError
+        validates :rescued_attr, presence: true, if: :rescued?
+      ensure
+        validates :ensured_attr, presence: true, unless: :ensured?
+      end
+
+      class EnsureBoundaryModel < ApplicationRecord
+        validates :tight_ensure, presence: true, on: :"create"ensure
+        nil
+      end
+
+      class LegacyRecord < ::ActiveRecord::Base
+        validates :legacy_code, uniqueness: { scope: :legacy_group_id }, on: :update
+      end
+
+      module Sluggable
+        extend ActiveSupport::Concern
+
+        included do
+          validates :concern_slug, uniqueness: { scope: :parent_id }, if: :sluggable?
+        end
+      end
+
+      module BracedSluggable
+        extend ::ActiveSupport::Concern
+        included { validates_presence_of :braced_slug, unless: :draft? }
+      end
+    RUBY
+
+    mutations = Rbymtnts::Generator.for_mutators(%w[rails_validation_option]).generate("app/models/account.rb", source)
+    expected = [
+      ["validates :website, presence: true, if: :website?", "validates :website, presence: true"],
+
+      ["validates! :token, presence: true, unless: :guest?, on: :create", "validates! :token, presence: true, on: :create"],
+      ["validates! :token, presence: true, unless: :guest?, on: :create", "validates! :token, presence: true, unless: :guest?"],
+      ["validates! :token, presence: true, unless: :guest?, on: :create", "validates! :token, presence: true, unless: :guest?, on: :update"],
+
+      ["validate :check_quota, if: -> { active? }, on: :update", "validate :check_quota, on: :update"],
+      ["validate :check_quota, if: -> { active? }, on: :update", "validate :check_quota, if: -> { active? }"],
+      ["validate :check_quota, if: -> { active? }, on: :update", "validate :check_quota, if: -> { active? }, on: :create"],
+
+      ["validate if: :strict_mode? do", "validate() do"],
+
+      ["validate(on: :create) { errors.add(:base, :invalid) }", "validate() { errors.add(:base, :invalid) }"],
+      ["validate(on: :create) { errors.add(:base, :invalid) }", "validate(on: :update) { errors.add(:base, :invalid) }"],
+
+      ["validate on: :update, &:verify_state", "validate(&:verify_state)"],
+      ["validate on: :update, &:verify_state", "validate on: :create, &:verify_state"],
+
+      ["validates_with CustomValidator, if: :enabled?", "validates_with CustomValidator"],
+      ["validates_each :tags, unless: :skip_tags? do |record, attr, val|", "validates_each :tags do |record, attr, val|"],
+
+      ["validates_associated :profile, on: :create", "validates_associated :profile"],
+      ["validates_associated :profile, on: :create", "validates_associated :profile, on: :update"],
+
+      ["validates_absence_of :legacy_id, if: :modern?", "validates_absence_of :legacy_id"],
+
+      ["validates_acceptance_of :terms, on: :create", "validates_acceptance_of :terms"],
+      ["validates_acceptance_of :terms, on: :create", "validates_acceptance_of :terms, on: :update"],
+
+      ["validates_comparison_of :end_at, greater_than: :start_at, unless: :open_ended?", "validates_comparison_of :end_at, greater_than: :start_at"],
+      ["validates_confirmation_of :password, if: :password_required?", "validates_confirmation_of :password"],
+
+      ["validates_exclusion_of :subdomain, in: %w[admin], on: :update", "validates_exclusion_of :subdomain, in: %w[admin]"],
+      ["validates_exclusion_of :subdomain, in: %w[admin], on: :update", "validates_exclusion_of :subdomain, in: %w[admin], on: :create"],
+
+      ['validates_format_of :code, with: /\A[a-z]+\z/, if: :code?', 'validates_format_of :code, with: /\A[a-z]+\z/'],
+      ["validates_inclusion_of :role, in: %w[member owner], unless: :system?", "validates_inclusion_of :role, in: %w[member owner]"],
+      ["validates_length_of :bio, maximum: 500, if: :bio?", "validates_length_of :bio, maximum: 500"],
+      ["validates_size_of :handle, minimum: 2, unless: :anonymous?", "validates_size_of :handle, minimum: 2"],
+
+      ["validates_numericality_of :quota, only_integer: true, on: :create", "validates_numericality_of :quota, only_integer: true"],
+      ["validates_numericality_of :quota, only_integer: true, on: :create", "validates_numericality_of :quota, only_integer: true, on: :update"],
+
+      ["validates_presence_of :email, if: :human?", "validates_presence_of :email"],
+
+      ["validates_uniqueness_of :slug, scope: :organization_id, if: :published?", "validates_uniqueness_of :slug, if: :published?"],
+      ["validates_uniqueness_of :slug, scope: :organization_id, if: :published?", "validates_uniqueness_of :slug, scope: :organization_id"],
+
+      ["validates :account_id, uniqueness: { scope: :target_account_id }", "validates :account_id, uniqueness: {}"],
+      ["validates :handle_lc, uniqueness: { scope: [:domain, :tenant_id], case_sensitive: false }", "validates :handle_lc, uniqueness: { case_sensitive: false }"],
+      ["validates :external_id, uniqueness: { case_sensitive: false, scope: :provider_id }", "validates :external_id, uniqueness: { case_sensitive: false }"],
+      ["validates :scoped_parens, uniqueness: ({ scope: :group_id })", "validates :scoped_parens, uniqueness: ({})"],
+
+      ["validates! :strict_email, uniqueness: { scope: :org_id, if: :verify_uniq?, unless: :imported?, on: :create }", "validates! :strict_email, uniqueness: { if: :verify_uniq?, unless: :imported?, on: :create }"],
+      ["validates! :strict_email, uniqueness: { scope: :org_id, if: :verify_uniq?, unless: :imported?, on: :create }", "validates! :strict_email, uniqueness: { scope: :org_id, unless: :imported?, on: :create }"],
+      ["validates! :strict_email, uniqueness: { scope: :org_id, if: :verify_uniq?, unless: :imported?, on: :create }", "validates! :strict_email, uniqueness: { scope: :org_id, if: :verify_uniq?, on: :create }"],
+      ["validates! :strict_email, uniqueness: { scope: :org_id, if: :verify_uniq?, unless: :imported?, on: :create }", "validates! :strict_email, uniqueness: { scope: :org_id, if: :verify_uniq?, unless: :imported? }"],
+      ["validates! :strict_email, uniqueness: { scope: :org_id, if: :verify_uniq?, unless: :imported?, on: :create }", "validates! :strict_email, uniqueness: { scope: :org_id, if: :verify_uniq?, unless: :imported?, on: :update }"],
+
+      ["validates :password, length: { minimum: 8, if: :enforce_len?, on: :update }", "validates :password, length: { minimum: 8, on: :update }"],
+      ["validates :password, length: { minimum: 8, if: :enforce_len?, on: :update }", "validates :password, length: { minimum: 8, if: :enforce_len? }"],
+      ["validates :password, length: { minimum: 8, if: :enforce_len?, on: :update }", "validates :password, length: { minimum: 8, if: :enforce_len?, on: :create }"],
+
+      ["validates :published_slug, presence: true, on: :publish", "validates :published_slug, presence: true"],
+      ["validates :multi_ctx, presence: true, on: [:create, :update]", "validates :multi_ctx, presence: true"],
+
+      ["validates :delim_sym, presence: true, \"if\": :check_a?, 'unless': :check_b?, :on => %s(create)", "validates :delim_sym, presence: true, 'unless': :check_b?, :on => %s(create)"],
+      ["validates :delim_sym, presence: true, \"if\": :check_a?, 'unless': :check_b?, :on => %s(create)", "validates :delim_sym, presence: true, \"if\": :check_a?, :on => %s(create)"],
+      ["validates :delim_sym, presence: true, \"if\": :check_a?, 'unless': :check_b?, :on => %s(create)", "validates :delim_sym, presence: true, \"if\": :check_a?, 'unless': :check_b?"],
+      ["validates :delim_sym, presence: true, \"if\": :check_a?, 'unless': :check_b?, :on => %s(create)", "validates :delim_sym, presence: true, \"if\": :check_a?, 'unless': :check_b?, :on => %s(update)"],
+
+      ['validates :quoted_on, presence: true, on: :"update"', "validates :quoted_on, presence: true"],
+      ['validates :quoted_on, presence: true, on: :"update"', 'validates :quoted_on, presence: true, on: :"create"'],
+
+      ["validates :paren_on, presence: true, on: (:create)", "validates :paren_on, presence: true"],
+      ["validates :paren_on, presence: true, on: (:create)", "validates :paren_on, presence: true, on: (:update)"],
+
+      ["validates :tight_percent, presence: true, on:%s(update)", "validates :tight_percent, presence: true"],
+      ["validates :tight_percent, presence: true, on:%s(update)", "validates :tight_percent, presence: true, on:%s(create)"],
+
+      ['validates_each :tight_do, on: :"create"do |r, a, _v|', "validates_each :tight_do do |r, a, _v|"],
+      ['validates_each :tight_do, on: :"create"do |r, a, _v|', 'validates_each :tight_do, on: :"update"do |r, a, _v|'],
+
+      ["validates :braced_opts, { presence: true, if: :braced?, on: :create }", "validates :braced_opts, { presence: true, on: :create }"],
+      ["validates :braced_opts, { presence: true, if: :braced?, on: :create }", "validates :braced_opts, { presence: true, if: :braced? }"],
+      ["validates :braced_opts, { presence: true, if: :braced?, on: :create }", "validates :braced_opts, { presence: true, if: :braced?, on: :update }"],
+
+      ["validates :braced_uniq, { uniqueness: { scope: :braced_org_id } }", "validates :braced_uniq, { uniqueness: {} }"],
+
+      ["validate({ unless: :skip_braced? }) { errors.add(:base) }", "validate({}) { errors.add(:base) }"],
+
+      ["validates(:punned_attr, presence: true, on:, uniqueness: { scope: })", "validates(:punned_attr, presence: true, uniqueness: { scope: })"],
+      ["validates(:punned_attr, presence: true, on:, uniqueness: { scope: })", "validates(:punned_attr, presence: true, on:, uniqueness: {})"],
+
+      ["    presence: true,\n    if: :multiline_if? # keep trailing comment\n", "    presence: true\n     # keep trailing comment\n"],
+
+      ["    },\n    on: :create, # outer comment\n", "    },\n     # outer comment\n"],
+      ["    on: :create, # outer comment\n", "    on: :update, # outer comment\n"],
+      ["    uniqueness: {\n      scope: :blog_id, # inner comment\n    },\n", "    uniqueness: {\n       # inner comment\n    },\n"],
+
+      ["      case_sensitive: false,\n      scope: :tenant_id,\n", "      case_sensitive: false,\n      \n"],
+
+      ["validates :splat_mix, presence: true, **EXTRA_RULES, if: :splat_cond?", "validates :splat_mix, presence: true, **EXTRA_RULES"],
+      ["validates :rescued_attr, presence: true, if: :rescued?", "validates :rescued_attr, presence: true"],
+      ["validates :ensured_attr, presence: true, unless: :ensured?", "validates :ensured_attr, presence: true"],
+
+      ['validates :tight_ensure, presence: true, on: :"create"ensure', "validates :tight_ensure, presence: true ensure"],
+      ['validates :tight_ensure, presence: true, on: :"create"ensure', 'validates :tight_ensure, presence: true, on: :"update"ensure'],
+
+      ["validates :legacy_code, uniqueness: { scope: :legacy_group_id }, on: :update", "validates :legacy_code, uniqueness: { scope: :legacy_group_id }"],
+      ["validates :legacy_code, uniqueness: { scope: :legacy_group_id }, on: :update", "validates :legacy_code, uniqueness: { scope: :legacy_group_id }, on: :create"],
+      ["validates :legacy_code, uniqueness: { scope: :legacy_group_id }, on: :update", "validates :legacy_code, uniqueness: {}, on: :update"],
+
+      ["validates :concern_slug, uniqueness: { scope: :parent_id }, if: :sluggable?", "validates :concern_slug, uniqueness: { scope: :parent_id }"],
+      ["validates :concern_slug, uniqueness: { scope: :parent_id }, if: :sluggable?", "validates :concern_slug, uniqueness: {}, if: :sluggable?"],
+
+      ["validates_presence_of :braced_slug, unless: :draft?", "validates_presence_of :braced_slug"]
+    ]
+
+    assert_equal expected.map { |from, to| replace_once(source, from, to) }, mutations.map { |m| m.apply(source) }
+    mutations.each do |mutation|
+      assert_equal "rails_validation_option", mutation.mutator
+      assert_nil mutation.method_scope
+      mutated = mutation.apply(source)
+      assert Prism.parse(mutated, version: Rbymtnts::Generator::PRISM_VERSION).success?, mutated
+      assert RubyVM::InstructionSequence.compile(mutated)
+    end
+  end
+
+  def test_rails_validation_option_skips_boolean_numeric_non_models_locals_defs_and_heredoc_overlaps
+    source = <<~RUBY
+      class Account < ApplicationRecord
+        validates :control, presence: true, if: :control?
+
+        validates :bool_and_num,
+          presence: true,
+          allow_nil: true,
+          allow_blank: false,
+          strict: true,
+          length: { minimum: 5, maximum: 20, allow_nil: true },
+          numericality: { greater_than: 0, only_integer: true },
+          uniqueness: { case_sensitive: false }
+
+        validates :non_uniqueness_scope, custom_validator: { scope: :tenant_id }
+        validates_with ScopedValidator, scope: :tenant_id, config: { if: :inner_config?, on: :create }
+        validates :if_create_sym, presence: true, if: :create, unless: :update
+        validates :quoted_custom_ctx, presence: true, on: :"publish"
+        validates_presence_of :plain_attr_without_options
+        validates(*PLAIN_ATTRS)
+        validate { errors.add(:base, :plain_block) }
+
+        validates :nil_noops, presence: true, if: nil, unless: (nil), on: nil, uniqueness: { scope: nil }
+        validates :string_keys, presence: true, "if" => :a?, "on" => :create, uniqueness: { "scope" => :org_id }
+        validates :interp_keys, presence: true, :"i\#{SUFFIX}" => :a?, :"uniquen\#{SUFFIX}" => { scope: :org_id }
+        validates :splat_only, **VALIDATION_OPTS
+        validates :uniqueness_bool, uniqueness: true
+        validates :uniqueness_splat_subhash, uniqueness: { **UNIQ_OPTS }
+
+        validates
+        validates()
+        validates if: :no_attr?
+        validates({ if: :no_attr? })
+        validate if: :no_method_or_block?
+        validate({ if: :no_method_or_block? })
+        validates_each { |r, a, v| }
+        validates_presence_of
+        self.validates :with_self, presence: true, if: :a?
+        Account.validates :with_const, presence: true, if: :a?
+        assigned = validates :assigned_attr, presence: true, if: :a?
+        validates :conditional_decl, presence: true, if: :a? if Rails.env.production?
+
+        validates :captures_local, presence: true, if: (local_pred = -> { true })
+        validates :reuses_local, presence: true, if: local_pred
+        validates :scope_local, uniqueness: { scope: (scope_col = :org_id) }
+        validates :scope_local_multi, uniqueness: { scope: (scope_col2 = :org_id), case_sensitive: false }
+        validates :reuses_scope_local, uniqueness: { scope: scope_col }
+        validates :defines_helper, presence: true, if: def inline_pred? = true
+        validates :defines_lambda_helper, presence: true, if: -> { def lazy_pred? = true }
+        validates :scope_defines_helper, uniqueness: { scope: def inline_scope = :org_id }
+        validates :scope_defines_multi, uniqueness: { scope: def inline_scope2 = :org_id, case_sensitive: false }
+
+        validates :heredoc_in_if, presence: true, if: -> { <<~SQL.present? }
+          SELECT 1
+        SQL
+        note(<<~DOC); validates :across_gap,
+          gap body
+        DOC
+          if: :after_gap? do
+          end
+        note(<<~DOC); validates :across_on_pair, presence: true, on:
+          pair body
+        DOC
+          :create
+        note(<<~DOC); validates :across_subhash, uniqueness: { scope: :org_id\\
+          , subhash gap
+        DOC
+          , case_sensitive: false }
+        note(<<~DOC); validates :across_symbol, presence: true, on: :"cre\\
+          sym body
+        DOC
+      ate"
+
+        with_options if: :in_with_options? do
+          validates :nested_opt, presence: true, if: :inner?
+        end
+
+        def instance_method
+          validates :in_method, presence: true, if: :a?
+        end
+
+        class << self
+          validates :in_singleton, presence: true, if: :a?
+        end
+
+        class PlainInner
+          validates :in_plain_inner, presence: true, if: :a?
+        end
+      end
+
+      class PostsController < ApplicationController
+        validates :in_controller, presence: true, if: :a?
+      end
+
+      class AccountSerializer < ActiveModel::Serializer
+        validates :in_serializer, presence: true, if: :a?
+      end
+
+      class SignupForm
+        include ActiveModel::Model
+        validates :in_active_model, presence: true, if: :a?
+      end
+
+      class SubAccount < Account
+        validates :in_subclass, presence: true, if: :a?
+      end
+
+      class CustomBase < BaseRecord
+        validates :in_custom_base, presence: true, if: :a?
+      end
+
+      module Validatable
+        extend ActiveSupport::Concern
+        validates :in_module_body, presence: true, if: :a?
+
+        class_methods do
+          validates :in_class_methods, presence: true, if: :a?
+        end
+
+        included(base) do
+          validates :in_included_with_arg, presence: true, if: :a?
+        end
+
+        included do
+          validates :unshared_num_param, presence: true, if: _1.nil?
+          validates :unshared_hash_param, uniqueness: { scope: _1, case_sensitive: false }
+          validates :unshared_single_hash_param, uniqueness: { scope: _1 }
+        end
+
+        included do
+          validates :shared_num_param, presence: _1, if: _1.nil?
+          validates :shared_hash_param, uniqueness: { scope: _1, message: _1 }
+        end
+      end
+
+      module PlainModule
+        included do
+          validates :in_plain_module, presence: true, if: :a?
+        end
+      end
+
+      validates :at_top_level, presence: true, if: :a?
+    RUBY
+
+    generator = Rbymtnts::Generator.for_mutators(%w[rails_validation_option])
+    mutations = generator.generate("app/models/account.rb", source)
+    assert_equal(
+      [
+        [2, ", if: :control?", ""],
+        [15, "if: :create, ", ""],
+        [15, ", unless: :update", ""],
+        [16, ', on: :"publish"', ""],
+        [42, ", if: local_pred", ""],
+        [45, "{ scope: scope_col }", "{}"],
+        [62, ":create", ":update"],
+        [129, ", if: _1.nil?", ""],
+        [130, "scope: _1, ", ""]
+      ],
+      mutations.map { |m| [m.start_line, m.original, m.replacement] }
+    )
+    mutations.each do |mutation|
+      assert Prism.parse(mutation.apply(source), version: Rbymtnts::Generator::PRISM_VERSION).success?
+    end
+
+    crlf_source = [
+      "\xEF\xBB\xBFclass Account口座 < ApplicationRecord",
+      "  validates :名前, uniqueness: { scope: :組織_id }, on: :create # 一意",
+      "end"
+    ].map { |line| "#{line}\r\n" }.join.b
+    crlf_mutations = generator.generate("app/models/crlf.rb", crlf_source)
+    assert_equal(
+      [
+        replace_once(crlf_source, ", on: :create #".b, " #".b),
+        replace_once(crlf_source, "on: :create #".b, "on: :update #".b),
+        replace_once(crlf_source, "{ scope: :組織_id }".b, "{}".b)
+      ],
+      crlf_mutations.map { |m| m.apply(crlf_source) }
+    )
+
+    euc_source = <<~RUBY.encode("EUC-JP")
+      # encoding: euc-jp
+      module Checkable検証
+        extend ActiveSupport::Concern
+        included do
+          validates :表示名, presence: true, if: :有効? # 条件
+        end
+      end
+    RUBY
+    euc_mutations = []
+    assert_silent { euc_mutations = generator.generate("app/models/concerns/euc.rb", euc_source) }
+    assert_equal(
+      [replace_once(euc_source.b, ", if: :有効? #".encode("EUC-JP").b, " #".encode("EUC-JP").b)],
+      euc_mutations.map { |m| m.apply(euc_source.b) }
+    )
+  end
+
+  def test_rails_callback_option_mutates_controller_model_and_concern_options_including_custom_controllers
+    controller_source = <<~RUBY
+      class Api::V1::FiltersController < Api::BaseController
+        before_action :authenticate!, only: :index
+        after_action :track_view, except: [:create, :update], if: :html?
+        around_action :measure_time, only: %i[show edit], unless: :internal?
+        prepend_before_action :check_ip, except: :health
+        prepend_after_action :flush_headers, if: :streaming?
+        prepend_around_action :with_locale, only: [:index]
+        append_before_action :load_context, unless: :skip_context?
+        append_after_action :audit_log, only: :destroy
+        append_around_action :wrap_tx, except: :index
+        skip_before_action :verify_authenticity_token, only: :webhook, raise: false
+        skip_after_action :set_cache, except: [:show]
+        skip_around_action :with_timezone, if: :utc_only?
+
+        before_action only: :show do
+          authorize_show!
+        end
+        before_action(except: :index) { authorize_non_index! }
+        before_action only: :edit, &:authorize_edit!
+
+        before_action :delim_keys, "only": :show, "if": :json?
+        after_action :rocket_keys, :except => %i[index show]
+        around_action :percent_key, %s(only) => :update
+        before_action :both_present, only: [:index, :show], except: :show
+        before_action :splat_and_only, **EXTRA_ACTION_OPTS, only: :show
+        before_action :plain_without_options
+        before_action { plain_block_callback! }
+        before_action :braced_opts, { only: :index, if: :braced? }
+        before_action({ except: :destroy }) { check_braced! }
+
+        only = :index
+        except = [:new, :create]
+        before_action(:punned_action, only:)
+        before_action :tight_punned, except:do
+          check_tight!
+        end
+        _ = [only, except]
+
+        before_action :unparen_multiline,
+          only: [:show, :update],
+          if: :multiline_guard? # keep comment
+        before_action(
+          :paren_trailing_comma,
+          only: [:create, :destroy], # keep trailing
+        )
+      end
+
+      class StandardController < ApplicationController
+        before_action :require_login, only: :show
+      end
+
+      class BaseActionController < ActionController::Base
+        after_action :record_metric, except: :index
+      end
+
+      class ApiBaseController < ActionController::API
+        before_action :check_token, unless: :public_endpoint?
+      end
+    RUBY
+
+    generator = Rbymtnts::Generator.for_mutators(%w[rails_callback_option])
+    ctrl_mutations = generator.generate("app/controllers/api/v1/filters_controller.rb", controller_source)
+    expected_ctrl = [
+      ["before_action :authenticate!, only: :index", "before_action :authenticate!"],
+      ["before_action :authenticate!, only: :index", "before_action :authenticate!, except: :index"],
+
+      ["after_action :track_view, except: [:create, :update], if: :html?", "after_action :track_view, if: :html?"],
+      ["after_action :track_view, except: [:create, :update], if: :html?", "after_action :track_view, only: [:create, :update], if: :html?"],
+      ["after_action :track_view, except: [:create, :update], if: :html?", "after_action :track_view, except: [:create, :update]"],
+
+      ["around_action :measure_time, only: %i[show edit], unless: :internal?", "around_action :measure_time, unless: :internal?"],
+      ["around_action :measure_time, only: %i[show edit], unless: :internal?", "around_action :measure_time, except: %i[show edit], unless: :internal?"],
+      ["around_action :measure_time, only: %i[show edit], unless: :internal?", "around_action :measure_time, only: %i[show edit]"],
+
+      ["prepend_before_action :check_ip, except: :health", "prepend_before_action :check_ip"],
+      ["prepend_before_action :check_ip, except: :health", "prepend_before_action :check_ip, only: :health"],
+
+      ["prepend_after_action :flush_headers, if: :streaming?", "prepend_after_action :flush_headers"],
+
+      ["prepend_around_action :with_locale, only: [:index]", "prepend_around_action :with_locale"],
+      ["prepend_around_action :with_locale, only: [:index]", "prepend_around_action :with_locale, except: [:index]"],
+
+      ["append_before_action :load_context, unless: :skip_context?", "append_before_action :load_context"],
+
+      ["append_after_action :audit_log, only: :destroy", "append_after_action :audit_log"],
+      ["append_after_action :audit_log, only: :destroy", "append_after_action :audit_log, except: :destroy"],
+
+      ["append_around_action :wrap_tx, except: :index", "append_around_action :wrap_tx"],
+      ["append_around_action :wrap_tx, except: :index", "append_around_action :wrap_tx, only: :index"],
+
+      ["skip_before_action :verify_authenticity_token, only: :webhook, raise: false", "skip_before_action :verify_authenticity_token, raise: false"],
+      ["skip_before_action :verify_authenticity_token, only: :webhook, raise: false", "skip_before_action :verify_authenticity_token, except: :webhook, raise: false"],
+
+      ["skip_after_action :set_cache, except: [:show]", "skip_after_action :set_cache"],
+      ["skip_after_action :set_cache, except: [:show]", "skip_after_action :set_cache, only: [:show]"],
+
+      ["skip_around_action :with_timezone, if: :utc_only?", "skip_around_action :with_timezone"],
+
+      ["before_action only: :show do", "before_action() do"],
+      ["before_action only: :show do", "before_action except: :show do"],
+
+      ["before_action(except: :index) { authorize_non_index! }", "before_action() { authorize_non_index! }"],
+      ["before_action(except: :index) { authorize_non_index! }", "before_action(only: :index) { authorize_non_index! }"],
+
+      ["before_action only: :edit, &:authorize_edit!", "before_action(&:authorize_edit!)"],
+      ["before_action only: :edit, &:authorize_edit!", "before_action except: :edit, &:authorize_edit!"],
+
+      ['before_action :delim_keys, "only": :show, "if": :json?', 'before_action :delim_keys, "if": :json?'],
+      ['before_action :delim_keys, "only": :show, "if": :json?', 'before_action :delim_keys, "except": :show, "if": :json?'],
+      ['before_action :delim_keys, "only": :show, "if": :json?', 'before_action :delim_keys, "only": :show'],
+
+      ["after_action :rocket_keys, :except => %i[index show]", "after_action :rocket_keys"],
+      ["after_action :rocket_keys, :except => %i[index show]", "after_action :rocket_keys, :only => %i[index show]"],
+
+      ["around_action :percent_key, %s(only) => :update", "around_action :percent_key"],
+      ["around_action :percent_key, %s(only) => :update", "around_action :percent_key, %s(except) => :update"],
+
+      ["before_action :both_present, only: [:index, :show], except: :show", "before_action :both_present, except: :show"],
+      ["before_action :both_present, only: [:index, :show], except: :show", "before_action :both_present, only: [:index, :show]"],
+
+      ["before_action :splat_and_only, **EXTRA_ACTION_OPTS, only: :show", "before_action :splat_and_only, **EXTRA_ACTION_OPTS"],
+      ["before_action :splat_and_only, **EXTRA_ACTION_OPTS, only: :show", "before_action :splat_and_only, **EXTRA_ACTION_OPTS, except: :show"],
+
+      ["before_action :braced_opts, { only: :index, if: :braced? }", "before_action :braced_opts, { if: :braced? }"],
+      ["before_action :braced_opts, { only: :index, if: :braced? }", "before_action :braced_opts, { except: :index, if: :braced? }"],
+      ["before_action :braced_opts, { only: :index, if: :braced? }", "before_action :braced_opts, { only: :index }"],
+
+      ["before_action({ except: :destroy }) { check_braced! }", "before_action({}) { check_braced! }"],
+      ["before_action({ except: :destroy }) { check_braced! }", "before_action({ only: :destroy }) { check_braced! }"],
+
+      ["before_action(:punned_action, only:)", "before_action(:punned_action)"],
+      ["before_action(:punned_action, only:)", "before_action(:punned_action, except: only)"],
+
+      ["before_action :tight_punned, except:do", "before_action :tight_punned do"],
+      ["before_action :tight_punned, except:do", "before_action :tight_punned, only: except do"],
+
+      ["    only: [:show, :update],\n    if: :multiline_guard? # keep comment\n", "    \n    if: :multiline_guard? # keep comment\n"],
+      ["    only: [:show, :update],\n", "    except: [:show, :update],\n"],
+      ["    only: [:show, :update],\n    if: :multiline_guard? # keep comment\n", "    only: [:show, :update]\n     # keep comment\n"],
+
+      ["    :paren_trailing_comma,\n    only: [:create, :destroy], # keep trailing\n", "    :paren_trailing_comma,\n     # keep trailing\n"],
+      ["    only: [:create, :destroy], # keep trailing\n", "    except: [:create, :destroy], # keep trailing\n"],
+
+      ["before_action :require_login, only: :show", "before_action :require_login"],
+      ["before_action :require_login, only: :show", "before_action :require_login, except: :show"],
+
+      ["after_action :record_metric, except: :index", "after_action :record_metric"],
+      ["after_action :record_metric, except: :index", "after_action :record_metric, only: :index"],
+
+      ["before_action :check_token, unless: :public_endpoint?", "before_action :check_token"]
+    ]
+    assert_equal expected_ctrl.map { |from, to| replace_once(controller_source, from, to) }, ctrl_mutations.map { |m| m.apply(controller_source) }
+    ctrl_mutations.each do |mutation|
+      assert_equal "rails_callback_option", mutation.mutator
+      assert_nil mutation.method_scope
+      mutated = mutation.apply(controller_source)
+      assert Prism.parse(mutated, version: Rbymtnts::Generator::PRISM_VERSION).success?, mutated
+      assert RubyVM::InstructionSequence.compile(mutated)
+    end
+
+    custom_pack_source = <<~RUBY
+      class Billing::InvoicesController < CustomWeb::Base
+        before_action :authenticate_merchant!, only: [:create, :update]
+        skip_before_action :verify_ip, except: :webhook
+      end
+    RUBY
+    assert_empty generator.generate("packs/billing/controllers/invoices_controller.rb", custom_pack_source)
+    configured = Rbymtnts::Generator.for_mutators(
+      %w[rails_callback_option],
+      rails_controller_superclasses: ["CustomWeb::Base"]
+    )
+    assert_equal(
+      [
+        ["only: [:create, :update]", ""],
+        ["only:", "except:"],
+        ["except: :webhook", ""],
+        ["except:", "only:"]
+      ],
+      configured.generate("packs/billing/controllers/invoices_controller.rb", custom_pack_source)
+        .map { |m| [m.original.lstrip.delete_prefix(", "), m.replacement] }
+    )
+
+    model_and_concern_source = <<~RUBY
+      class Webhook < ApplicationRecord
+        before_validation :normalize_url, on: :create, if: :url?
+        after_validation :record_digest, on: :update
+        before_save :encrypt_secret, if: :secret_changed?
+        around_save :trace_save, unless: :silent?
+        after_save :clear_cache, if: :persisted?
+        before_create :assign_uid, unless: :uid?
+        around_create :measure_create, if: :metrics?
+        after_create :enqueue_welcome, if: :deliverable?
+        before_update :snapshot_prev, if: :audited?
+        around_update :measure_update, unless: :skip_metrics?
+        after_update :notify_subscribers, if: :active?
+        before_destroy :check_locks, unless: :force_destroy?
+        around_destroy :measure_destroy, if: :metrics?
+        after_destroy :purge_files, if: :attached?
+        after_commit :publish_event, on: :create, unless: :draft?
+        after_commit :cleanup_remote, on: :destroy
+        after_commit :sync_index, on: [:create, :update]
+        after_rollback :log_failure, on: :update
+        after_create_commit :broadcast_created, if: :public?
+        after_update_commit :broadcast_updated, unless: :quiet?
+        after_destroy_commit :broadcast_deleted, if: :public?
+        after_save_commit :refresh_materialized, if: :dirty?
+        after_initialize :apply_defaults, if: :new_record?
+        after_find :hydrate_virtual, unless: :lightweight?
+        after_touch :expire_fragments, if: :cached?
+      end
+
+      class LegacyWebhook < ::ActiveRecord::Base
+        after_commit :legacy_notify, on: %s(update)
+      rescue NameError
+        before_save :rescued_hook, if: :fallback?
+      end
+
+      module Auditable
+        extend ActiveSupport::Concern
+
+        included do
+          before_action :set_request_actor, only: [:create, :update, :destroy], if: :authenticated?
+          after_commit :write_audit_entry, on: :create, unless: :system_actor?
+        end
+      end
+
+      module BracedAuditable
+        extend ::ActiveSupport::Concern
+        included { skip_before_action :check_csrf, only: :callback }
+      end
+    RUBY
+
+    mc_mutations = generator.generate("app/models/webhook.rb", model_and_concern_source)
+    assert_equal 42, mc_mutations.size
+    mc_mutations.each do |mutation|
+      assert_equal "rails_callback_option", mutation.mutator
+      assert_nil mutation.method_scope
+      mutated = mutation.apply(model_and_concern_source)
+      assert Prism.parse(mutated, version: Rbymtnts::Generator::PRISM_VERSION).success?, mutated
+      assert RubyVM::InstructionSequence.compile(mutated)
+    end
+    by_line = mc_mutations.group_by(&:start_line).transform_values { |ms| ms.map { |m| [m.original, m.replacement] } }
+    assert_equal [["on: :create, ", ""], [":create", ":update"], [", if: :url?", ""]], by_line[2]
+    assert_equal [[", on: :update", ""], [":update", ":create"]], by_line[3]
+    assert_equal [["on: :create, ", ""], [":create", ":update"], [", unless: :draft?", ""]], by_line[16]
+    assert_equal [[", on: :destroy", ""]], by_line[17]
+    assert_equal [[", on: [:create, :update]", ""]], by_line[18]
+    assert_equal [[", on: :update", ""], [":update", ":create"]], by_line[19]
+    assert_equal [[", on: %s(update)", ""], ["%s(update)", "%s(create)"]], by_line[30]
+    assert_equal [["only: [:create, :update, :destroy], ", ""], ["only:", "except:"], [", if: :authenticated?", ""]], by_line[39]
+    assert_equal [["on: :create, ", ""], [":create", ":update"], [", unless: :system_actor?", ""]], by_line[40]
+    assert_equal [[", only: :callback", ""], ["only:", "except:"]], by_line[46]
+  end
+
+  def test_rails_callback_option_skips_non_rails_classes_mismatched_options_locals_defs_and_heredocs
+    custom_controller_source = <<~RUBY
+      class FlowController < BaseController
+        before_action :prepare_step, only: :index, if: :ready?
+      end
+    RUBY
+
+    generator = Rbymtnts::Generator.for_mutators(%w[rails_callback_option])
+    assert_equal 3, generator.generate("app/controllers/flow_controller.rb", custom_controller_source).size
+    assert_empty generator.generate("lib/flow_controller.rb", custom_controller_source)
+    assert_empty generator.generate("app/services/flow_controller.rb", custom_controller_source)
+    assert_empty generator.generate("app/controllers_helper/flow_controller.rb", custom_controller_source)
+
+    metal_source = <<~RUBY
+      class RawEndpointsController < ActionController::Metal
+        before_action :check_header, only: :index
+      end
+    RUBY
+    assert_empty generator.generate("app/controllers/raw_endpoints_controller.rb", metal_source)
+
+    source = <<~RUBY
+      class PostsController < ApplicationController
+        before_action :ctrl_control, only: :show
+
+        before_action :on_in_controller, on: :create
+        before_save :model_cb_in_controller, if: :dirty?, on: :create
+        before_action :nil_opts, only: nil, except: (nil), if: nil, unless: nil
+        before_action :string_keys, "only" => :show, "if" => :html?
+        before_action :interp_key, :"on\#{SUFFIX}" => :show
+        before_action :if_create_sym, if: :create, unless: :update
+        before_action :raise_only, raise: false, prepend: true
+        before_action :splat_only, **ACTION_OPTS
+
+        before_action
+        before_action()
+        before_action only: :show
+        before_action({ only: :show })
+        skip_before_action(only: :show) { :ignored_block }
+        skip_before_action(only: :show, &:ignored_block_arg)
+        skip_after_action except: :index
+        self.before_action :with_self, only: :show
+        PostsController.before_action :with_const, only: :show
+        assigned = before_action :assigned_cb, only: :show
+        before_action :conditional_cb, only: :show if Rails.env.production?
+
+        before_action :local_only, only: (target_actions = %i[show edit])
+        after_action :reuses_only, only: target_actions
+        before_action :def_if, if: def action_guard? = true
+        before_action :heredoc_if, if: -> { <<~BODY.present? }
+          ok
+        BODY
+        note(<<~DOC); before_action :across_gap,
+          gap
+        DOC
+          only: :show do
+          end
+
+        with_options only: :show do
+          before_action :in_with_options, if: :html?
+        end
+
+        def action_method
+          before_action :in_method, only: :show
+        end
+
+        class << self
+          before_action :in_singleton, only: :show
+        end
+      end
+
+      class User < ApplicationRecord
+        after_commit :model_control, on: :create
+
+        before_action :ctrl_cb_in_model, only: :show, if: :html?
+        before_save :only_in_model, only: :create, except: :destroy, prepend: true
+        after_commit :nil_model_opts, if: nil, unless: nil, on: nil
+        after_save :if_create_in_model, if: :create
+        before_save
+        before_save if: :no_target?
+        before_save({ on: :create })
+      end
+
+      class PlainJob
+        def self.before_action(*) = nil
+        def self.after_save(*) = nil
+        before_action :job_hook, only: :perform
+        after_save :job_save, if: :done?
+      end
+
+      class SignupForm
+        include ActiveModel::Validations::Callbacks
+        before_validation :clean_fields, on: :create, if: :submitted?
+      end
+
+      class SubUser < User
+        after_save :in_subclass, if: :active?
+      end
+
+      class CustomModel < BaseRecord
+        after_save :in_custom_base, if: :active?
+      end
+
+      module Callbackable
+        extend ActiveSupport::Concern
+        before_action :in_module_body, only: :show
+
+        class_methods do
+          before_action :in_class_methods, only: :show
+        end
+
+        included(base) do
+          before_action :in_included_with_arg, only: :show
+        end
+
+        included do
+          before_action :unshared_param, if: _1.nil?
+          before_action :shared_param, _1, if: _1.nil?
+        end
+      end
+
+      module NotAConcern
+        included do
+          before_action :in_plain_module, only: :show
+        end
+      end
+
+      before_action :at_top_level, only: :show
+    RUBY
+
+    mutations = generator.generate("app/controllers/posts_controller.rb", source)
+    assert_equal(
+      [
+        [2, ", only: :show", ""],
+        [2, "only:", "except:"],
+        [9, "if: :create, ", ""],
+        [9, ", unless: :update", ""],
+        [25, "only:", "except:"],
+        [26, ", only: target_actions", ""],
+        [26, "only:", "except:"],
+        [34, "only:", "except:"],
+        [51, ", on: :create", ""],
+        [51, ":create", ":update"],
+        [56, ", if: :create", ""],
+        [96, ", if: _1.nil?", ""]
+      ],
+      mutations.map { |m| [m.start_line, m.original, m.replacement] }
+    )
+
+    crlf_source = [
+      "\xEF\xBB\xBFclass Posts投稿Controller < ApplicationController",
+      "  before_action :認証!, only: [:一覧, :詳細] # 認可",
+      "end"
+    ].map { |line| "#{line}\r\n" }.join.b
+    crlf_mutations = generator.generate("app/controllers/crlf_controller.rb", crlf_source)
+    assert_equal(
+      [
+        replace_once(crlf_source, ", only: [:一覧, :詳細] #".b, " #".b),
+        replace_once(crlf_source, "only: [:一覧, :詳細] #".b, "except: [:一覧, :詳細] #".b)
+      ],
+      crlf_mutations.map { |m| m.apply(crlf_source) }
+    )
+
+    euc_source = <<~RUBY.encode("EUC-JP")
+      # encoding: euc-jp
+      class Posts投稿Controller < Api::BaseController
+        before_action :権限確認, except: :公開一覧 # 制限
+      end
+    RUBY
+    euc_mutations = []
+    assert_silent { euc_mutations = generator.generate("app/controllers/api/euc_controller.rb", euc_source) }
+    assert_equal(
+      [
+        replace_once(euc_source.b, ", except: :公開一覧 #".encode("EUC-JP").b, " #".encode("EUC-JP").b),
+        replace_once(euc_source.b, "except: :公開一覧 #".encode("EUC-JP").b, "only: :公開一覧 #".encode("EUC-JP").b)
+      ],
+      euc_mutations.map { |m| m.apply(euc_source.b) }
+    )
   end
 
   private
