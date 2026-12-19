@@ -520,8 +520,10 @@ class TestWorkspace < Minitest::Test
           ENV["PATH"] = previous_path
           existing_dst = File.join(parent, "existing_dst")
           Dir.mkdir(existing_dst)
+          original_dir = File.stat(existing_dst)
           ws3 = Rbymtnts::Workspace.new(source_root: ws0.dir, dir: existing_dst, copy_exclude: []).populate_clone
           begin
+            assert_equal original_dir.ino, File.stat(existing_dst).ino
             assert_equal "true\n", File.read(File.join(ws3.dir, "lib/sample.rb"))
             refute Dir.exist?(File.join(ws3.dir, File.basename(ws0.dir)))
           ensure
@@ -570,18 +572,45 @@ class TestWorkspace < Minitest::Test
     end
   end
 
-  # SUSPECTED_BUG: The fallback deletes an occupied destination before copying.
-  # The existing data belongs to the caller, not to a failed clone, so cloning should fail instead.
-  def test_suspected_bug_populate_clone_replaces_a_nonempty_destination
+  def test_populate_clone_refuses_occupied_destinations_and_symlinks
     Dir.mktmpdir do |parent|
       src = File.join(parent, "src")
       dst = File.join(parent, "dst")
       create_file(src, "sample.rb", "true\n")
       create_file(dst, ".keep", "caller data")
+      file = File.join(dst, ".keep")
+      empty = File.join(parent, "empty")
+      Dir.mkdir(empty)
+      link = File.join(parent, "link")
+      broken = File.join(parent, "broken")
+      File.symlink(empty, link)
+      File.symlink("missing", broken)
 
-      Rbymtnts::Workspace.new(source_root: src, dir: dst).populate_clone
+      [dst, file, link, broken].each do |path|
+        workspace = Rbymtnts::Workspace.new(source_root: src, dir: path)
+        error = assert_raises(Rbymtnts::ExecutionError) { workspace.populate_clone }
+        assert_includes error.message, path
+      end
 
-      refute File.exist?(File.join(dst, ".keep"))
+      assert_equal [".keep"], Dir.children(dst)
+      assert_equal "caller data", File.read(file)
+      assert_equal empty, File.readlink(link)
+      assert_empty Dir.children(empty)
+      assert_equal "missing", File.readlink(broken)
+      refute File.exist?(File.join(parent, "missing"))
+    end
+  end
+
+  def test_populate_clone_creates_an_absent_destination_outside_a_private_container
+    Dir.mktmpdir do |parent|
+      src = File.join(parent, "src")
+      dst = File.join(parent, "dst")
+      create_file(src, "sample.rb", "true\n")
+      create_file(src, "tmp/skipped", "local")
+      workspace = Rbymtnts::Workspace.new(source_root: src, dir: dst)
+
+      assert_same workspace, workspace.populate_clone
+      assert_equal ["sample.rb"], Dir.children(dst)
       assert_equal "true\n", File.read(File.join(dst, "sample.rb"))
     end
   end

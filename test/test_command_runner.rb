@@ -676,7 +676,7 @@ class TestCommandRunner < Minitest::Test
 
       run_thread = Thread.new do
         runner.run(
-          "#{RbConfig.ruby} -e 'trap(\"TERM\") {}; File.write(#{pid_tmp.inspect}, Process.pid.to_s); File.rename(#{pid_tmp.inspect}, #{pid_file.inspect}); sleep 4'",
+          "exec #{RbConfig.ruby} -e 'trap(\"TERM\") {}; File.write(#{pid_tmp.inspect}, Process.pid.to_s); File.rename(#{pid_tmp.inspect}, #{pid_file.inspect}); sleep 4'",
           chdir: dir,
           timeout: 10.0
         )

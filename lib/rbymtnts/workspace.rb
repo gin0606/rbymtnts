@@ -63,9 +63,19 @@ module Rbymtnts
 
     def populate_clone(check_cancelled: nil)
       check_cancelled&.call
-      return self if clone_with_cow(check_cancelled)
+      if File.exist?(@dir) || File.symlink?(@dir)
+        if File.symlink?(@dir) || !Dir.empty?(@dir)
+          raise ExecutionError, "Clone destination must be an empty directory: #{@dir}"
+        end
+        return populate(check_cancelled: check_cancelled)
+      end
 
-      remove_tree(@dir)
+      # Removing partial cp output assumes the parent is a dedicated cleanup directory.
+      if File.dirname(@dir) == @cleanup_root
+        return self if clone_with_cow(check_cancelled)
+
+        remove_tree(@dir)
+      end
       Dir.mkdir(@dir)
       populate(check_cancelled: check_cancelled)
     end
@@ -96,8 +106,6 @@ module Rbymtnts
     private
 
     def clone_with_cow(check_cancelled)
-      return false if File.exist?(@dir) || File.symlink?(@dir)
-
       real_source = File.realpath(@source_root)
       return false if inside_directory?(@cleanup_root, real_source)
 

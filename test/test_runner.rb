@@ -1875,6 +1875,49 @@ class TestRunner < Minitest::Test
     end
   end
 
+  def test_parallel_cleanup_recovers_when_one_cleanup_thread_cannot_start
+    Dir.mktmpdir do |parent|
+      dir = File.join(parent, "project")
+      tmp_root = File.join(parent, "tmp")
+      FileUtils.mkdir_p([File.join(dir, "lib"), tmp_root])
+      File.write(File.join(dir, "lib/sample.rb"), "true\nfalse\ntrue\n")
+      config = Rbymtnts::Config.load(root: dir, test_command: "true", jobs: 3)
+      before_threads = Thread.list
+      all_mutations_finished = false
+      progress = Rbymtnts::Reporter::Progress.new(StringIO.new)
+      progress.define_singleton_method(:mutation_finished) do |completed:, total:, result:|
+        super(completed: completed, total: total, result: result)
+        all_mutations_finished = true if completed == total
+      end
+      destinations = nil
+      cleanup_thread_attempts = 0
+      fail_second_cleanup_thread = ->(original, *args, **kwargs, &block) {
+        if all_mutations_finished
+          destinations ||= Dir.children(tmp_root).map { |entry| File.join(tmp_root, entry) }
+          cleanup_thread_attempts += 1
+          raise ThreadError, "cannot start cleanup thread" if cleanup_thread_attempts == 2
+        end
+        original.call(*args, **kwargs, &block)
+      }
+
+      previous_tmpdir = ENV["TMPDIR"]
+      ENV["TMPDIR"] = tmp_root
+      begin
+        with_singleton_override(Thread, :new, fail_second_cleanup_thread) do
+          result = Rbymtnts::Runner.new(config: config, root: dir, progress: progress).run
+          assert_equal 3, result.summary.total
+        end
+        assert_equal 3, cleanup_thread_attempts
+        assert_equal 3, destinations.size
+        destinations.each { |path| refute File.exist?(path) }
+        assert_empty Dir.children(tmp_root)
+        assert_empty Thread.list - before_threads
+      ensure
+        ENV["TMPDIR"] = previous_tmpdir
+      end
+    end
+  end
+
   def test_parallel_cleanup_errors_and_signals_still_clean_remaining_workspaces_and_leak_no_threads
     Dir.mktmpdir do |parent|
       dir = File.join(parent, "project")
@@ -1925,6 +1968,7 @@ class TestRunner < Minitest::Test
             assert_includes err.message, "simulated cleanup failure 1"
             assert_equal 1, failing_calls, "Failing workspace cleanup must not be invoked a second time in ensure"
             assert_equal 3, created_workspaces.size
+            assert_equal [File.basename(created_workspaces.first.dir)], Dir.children(tmp_root)
             created_workspaces[1..].each do |ws|
               refute Dir.exist?(ws.dir), "Sibling workspace must still be removed when another cleanup raises #{error_class}"
             end
