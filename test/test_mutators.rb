@@ -434,7 +434,8 @@ class TestMutators < Minitest::Test
     refute_includes Rbymtnts::Generator.default_mutators.map(&:name), "cardinality_swap"
     assert_equal %w[boolean alias_swap cardinality_swap],
       Rbymtnts::Mutators.build(%w[boolean alias_swap cardinality_swap]).map(&:name)
-    assert_raises(ArgumentError) { Rbymtnts::Mutators.build(["unknown_mutator"]) }
+    error = assert_raises(ArgumentError) { Rbymtnts::Mutators.build(["unknown_mutator"]) }
+    assert_equal 'Unknown mutator: "unknown_mutator"', error.message
   end
 
   def test_alias_swap_mutator_swaps_find_and_detect_in_both_directions
@@ -5592,13 +5593,12 @@ class TestMutators < Minitest::Test
       after_save :top_level
     RUBY
 
-    mutations = Rbymtnts::Generator.for_mutators(%w[rails_callback_removal]).generate("app/controllers/posts_controller.rb", source)
+    generator = Rbymtnts::Generator.for_mutators(%w[rails_callback_removal])
+    expected_controls = [[2, "before_action :controller_control"], [41, "after_save :model_control"], [107, "before_action :concern_control"]]
 
     # Only the control declarations written directly in the controller body, the model body and the concern's included block remain.
-    assert_equal(
-      [[2, "before_action :controller_control"], [41, "after_save :model_control"], [107, "before_action :concern_control"]],
-      mutations.map { |m| [m.start_line, m.original] }
-    )
+    assert_equal expected_controls, generator.generate("app/controllers/posts_controller.rb", source).map { |m| [m.start_line, m.original] }
+    assert_equal expected_controls, generator.generate("lib/posts_controller.rb", source).map { |m| [m.start_line, m.original] }
   end
 
   def test_rails_callback_removal_keeps_definitions_and_skips_class_body_locals_and_heredoc_overlaps
