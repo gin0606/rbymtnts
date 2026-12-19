@@ -3963,7 +3963,7 @@ class TestMutators < Minitest::Test
 
   def test_visibility_removal_is_optional_and_selectable
     refute_includes Rbymtnts::Generator.default_mutators.map(&:name), "visibility_removal"
-    assert_equal %w[alias_swap cardinality_swap visibility_removal rails_persistence argument_removal argument_swap symbol_literal rails_association_dependent rails_normalizes_removal], Rbymtnts::Mutators::OPTIONAL_NAMES
+    assert_equal %w[alias_swap cardinality_swap visibility_removal rails_persistence argument_removal argument_swap symbol_literal rails_association_dependent rails_normalizes_removal logical_side_removal range_boundary], Rbymtnts::Mutators::OPTIONAL_NAMES
     assert_equal %w[visibility_removal], Rbymtnts::Mutators.build(%w[visibility_removal]).map(&:name)
 
     source = "class Account\n  private\n  def pin; end\nend\n"
@@ -10171,6 +10171,1000 @@ class TestMutators < Minitest::Test
       [replace_once(euc_source.b, "normalizes :表示名, with: ->(名) { 名.strip } #".encode("EUC-JP").b, " #".encode("EUC-JP").b)],
       euc_mutations.map { |m| m.apply(euc_source.b) }
     )
+  end
+
+  def test_logical_side_removal_removes_left_and_right_sides_for_all_logical_operators
+    refute_includes Rbymtnts::Generator.default_mutators.map(&:name), "logical_side_removal"
+    assert_equal ["logical_side_removal"], Rbymtnts::Mutators.build(["logical_side_removal"]).map(&:name)
+
+    standalone_prog = Prism.parse("alpha && beta\n").value
+    standalone = standalone_prog.statements.body.first
+    direct_mutator = Rbymtnts::Mutators::LogicalSideRemoval.new
+    assert_equal [], direct_mutator.mutate(standalone)
+    assert_equal [], direct_mutator.mutate(Prism.parse("42\n").value.statements.body.first)
+    assert_equal [], direct_mutator.mutate(standalone_prog)
+    assert_equal [["alpha && beta", "alpha"], ["alpha && beta", "beta"]],
+      direct_mutator.mutate(standalone).map { |loc, rep| [loc.slice, rep] }
+
+    crossed_prog = Prism.parse("wrap(<<~DOC, a &&\n  body\nDOC\n  b)\n").value
+    crossed_and = crossed_prog.statements.body.first.arguments.arguments.last
+    assert_equal [], direct_mutator.mutate(crossed_prog)
+    assert_equal [], direct_mutator.mutate(crossed_and)
+
+    void_prog = Prism.parse("if a and return b then 1 end\n").value
+    void_and = void_prog.statements.body.first.predicate
+    assert_equal [], direct_mutator.mutate(void_prog)
+    assert_equal [["a and return b", "a"]], direct_mutator.mutate(void_and).map { |loc, rep| [loc.slice, rep] }
+
+    source = <<~RUBY
+      class Policy
+        BOOT_READY = env_ok? && config_ok?
+
+        def allow_and?(a, b)
+          a && b
+        end
+
+        def allow_or?(a, b)
+          a || b
+        end
+
+        def keyword_and(a, b)
+          a and b
+        end
+
+        def keyword_or(a, b)
+          a or b
+        end
+
+        def chain(a, b, c)
+          a &&
+            # middle comment
+            b || c
+        end
+      end
+    RUBY
+
+    mutations = Rbymtnts::Generator.for_mutators(["logical_side_removal"]).generate("lib/policy.rb", source)
+    expected = [
+      [2, nil, "env_ok? && config_ok?", "env_ok?"],
+      [2, nil, "env_ok? && config_ok?", "config_ok?"],
+      [5, "Policy#allow_and?", "a && b", "a"],
+      [5, "Policy#allow_and?", "a && b", "b"],
+      [9, "Policy#allow_or?", "a || b", "a"],
+      [9, "Policy#allow_or?", "a || b", "b"],
+      [13, "Policy#keyword_and", "a and b", "a"],
+      [13, "Policy#keyword_and", "a and b", "b"],
+      [17, "Policy#keyword_or", "a or b", "a"],
+      [17, "Policy#keyword_or", "a or b", "b"],
+      [21, "Policy#chain", "a &&\n      # middle comment\n      b || c", "a &&\n      # middle comment\n      b"],
+      [21, "Policy#chain", "a &&\n      # middle comment\n      b || c", "c"],
+      [21, "Policy#chain", "a &&\n      # middle comment\n      b", "a"],
+      [21, "Policy#chain", "a &&\n      # middle comment\n      b", "b"]
+    ]
+    assert_equal expected, mutations.map { |m| [m.start_line, m.method_scope, m.original, m.replacement] }
+    mutations.each do |mutation|
+      assert_equal "logical_side_removal", mutation.mutator
+      assert Prism.parse(mutation.apply(source), version: Rbymtnts::Generator::PRISM_VERSION).success?
+    end
+  end
+
+  def test_logical_side_removal_preserves_precedence_and_token_boundaries_with_parentheses
+    source = <<~RUBY
+      class PrecedenceCases
+        attr_accessor :saved, :target_record
+
+        def grouped(a, b, c)
+          (a || b) && c
+        end
+
+        def negated(a, b)
+          !(a && b)
+        end
+
+        def rescue_assign(a, b)
+          x = a.call and b.call rescue :recovered
+        end
+
+        def rescue_setter(a, b)
+          self.saved = a.call and b.call rescue :recovered
+        end
+
+        def rescue_op_assign(a, b)
+          x = 1
+          x += a or b rescue :recovered
+        end
+
+        def local_shadow_call(a, b)
+          tag = 10
+          c1 = tag(a && -b)
+          tag a && -b
+          tag a && +b
+          c2 = tag a && [b]
+          [c1, c2, tag]
+        end
+
+        def hash_and_range_calls(a, b, c)
+          wrap a && {k: 1}
+          wrap a && {b => 1}, 2
+          r1 = not(a && {k: 1})
+          r2 = (not a && {k: 1})
+          r3 = defined? a && {k: 1}
+          r4 = wrap a && ..c
+          [r1, r2, r3, r4]
+        end
+
+        def range_boundaries(a, b, c, z)
+          [
+            1..a && ..c,
+            1..a && ...c,
+            a.. && b || z,
+            a... && b..10,
+            (a.. && b rescue nil)
+          ]
+        end
+
+        def tight_tokens(a, b, c, d)
+          r1 = if(a)&& b; 1; end
+          r2 = if a &&(b)then 2 end
+          r3 = (a &&(b)rescue 3)
+          r4 = (a &&(b)and c)
+          r5 = (a &&(b)in Integer)
+          return(a)&& b || [r1, r2, r3, r4, r5]
+        end
+
+        def void_sides(a, b)
+          v1 = if a and return b then 1 end
+          v2 = if a and 1 => _y then 1 end
+          [v1, v2]
+        end
+
+        def rescue_call_receiver_setter(a, b)
+          target_record.saved = a.call and b.call rescue :recovered
+        end
+      end
+    RUBY
+
+    mutations = Rbymtnts::Generator.for_mutators(["logical_side_removal"]).generate("lib/precedence.rb", source)
+    by_line = mutations.group_by(&:start_line).transform_values { |ms| ms.map { |m| [m.original, m.replacement] } }
+
+    assert_equal [["(a || b) && c", "(a || b)"], ["(a || b) && c", "c"], ["a || b", "a"], ["a || b", "b"]], by_line[5]
+    assert_equal [["a && b", "a"], ["a && b", "b"]], by_line[9]
+    assert_equal [["x = a.call and b.call", "(x = a.call)"], ["x = a.call and b.call", "b.call"]], by_line[13]
+    assert_equal [["self.saved = a.call and b.call", "(self.saved = a.call)"], ["self.saved = a.call and b.call", "b.call"]], by_line[17]
+    assert_equal [["x += a or b", "(x += a)"], ["x += a or b", "b"]], by_line[22]
+    assert_equal [["a && -b", "a"], ["a && -b", "-b"]], by_line[27]
+    assert_equal [["a && -b", "a"], ["a && -b", "(-b)"]], by_line[28]
+    assert_equal [["a && +b", "a"], ["a && +b", "(+b)"]], by_line[29]
+    assert_equal [["a && [b]", "a"], ["a && [b]", "([b])"]], by_line[30]
+    assert_equal [["a && {k: 1}", "a"], ["a && {k: 1}", "({k: 1})"]], by_line[35]
+    assert_equal [["a && {b => 1}", "a"], ["a && {b => 1}", "({b => 1})"]], by_line[36]
+    assert_equal [["a && {k: 1}", "a"], ["a && {k: 1}", "{k: 1}"]], by_line[37]
+    assert_equal [["a && {k: 1}", "a"], ["a && {k: 1}", "({k: 1})"]], by_line[38]
+    assert_equal [["a && {k: 1}", "a"], ["a && {k: 1}", "({k: 1})"]], by_line[39]
+    assert_equal [["a && ..c", "a"], ["a && ..c", "(..c)"]], by_line[40]
+    assert_equal [["a && ..c", "a"], ["a && ..c", "(..c)"]], by_line[46]
+    assert_equal [["a && ...c", "a"], ["a && ...c", "(...c)"]], by_line[47]
+    assert_equal [["a.. && b || z", "a.. && b"], ["a.. && b || z", "z"], ["a.. && b", "(a..)"], ["a.. && b", "b"]], by_line[48]
+    assert_equal [["a... && b", "(a...)"], ["a... && b", "b"]], by_line[49]
+    assert_equal [["a.. && b", "(a..)"], ["a.. && b", "b"]], by_line[50]
+    assert_equal [["(a)&& b", "(a)"], ["(a)&& b", "(b)"]], by_line[55]
+    assert_equal [["a &&(b)", "(a)"], ["a &&(b)", "(b)"]], by_line[56]
+    assert_equal [["a &&(b)", "(a)"], ["a &&(b)", "(b)"]], by_line[57]
+    assert_equal [["a &&(b)and c", "a &&(b)"], ["a &&(b)and c", "c"], ["a &&(b)", "(a)"], ["a &&(b)", "(b)"]], by_line[58]
+    assert_equal [["a &&(b)", "(a)"], ["a &&(b)", "(b)"]], by_line[59]
+    assert_equal [["(a)&& b || [r1, r2, r3, r4, r5]", "(a)&& b"], ["(a)&& b || [r1, r2, r3, r4, r5]", "[r1, r2, r3, r4, r5]"], ["(a)&& b", "(a)"], ["(a)&& b", "(b)"]], by_line[60]
+    assert_equal [["a and return b", "a"]], by_line[64]
+    assert_equal [["a and 1 => _y", "a"]], by_line[65]
+    assert_equal [["target_record.saved = a.call and b.call", "(target_record.saved = a.call)"], ["target_record.saved = a.call and b.call", "b.call"]], by_line[70]
+
+    mutations.each do |mutation|
+      assert Prism.parse(mutation.apply(source), version: Rbymtnts::Generator::PRISM_VERSION).success?, mutation.inspect
+    end
+
+    setter_keep_left = mutations.find { |m| m.start_line == 17 && m.replacement == "(self.saved = a.call)" }
+    mod = Module.new
+    mod.module_eval(setter_keep_left.apply(source), __FILE__, __LINE__) # standard:disable Security/Eval
+    obj = mod::PrecedenceCases.new
+    obj.saved = :initial
+    assert_equal :recovered, obj.rescue_setter(-> { raise "boom" }, -> { :unused })
+    assert_equal :initial, obj.saved
+
+    call_recv_keep_left = mutations.find { |m| m.start_line == 70 && m.replacement == "(target_record.saved = a.call)" }
+    call_recv_mod = Module.new
+    call_recv_mod.module_eval(call_recv_keep_left.apply(source), __FILE__, __LINE__) # standard:disable Security/Eval
+    holder = call_recv_mod::PrecedenceCases.new
+    holder.target_record = holder
+    holder.saved = :initial
+    assert_equal :recovered, holder.rescue_call_receiver_setter(-> { raise "boom" }, -> { :unused })
+    assert_equal :initial, holder.saved
+  end
+
+  def test_logical_side_removal_protects_local_variable_bindings_and_implicit_block_parameters
+    source = <<~'RUBY'
+      class ScopeGuard
+        def lhs_bindings(s, pair)
+          r1 = (m = /a/.match(s)) && m[0] == "a"
+          pre = nil
+          r2 = (pre = /b/.match(s)) && pre[0] == "b"
+          r3 = /(?<named>c)/ =~ s && named == "c"
+          r4 = (pair in [elem]) && elem > 0
+          r5 = (pair => {key:}; true) && key > 0
+          r6 = (memo ||= compute) && memo > 0
+          op_lhs = 0
+          r7 = (op_lhs += 1) && op_lhs > 0
+          and_lhs = true
+          r8 = (and_lhs &&= compute) && and_lhs
+          (later = compute) && ready?
+          later_use = later
+          (compound_later = 1) && ready?
+          compound_later += 2
+          (and_later = true) && ready?
+          and_later &&= check
+          (or_later = nil) && ready?
+          or_later ||= fallback
+          (hash_later = 1) && ready?
+          shorthand = {hash_later:}
+          (block_later = 1) && ready?
+          [1].each { |n| send_item(block_later, n) }
+          found = nil
+          outer_block = [1, 2].any? { |n| (found = n) > 1 } && found.even?
+          lam_found = nil
+          outer_lambda = (-> { lam_found = 1 }.call) && lam_found
+          inner_block = [1, 2].all? { |n| local_only = n + 1; local_only > 0 } && ready?
+          lam_shadow = 1
+          inner_lambda = (->(; lam_shadow) { lam_shadow = 2 }.call) && ready?
+          unused_res = (_unused = step1) && step2
+          [r1, r2, r3, r4, r5, r6, r7, r8, later_use, shorthand, outer_block, outer_lambda, inner_block, inner_lambda, lam_shadow, unused_res]
+        end
+
+        def rhs_bindings(flag, req_param, param_val = 0, *rest, req_kw:, opt_kw: 1, **kw, &blk)
+          ready? && (first_rhs = compute)
+          use(first_rhs)
+          ready? && bare_rhs = compute
+          use(bare_rhs)
+          ready? && (first_or ||= compute)
+          use(first_or)
+          acc = 0
+          flag && (acc += 1)
+          flag && (req_param = 2)
+          flag && (param_val = 2)
+          flag && (rest = [1])
+          flag && (req_kw = 2)
+          flag && (opt_kw = 2)
+          flag && (kw = {a: 1})
+          flag && (blk = nil)
+          (mod_order = 1) if flag && (mod_order = 2)
+          [1].each { |x; blk_loc| flag && (blk_loc = x); use(blk_loc) }
+          [acc, req_param, param_val, rest, req_kw, opt_kw, kw, blk, mod_order]
+        end
+
+        def isolated_vs_outer_scopes(items)
+          (shared_name = Object.new) && ready?
+          def shared_name.tag = :ok
+
+          (super_base = Object) && ready?
+          klass = Class.new(super_base)
+
+          (sclass_target = Object.new) && ready?
+          class << sclass_target
+            :singleton
+          end
+
+          (isolated_only = 1) && ready?
+          def helper_with_same_name
+            isolated_only = 2
+            isolated_only
+          end
+          klass
+        end
+
+        class IsolatedSub
+          (mod_ns = Module.new) && ready?
+          module mod_ns::ChildMod
+          end
+
+          (cls_only_var = 1) && ready?
+          class Nested
+            cls_only_var = 2
+            cls_only_var
+          end
+
+          (mod_only_var = 1) && ready?
+          module NestedMod
+            mod_only_var = 3
+            mod_only_var
+          end
+
+          (sclass_only_var = 1) && ready?
+          class << self
+            sclass_only_var = 4
+            sclass_only_var
+          end
+
+          inline_var = 0
+          (def (def_recv = Object.new).tag; inline_var = 4; inline_var; end) && def_recv.nil?
+          (def plain_def; inline_var = 5; inline_var; end) && ready?
+          (class (cls_ns = Module.new)::Sub; inline_var = 6; inline_var; end) && cls_ns
+          (class SubWithBase < (cls_base = Object); inline_var = 6; inline_var; end) && cls_base
+          (class PlainSub; inline_var = 7; inline_var; end) && ready?
+          (module (mod_holder = Module.new)::SubMod; inline_var = 8; inline_var; end) && mod_holder
+          (module PlainMod; inline_var = 8; inline_var; end) && ready?
+          (class << (sclass_holder = Object.new); inline_var = 9; inline_var; end) && sclass_holder
+          (class << Object.new; inline_var = 9; inline_var; end) && ready?
+          inline_var
+        end
+
+        def anonymous_params(*, **, &)
+          a && b
+        end
+
+        def implicit_params(items, pairs, flag)
+          prefix_1 = 1
+          _10_suffix = 2
+          s0 = items.select { prefix_1 > 0 && _10_suffix > 0 }
+          s1 = items.select { _1 > 0 && flag }
+          s2 = items.select { _1 > 0 && _1 < 10 }
+          s3 = pairs.select { _1 > 0 && _2 > 0 }
+          s4 = [-> { _1 > 0 && _2 > 0 }, -> { _1 < 0 && _2 < 0 }]
+          s5 = [1].map { _1 } && flag
+          s6 = items.select { (_1 > 0 && flag) || _1 == -1 }
+          s7 = items.select { it.positive? && flag }
+          s8 = items.select { it.positive? && it.even? }
+          s9 = [1].map { it } && flag
+          [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9]
+        end
+
+        def non_byte_order_bindings(flag, io)
+          deliver(<<~BODY, recipient)
+            #{(recipient = resolve_user) && flag}
+          BODY
+          id = nil
+          q = <<~SQL.gsub(":id") { id.to_s }
+            #{(id = resolve_id) && "id = :id"}
+          SQL
+          post_hd = <<~DOC if hd_cond || flag
+            #{(hd_cond = resolve_cond) && "ok"}
+          DOC
+          arr1 = [<<~DOC, rhs_hd]
+            #{flag && (rhs_hd = 1)}
+          DOC
+          arr2 = [<<~DOC, later_hd = 0]
+            #{flag && (later_hd = 1)}
+            #{later_hd}
+          DOC
+          m_res = /(?<rx_named>c)/ =~ ((flag && (rx_named = "c")) && rx_named)
+          u = nil
+          render(u.name) if (u = current_user) && flag
+          un = nil
+          render(un) unless (un = current_user) || flag
+          line = nil
+          process(line.chomp) while (line = io.gets) && flag
+          ut = nil
+          process(ut) until (ut = io.gets) || flag
+          op_p = 0
+          send_val(op_p += 1) if (op_p = 2) && flag
+          and_p = true
+          send_val(and_p &&= check) if (and_p = init) && flag
+          or_p = nil
+          send_val(or_p ||= fallback) if (or_p = init) && flag
+          ready? && (first_op += 1)
+          use(first_op)
+          ready? && (first_and &&= check)
+          use(first_and)
+          [1].each do |*b_rest, **b_kw, &b_blk|
+            flag && (b_rest = [])
+            flag && (b_kw = {})
+            flag && (b_blk = nil)
+            [b_rest, b_kw, b_blk]
+          end
+          (u_ord = 1) unless flag || (u_ord = 2)
+          (w_ord = 1) while flag && (w_ord = 2)
+          (ut_ord = 1) until flag || (ut_ord = 2)
+          d_res = (direct = compute) && direct
+          i_res = (internal = step1; internal) && step2
+          [q, post_hd, arr1, arr2, m_res, rx_named, u_ord, w_ord, ut_ord, d_res, i_res]
+        end
+
+        def cycles_closures_and_compound_lex_reads(flag, io, items, slots, list)
+          target = nil
+          deliver = -> { send_to(target) }
+          (target = resolve) && deliver.call
+
+          prev = nil
+          items.each do |item|
+            compare(prev, item)
+            (prev = item) && log(flag)
+          end
+
+          u_cb = nil
+          [1].each { render(u_cb) } if (u_cb = current_user) && flag
+
+          cb_state = :init
+          check(cb_state)
+          make_cb { (cb_state = :done) && notify }
+
+          cb_x = 0
+          make_cb { cb_x += 1 and step2 }
+          (only_in_lhs = 1; [1].map { only_in_lhs }) && step2
+          noop(1, 2, 3, 4, 5, 6, 7, 8, 9, 10) if (only_in_pred = 1; [1].map { only_in_pred }) && flag
+          ready? && (_rhs_unused = 1)
+          m2_res = (m2 = 0; m2 = transform(m2)) && m2
+
+          w_done = false
+          while w_done == false
+            (w_done = transform(w_done)) && notify(flag)
+          end
+
+          loop_cw = 0
+          until flag
+            loop_cw += 1 and step2
+          end
+
+          until flag
+            (_loop_unused = 1) && step2
+          end
+
+          idx = nil
+          for slots[idx] in (idx = 0) && list
+            :ok
+          end
+
+          ep = init
+          begin
+            req(ep)
+          rescue
+            (ep = bak) && log(flag)
+            retry
+          end
+
+          mod_ep = :primary
+          req(mod_ep) rescue ((mod_ep = :backup) && log(flag); retry)
+
+          items.each do |redo_item|
+            if redo_item > 0
+              use(redo_item)
+            else
+              (redo_item = -redo_item) && log(flag)
+              redo
+            end
+          end
+
+          redo_lam = ->(lam_x) do
+            return lam_x if lam_x > 0
+            (lam_x = 1) && log(flag)
+            redo
+          end
+
+          [1].each do
+            seen ||= false
+            break if seen
+            (seen = true) && log(flag)
+            redo
+          end
+
+          (ready? && (post_rhs = 1)) if check(post_rhs)
+          post_cw = <<~DOC if (cw_hd += 1) > 0
+            #{(cw_hd = 1) && "ok"}
+          DOC
+          begin
+            (bw = 9) && step
+          end while (bw += 1) < 10
+          u_done = false
+          until u_done
+            (u_done = io.eof?) && notify(flag)
+          end
+          [m2_res, redo_lam, post_cw]
+        end
+
+        def fwd_all(flag, req, opt = 0, *rest, rkw:, okw: 0, **kwrest)
+          (req = 1) && step1
+          (opt = 2) && step1
+          (rest = [3]) && step1
+          (rkw = 4) && step1
+          (okw = 5) && step1
+          (kwrest = {a: 6}) && step1
+          flag && (req = 7)
+          super
+        end
+
+        def fwd_in_closure(token)
+          runner = -> { super }
+          (token = :overridden) && validate
+          runner.call
+        end
+
+        def fwd_non_forwarded((d_a, d_b), *, **, &blk)
+          (d_a = 1) && step1
+          (d_b = 2) && step1
+          (blk = nil) && step1
+          super
+        end
+
+        def fwd_no_params
+          (_no_p = 1) && step1
+          super
+        end
+
+        define_method(:fwd_in_define_method) do |dm_x|
+          (_dm_u = 1) && step1
+          super
+        end
+      end
+    RUBY
+
+    mutations = Rbymtnts::Generator.for_mutators(["logical_side_removal"]).generate("lib/scope_guard.rb", source)
+    by_line = mutations.group_by(&:start_line).transform_values { |ms| ms.map(&:replacement) }
+
+    assert_equal ["(m = /a/.match(s))"], by_line[3]
+    assert_equal ["(pre = /b/.match(s))"], by_line[5]
+    assert_equal ["/(?<named>c)/ =~ s"], by_line[6]
+    assert_equal ["(pair in [elem])"], by_line[7]
+    assert_equal ["(pair => {key:}; true)"], by_line[8]
+    assert_equal ["(memo ||= compute)"], by_line[9]
+    assert_equal ["(op_lhs += 1)"], by_line[11]
+    assert_equal ["(and_lhs &&= compute)"], by_line[13]
+    assert_equal ["(later = compute)"], by_line[14]
+    assert_equal ["(compound_later = 1)"], by_line[16]
+    assert_equal ["(and_later = true)"], by_line[18]
+    assert_equal ["(or_later = nil)"], by_line[20]
+    assert_equal ["(hash_later = 1)"], by_line[22]
+    assert_equal ["(block_later = 1)"], by_line[24]
+    assert_equal ["[1, 2].any? { |n| (found = n) > 1 }"], by_line[27]
+    assert_equal ["(-> { lam_found = 1 }.call)"], by_line[29]
+    assert_equal ["[1, 2].all? { |n| local_only = n + 1; local_only > 0 }", "ready?"], by_line[30]
+    assert_equal ["(->(; lam_shadow) { lam_shadow = 2 }.call)", "ready?"], by_line[32]
+    assert_equal ["(_unused = step1)", "step2"], by_line[33]
+
+    assert_equal ["(first_rhs = compute)"], by_line[38]
+    assert_equal ["bare_rhs = compute"], by_line[40]
+    assert_equal ["(first_or ||= compute)"], by_line[42]
+    assert_equal ["flag", "(acc += 1)"], by_line[45]
+    assert_equal ["flag", "(req_param = 2)"], by_line[46]
+    assert_equal ["flag", "(param_val = 2)"], by_line[47]
+    assert_equal ["flag", "(rest = [1])"], by_line[48]
+    assert_equal ["flag", "(req_kw = 2)"], by_line[49]
+    assert_equal ["flag", "(opt_kw = 2)"], by_line[50]
+    assert_equal ["flag", "(kw = {a: 1})"], by_line[51]
+    assert_equal ["flag", "(blk = nil)"], by_line[52]
+    assert_equal ["flag", "(mod_order = 2)"], by_line[53]
+    assert_equal ["flag", "(blk_loc = x)"], by_line[54]
+
+    assert_equal ["(shared_name = Object.new)"], by_line[59]
+    assert_equal ["(super_base = Object)"], by_line[62]
+    assert_equal ["(sclass_target = Object.new)"], by_line[65]
+    assert_equal ["(isolated_only = 1)", "ready?"], by_line[70]
+    assert_equal ["(mod_ns = Module.new)"], by_line[79]
+    assert_equal ["(cls_only_var = 1)", "ready?"], by_line[83]
+    assert_equal ["(mod_only_var = 1)", "ready?"], by_line[89]
+    assert_equal ["(sclass_only_var = 1)", "ready?"], by_line[95]
+    assert_equal ["(def (def_recv = Object.new).tag; inline_var = 4; inline_var; end)"], by_line[102]
+    assert_equal ["(def plain_def; inline_var = 5; inline_var; end)", "ready?"], by_line[103]
+    assert_equal ["(class (cls_ns = Module.new)::Sub; inline_var = 6; inline_var; end)"], by_line[104]
+    assert_equal ["(class SubWithBase < (cls_base = Object); inline_var = 6; inline_var; end)"], by_line[105]
+    assert_equal ["(class PlainSub; inline_var = 7; inline_var; end)", "ready?"], by_line[106]
+    assert_equal ["(module (mod_holder = Module.new)::SubMod; inline_var = 8; inline_var; end)"], by_line[107]
+    assert_equal ["(module PlainMod; inline_var = 8; inline_var; end)", "ready?"], by_line[108]
+    assert_equal ["(class << (sclass_holder = Object.new); inline_var = 9; inline_var; end)"], by_line[109]
+    assert_equal ["(class << Object.new; inline_var = 9; inline_var; end)", "ready?"], by_line[110]
+    assert_equal ["a", "b"], by_line[115]
+
+    assert_equal ["prefix_1 > 0", "_10_suffix > 0"], by_line[121]
+    assert_equal ["_1 > 0"], by_line[122]
+    assert_equal ["_1 > 0", "_1 < 10"], by_line[123]
+    assert_nil by_line[124]
+    assert_nil by_line[125]
+    assert_equal ["[1].map { _1 }", "flag"], by_line[126]
+    assert_equal ["(_1 > 0 && flag)", "_1 == -1", "_1 > 0", "flag"], by_line[127]
+    if RUBY_VERSION >= "3.4"
+      assert_equal ["it.positive?"], by_line[128]
+    else
+      assert_equal ["it.positive?", "flag"], by_line[128]
+    end
+    assert_equal ["it.positive?", "it.even?"], by_line[129]
+    assert_equal ["[1].map { it }", "flag"], by_line[130]
+
+    assert_equal ["(recipient = resolve_user)"], by_line[136]
+    assert_equal ["(id = resolve_id)"], by_line[140]
+    assert_equal ["hd_cond", "flag"], by_line[142]
+    assert_equal ["(hd_cond = resolve_cond)"], by_line[143]
+    assert_equal ["(rhs_hd = 1)"], by_line[146]
+    assert_equal ["(later_hd = 1)"], by_line[149]
+    assert_equal ["(flag && (rx_named = \"c\"))", "(rx_named = \"c\")"], by_line[152]
+    assert_equal ["(u = current_user)"], by_line[154]
+    assert_equal ["(un = current_user)"], by_line[156]
+    assert_equal ["(line = io.gets)"], by_line[158]
+    assert_equal ["(ut = io.gets)"], by_line[160]
+    assert_equal ["(op_p = 2)"], by_line[162]
+    assert_equal ["(and_p = init)"], by_line[164]
+    assert_equal ["(or_p = init)"], by_line[166]
+    assert_equal ["(first_op += 1)"], by_line[167]
+    assert_equal ["(first_and &&= check)"], by_line[169]
+    assert_equal ["flag", "(b_rest = [])"], by_line[172]
+    assert_equal ["flag", "(b_kw = {})"], by_line[173]
+    assert_equal ["flag", "(b_blk = nil)"], by_line[174]
+    assert_equal ["flag", "(u_ord = 2)"], by_line[177]
+    assert_equal ["flag", "(w_ord = 2)"], by_line[178]
+    assert_equal ["flag", "(ut_ord = 2)"], by_line[179]
+    assert_equal ["(direct = compute)"], by_line[180]
+    assert_equal ["(internal = step1; internal)", "step2"], by_line[181]
+
+    assert_equal ["(target = resolve)"], by_line[188]
+    assert_equal ["(prev = item)"], by_line[193]
+    assert_equal ["(u_cb = current_user)"], by_line[197]
+    assert_equal ["(cb_state = :done)"], by_line[201]
+    assert_equal ["cb_x += 1", "step2"], by_line[204]
+    assert_equal ["(only_in_lhs = 1; [1].map { only_in_lhs })", "step2"], by_line[205]
+    assert_equal ["(only_in_pred = 1; [1].map { only_in_pred })", "flag"], by_line[206]
+    assert_equal ["ready?", "(_rhs_unused = 1)"], by_line[207]
+    assert_equal ["(m2 = 0; m2 = transform(m2))"], by_line[208]
+    assert_equal ["(w_done = transform(w_done))"], by_line[212]
+    assert_equal ["loop_cw += 1", "step2"], by_line[217]
+    assert_equal ["(_loop_unused = 1)", "step2"], by_line[221]
+    assert_equal ["(idx = 0)"], by_line[225]
+    assert_equal ["(ep = bak)"], by_line[233]
+    assert_equal ["(mod_ep = :backup)"], by_line[238]
+    assert_equal ["(redo_item = -redo_item)"], by_line[244]
+    assert_equal ["(lam_x = 1)"], by_line[251]
+    assert_equal ["(seen = true)"], by_line[258]
+    assert_equal ["(post_rhs = 1)"], by_line[262]
+    assert_equal ["(cw_hd = 1)"], by_line[264]
+    assert_equal ["(bw = 9)"], by_line[267]
+    assert_equal ["(u_done = io.eof?)"], by_line[271]
+
+    assert_equal ["(req = 1)"], by_line[277]
+    assert_equal ["(opt = 2)"], by_line[278]
+    assert_equal ["(rest = [3])"], by_line[279]
+    assert_equal ["(rkw = 4)"], by_line[280]
+    assert_equal ["(okw = 5)"], by_line[281]
+    assert_equal ["(kwrest = {a: 6})"], by_line[282]
+    assert_equal ["flag", "(req = 7)"], by_line[283]
+    assert_equal ["(token = :overridden)"], by_line[289]
+    assert_equal ["(d_a = 1)", "step1"], by_line[294]
+    assert_equal ["(d_b = 2)", "step1"], by_line[295]
+    assert_equal ["(blk = nil)", "step1"], by_line[296]
+    assert_equal ["(_no_p = 1)", "step1"], by_line[301]
+    assert_equal ["(_dm_u = 1)", "step1"], by_line[306]
+
+    mutations.each do |mutation|
+      assert Prism.parse(mutation.apply(source), version: Rbymtnts::Generator::PRISM_VERSION).success?, mutation.inspect
+    end
+
+    end_source = <<~RUBY
+      status = :boot
+      END { report_exit(status) }
+      (status = :ready) && run_app
+      post_unused = :init
+      END { report_exit(:done) }
+      (post_unused = :ready) && run_app
+      cfg ||= :default
+      boot(cfg)
+      BEGIN { (cfg = :from_begin) && setup_env }
+      n_cfg = :uninit if false
+      BEGIN { use(n_cfg); BEGIN { (n_cfg = :inner) && setup_inner } }
+      BEGIN { (_begin_unused = 1) && setup_unused }
+    RUBY
+    end_mutations = Rbymtnts::Generator.for_mutators(["logical_side_removal"]).generate("lib/end_guard.rb", end_source)
+    assert_equal(
+      [
+        [3, "(status = :ready)"],
+        [6, "(post_unused = :ready)"],
+        [6, "run_app"],
+        [9, "(cfg = :from_begin)"],
+        [11, "(n_cfg = :inner)"],
+        [12, "(_begin_unused = 1)"],
+        [12, "setup_unused"]
+      ],
+      end_mutations.map { |m| [m.start_line, m.replacement] }
+    )
+  end
+
+  def test_logical_side_removal_protects_heredocs_and_preserves_bom_crlf_and_non_utf8_encodings
+    source = <<~'RUBY'
+      def run_heredocs(a, b)
+        check(<<~SQL) && execute
+          SELECT 1
+        SQL
+
+        ready? && check(<<~SQL)
+          SELECT 2
+        SQL
+
+        ready? &&
+          check(<<~SQL)
+          SELECT 3
+        SQL
+
+        check(<<~SQL) &&
+          SELECT 4
+        SQL
+          execute
+
+        wrap(<<~DOC, a &&
+          body
+        DOC
+          b)
+
+        wrap(<<~DOC, a && b)
+          body
+        DOC
+
+        wrap("<<~FAKE", a &&
+          b)
+
+        (
+          check(<<~SQL)
+            SELECT 5
+          SQL
+        ) && execute
+
+        <<~SQL
+          SELECT 6
+        SQL
+          .strip && execute
+
+        <<"" && execute
+
+        msg = <<~DOC
+          #{a && b}
+        DOC
+
+        check(<<~A) && check(<<~B)
+          a
+        A
+          b
+        B
+        msg
+      end
+    RUBY
+
+    generator = Rbymtnts::Generator.for_mutators(["logical_side_removal"])
+    mutations = generator.generate("lib/heredocs.rb", source)
+    assert_equal(
+      [
+        [2, "check(<<~SQL)"],
+        [6, "check(<<~SQL)"],
+        [10, "check(<<~SQL)"],
+        [25, "a"],
+        [25, "b"],
+        [29, "a"],
+        [29, "b"],
+        [32, "(\n    check(<<~SQL)\n      SELECT 5\n    SQL\n  )"],
+        [38, "<<~SQL\n    SELECT 6\n  SQL\n    .strip"],
+        [43, "<<\"\""],
+        [46, "a"],
+        [46, "b"]
+      ],
+      mutations.map { |m| [m.start_line, m.replacement] }
+    )
+    mutations.each do |mutation|
+      assert Prism.parse(mutation.apply(source), version: Rbymtnts::Generator::PRISM_VERSION).success?, mutation.inspect
+    end
+
+    same_delimiter_source = <<~RUBY
+      def repeated_heredocs(a, b)
+        q1 = check(<<~SQL) &&
+          SELECT 1
+        SQL
+          execute_one
+        q2 = <<~SQL +
+          SELECT 2
+        SQL
+          " LIMIT 1"
+
+        r1 = wrap(<<~DOC, a &&
+          first body
+        DOC
+          b)
+        r2 = <<~DOC +
+          second body
+        DOC
+          "tail"
+        [q1, q2, r1, r2]
+      end
+    RUBY
+    assert_equal [], generator.generate("lib/repeated_heredocs.rb", same_delimiter_source)
+
+    end_section_source = <<~RUBY
+      def heredocs_before_end_data(a, b)
+        check(<<~SQL) &&
+          SELECT 1
+        SQL
+          execute
+        wrap(<<~DOC, a &&
+          body
+        DOC
+          b)
+      end
+      __END__
+        SQL
+        DOC
+    RUBY
+    assert_equal [], generator.generate("lib/end_section_heredocs.rb", end_section_source)
+
+    crlf_source = "\xEF\xBB\xBF判定 = 有効 && 許可 # 条件\r\n".b
+    crlf_mutations = generator.generate("lib/crlf.rb", crlf_source)
+    assert_equal(
+      [
+        replace_once(crlf_source, "有効 && 許可".b, "有効".b),
+        replace_once(crlf_source, "有効 && 許可".b, "許可".b)
+      ],
+      crlf_mutations.map { |m| m.apply(crlf_source) }
+    )
+
+    euc_source = <<~RUBY.encode("EUC-JP")
+      # encoding: euc-jp
+      結果 = (値 = 甲 and 乙 rescue nil) # 優先度
+    RUBY
+    euc_mutations = []
+    assert_silent { euc_mutations = generator.generate("lib/euc.rb", euc_source) }
+    assert_equal(
+      [
+        replace_once(euc_source.b, "値 = 甲 and 乙".encode("EUC-JP").b, "(値 = 甲)".encode("EUC-JP").b),
+        replace_once(euc_source.b, "値 = 甲 and 乙".encode("EUC-JP").b, "乙".encode("EUC-JP").b)
+      ],
+      euc_mutations.map { |m| m.apply(euc_source.b) }
+    )
+  end
+
+  def test_range_boundary_swaps_inclusive_and_exclusive_operators_for_bounded_and_beginless_ranges
+    refute_includes Rbymtnts::Generator.default_mutators.map(&:name), "range_boundary"
+    assert_equal ["range_boundary"], Rbymtnts::Mutators.build(["range_boundary"]).map(&:name)
+
+    direct_mutator = Rbymtnts::Mutators::RangeBoundary.new
+    assert_equal [], direct_mutator.mutate(Prism.parse("42\n").value.statements.body.first)
+    assert_equal [["..", "..."]], direct_mutator.mutate(Prism.parse("1..5\n").value.statements.body.first).map { |loc, rep| [loc.slice, rep] }
+
+    source = <<~RUBY
+      class HttpWindow
+        CLIENT_ERROR = 400..499
+        SUCCESS = 200...300
+
+        def bounded(start_date, end_date)
+          [
+            start_date..end_date,
+            0.0...1.0,
+            "a".."z",
+            :a...:z,
+            start_date..
+              end_date
+          ]
+        end
+
+        def beginless(limit, items)
+          [..limit, ...limit, items[..3], items[...3]]
+        end
+
+        def nested_dots
+          [1.....2, 1......2, $...10, $....10]
+        end
+
+        def pattern_and_case(code)
+          label = case code
+          when 100..199 then :info
+          when ...0 then :negative
+          end
+          matched = case code
+          in 1..10 then :small
+          in ..0 then :non_positive
+          else :other
+          end
+          [label, matched]
+        end
+
+        def heredoc_bounds
+          <<~A..<<~B
+            alpha
+          A
+            omega
+          B
+        end
+      end
+    RUBY
+
+    generator = Rbymtnts::Generator.for_mutators(["range_boundary"])
+    mutations = generator.generate("lib/http_window.rb", source)
+    expected = [
+      [2, nil, "..", "..."],
+      [3, nil, "...", ".."],
+      [7, "HttpWindow#bounded", "..", "..."],
+      [8, "HttpWindow#bounded", "...", ".."],
+      [9, "HttpWindow#bounded", "..", "..."],
+      [10, "HttpWindow#bounded", "...", ".."],
+      [11, "HttpWindow#bounded", "..", "..."],
+      [17, "HttpWindow#beginless", "..", "..."],
+      [17, "HttpWindow#beginless", "...", ".."],
+      [17, "HttpWindow#beginless", "..", "..."],
+      [17, "HttpWindow#beginless", "...", ".."],
+      [21, "HttpWindow#nested_dots", "...", ".. "],
+      [21, "HttpWindow#nested_dots", "..", "..."],
+      [21, "HttpWindow#nested_dots", "...", ".. "],
+      [21, "HttpWindow#nested_dots", "...", ".."],
+      [21, "HttpWindow#nested_dots", "..", "..."],
+      [21, "HttpWindow#nested_dots", "...", ".."],
+      [26, "HttpWindow#pattern_and_case", "..", "..."],
+      [27, "HttpWindow#pattern_and_case", "...", ".."],
+      [30, "HttpWindow#pattern_and_case", "..", "..."],
+      [31, "HttpWindow#pattern_and_case", "..", "..."],
+      [38, "HttpWindow#heredoc_bounds", "..", "..."]
+    ]
+
+    assert_equal expected, mutations.map { |m| [m.start_line, m.method_scope, m.original, m.replacement] }
+    mutations.each do |mutation|
+      assert_equal "range_boundary", mutation.mutator
+      assert Prism.parse(mutation.apply(source), version: Rbymtnts::Generator::PRISM_VERSION).success?, mutation.inspect
+    end
+
+    assert_includes mutations.fetch(11).apply(source), "1.. ..2"
+    assert_includes mutations.fetch(12).apply(source), "1......2"
+    assert_includes mutations.fetch(13).apply(source), "1.. ...2"
+    assert_includes mutations.fetch(14).apply(source), "1.....2"
+
+    mod_orig = Module.new
+    mod_orig.module_eval(source, __FILE__, __LINE__) # standard:disable Security/Eval
+    assert mod_orig::HttpWindow::CLIENT_ERROR.cover?(499)
+    refute mod_orig::HttpWindow::SUCCESS.cover?(300)
+
+    mod_mut0 = Module.new
+    mod_mut0.module_eval(mutations.fetch(0).apply(source), __FILE__, __LINE__) # standard:disable Security/Eval
+    refute mod_mut0::HttpWindow::CLIENT_ERROR.cover?(499)
+
+    mod_mut1 = Module.new
+    mod_mut1.module_eval(mutations.fetch(1).apply(source), __FILE__, __LINE__) # standard:disable Security/Eval
+    assert mod_mut1::HttpWindow::SUCCESS.cover?(300)
+
+    crlf_source = "\xEF\xBB\xBF期間 = 1..10 # 範囲\r\n".b
+    crlf_mutations = generator.generate("lib/crlf.rb", crlf_source)
+    assert_equal [replace_once(crlf_source, "1..10".b, "1...10".b)], crlf_mutations.map { |m| m.apply(crlf_source) }
+
+    euc_source = <<~RUBY.encode("EUC-JP")
+      # encoding: euc-jp
+      上限 = ...10 # 先頭省略
+    RUBY
+    euc_mutations = []
+    assert_silent { euc_mutations = generator.generate("lib/euc.rb", euc_source) }
+    assert_equal [replace_once(euc_source.b, "...10".encode("EUC-JP").b, "..10".encode("EUC-JP").b)],
+      euc_mutations.map { |m| m.apply(euc_source.b) }
+  end
+
+  def test_range_boundary_skips_endless_ranges_flip_flops_and_forwarding_syntax
+    source = <<~RUBY
+      class ExcludedRanges
+        ENDLESS_INCLUSIVE = (1..)
+        ENDLESS_EXCLUSIVE = (1...)
+
+        def slices(items, offset)
+          [items[offset..], items[offset...], (0..), (0...)]
+        end
+
+        def branching(value)
+          a = case value
+          when 100.. then :high
+          when 50... then :mid
+          end
+          b = case value
+          in 100.. then :high
+          in 50... then :mid
+          else :low
+          end
+          [a, b]
+        end
+
+        def flip_flops(lines)
+          out = []
+          lines.each do |line|
+            out << line if (line == :start)..(line == :stop)
+            out << line if (line == :open)...(line == :close)
+          end
+          out
+        end
+
+        def forward(...)
+          target(...)
+        end
+      end
+    RUBY
+
+    assert_empty Rbymtnts::Generator.for_mutators(["range_boundary"]).generate("lib/excluded_ranges.rb", source)
   end
 
   private

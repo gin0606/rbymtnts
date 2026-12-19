@@ -1864,6 +1864,91 @@ class TestCLI < Minitest::Test
     end
   end
 
+  def test_enabled_mutators_lists_and_runs_logical_side_removal_and_range_boundary
+    Dir.mktmpdir do |dir|
+      write_file(dir, "lib/access_window.rb", <<~RUBY)
+        class AccessWindow
+          ALLOWED_CODES = 200..299
+          OPEN_TAIL = (100..)
+
+          def self.allowed?(json_request, authorized, code)
+            skipped = json_request && authorized # rbymtnts:disable logical_side_removal -- covered below
+            _ = skipped
+            json_request && authorized && ALLOWED_CODES.cover?(code)
+          end
+        end
+      RUBY
+
+      write_file(dir, "check_window.rb", <<~RUBY)
+        require_relative "lib/access_window"
+
+        abort unless AccessWindow::OPEN_TAIL.cover?(500)
+        abort unless AccessWindow.allowed?(true, true, 200)
+        abort unless AccessWindow.allowed?(true, true, 299)
+        abort if AccessWindow.allowed?(true, true, 300)
+        abort if AccessWindow.allowed?(false, true, 200)
+        abort if AccessWindow.allowed?(true, false, 200)
+      RUBY
+
+      default_out = StringIO.new
+      default_err = StringIO.new
+      assert_equal 0, Rbymtnts::CLI.run(["--list"], stdout: default_out, stderr: default_err, root: dir)
+      refute_includes default_out.string, "[logical_side_removal]"
+      refute_includes default_out.string, "[range_boundary]"
+
+      disabled_defaults = Rbymtnts::Mutators::DEFAULT_NAMES.map { |name| "  - #{name}\n" }.join
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        test_command: #{RbConfig.ruby} --disable-gems check_window.rb
+        paths:
+          - lib/**/*.rb
+        enabled_mutators:
+          - logical_side_removal
+          - range_boundary
+        disabled_mutators:
+        #{disabled_defaults.chomp}
+      YAML
+
+      list_out = StringIO.new
+      list_err = StringIO.new
+      assert_equal 0, Rbymtnts::CLI.run(["--list", "--format", "json", "--show-ignored"], stdout: list_out, stderr: list_err, root: dir)
+      assert_equal "", list_err.string
+      parsed_list = JSON.parse(list_out.string)
+      assert_equal 5, parsed_list["total"]
+      assert_equal(
+        [
+          ["lib/access_window.rb", "range_boundary", "..", "..."],
+          ["lib/access_window.rb", "logical_side_removal", "json_request && authorized && ALLOWED_CODES.cover?(code)", "json_request && authorized"],
+          ["lib/access_window.rb", "logical_side_removal", "json_request && authorized && ALLOWED_CODES.cover?(code)", "ALLOWED_CODES.cover?(code)"],
+          ["lib/access_window.rb", "logical_side_removal", "json_request && authorized", "json_request"],
+          ["lib/access_window.rb", "logical_side_removal", "json_request && authorized", "authorized"]
+        ],
+        parsed_list.fetch("mutations").map { |m| [m["file_path"], m["mutator"], m["original"], m["replacement"]] }
+      )
+
+      run_out = StringIO.new
+      run_err = StringIO.new
+      assert_equal 0, Rbymtnts::CLI.run(["--format", "json"], stdout: run_out, stderr: run_err, root: dir), run_err.string
+      summary = JSON.parse(run_out.string).fetch("summary")
+      assert_equal 5, summary["total"]
+      assert_equal 5, summary["killed"]
+      assert_equal 0, summary["survived"]
+      assert_equal 100.0, summary["score"]
+
+      write_file(dir, "check_window.rb", <<~RUBY)
+        require_relative "lib/access_window"
+
+        abort unless AccessWindow.allowed?(true, true, 200)
+        abort if AccessWindow.allowed?(true, true, 300)
+        abort if AccessWindow.allowed?(false, true, 200)
+      RUBY
+      surv_out = StringIO.new
+      surv_err = StringIO.new
+      assert_equal 1, Rbymtnts::CLI.run([], stdout: surv_out, stderr: surv_err, root: dir)
+      assert_includes surv_out.string, "SURVIVED [range_boundary] lib/access_window.rb:2"
+      assert_includes surv_out.string, "SURVIVED [logical_side_removal] lib/access_window.rb:8"
+    end
+  end
+
   private
 
   def at_jsonl_write(method, action, &block)

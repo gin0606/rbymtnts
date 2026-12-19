@@ -918,6 +918,180 @@ module Rbymtnts
       def with_keyword?: (Prism::Node? node) -> bool
       def with_key?: (Prism::Node key) -> bool
     end
+
+    class RangeBoundary
+      NAME: String
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+
+      private
+
+      def following_dot?: (Prism::Location location) -> bool
+    end
+
+    class LogicalSideRemoval
+      include HeredocGuard
+
+      type spine_step = [Integer, Integer]
+      type target_entry = [Prism::AndNode | Prism::OrNode, Array[spine_step]]
+      type node_entry = [Operand, Operand, NodeContext]
+
+      NAME: String
+      NUMBERED_PARAMETER: Regexp
+
+      class LexicalScope
+        @definitions: Hash[Symbol, Integer]
+        @reads: Hash[Symbol, Array[Integer]]
+        @forwarded_params: Array[Symbol]
+
+        attr_reader definitions: Hash[Symbol, Integer]
+        attr_reader reads: Hash[Symbol, Array[Integer]]
+
+        def initialize: (?Array[Symbol] forwarded_params) -> void
+        def add_definition: (Symbol name, Integer seq) -> void
+        def add_read: (Symbol name, Integer seq) -> void
+        def record_forwarded_reads: (Integer seq) -> void
+      end
+
+      class Operand
+        @node: Prism::Node
+        @lex_enter: Integer
+        @lex_exit: Integer
+
+        attr_reader node: Prism::Node
+        attr_reader lex_enter: Integer
+        attr_reader lex_exit: Integer
+
+        def initialize: (node: Prism::Node, lex_enter: Integer, lex_exit: Integer) -> void
+      end
+
+      class NodeContext
+        @source_bytes: String
+        @spine: Array[spine_step]
+        @scope_stack: Array[LexicalScope]
+        @heredoc_lines: Set[Integer]
+
+        attr_reader source_bytes: String
+        attr_reader spine: Array[spine_step]
+        attr_reader scope_stack: Array[LexicalScope]
+        attr_reader heredoc_lines: Set[Integer]
+
+        def initialize: (
+          source_bytes: String,
+          spine: Array[spine_step],
+          scope_stack: Array[LexicalScope],
+          heredoc_lines: Set[Integer]
+        ) -> void
+      end
+
+      @program_contexts: Hash[Prism::Node, node_entry]?
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+
+      private
+
+      def record_program: (Prism::ProgramNode program) -> Hash[Prism::Node, node_entry]
+      def record_lexical_order: (
+        Prism::ProgramNode program
+      ) -> [Hash[Prism::Node, Array[LexicalScope]], Set[Integer], Hash[Prism::Node, Integer], Hash[Prism::Node, Integer]]
+      def push_lexical_children: (
+        Array[Prism::Node] stack,
+        Prism::Node node,
+        Array[LexicalScope] scope_stack,
+        Hash[Prism::Node, Array[LexicalScope]] scope_map
+      ) -> Array[Prism::Node]
+      def lexical_children: (Prism::Node node) -> Array[Prism::Node]
+      def compute_exits: (
+        Array[Prism::Node] order,
+        Hash[Prism::Node, Integer] enters,
+        Hash[Prism::Node, Array[Prism::Node]] children_map
+      ) -> Hash[Prism::Node, Integer]
+      def record_spines: (Prism::ProgramNode program) -> Array[target_entry]
+      def push_spine_children: (
+        Array[[Prism::Node, Array[spine_step]]] stack,
+        Prism::Node node,
+        Array[spine_step] spine
+      ) -> void
+      def build_contexts: (
+        Prism::ProgramNode program,
+        Array[target_entry] targets,
+        Hash[Prism::Node, Array[LexicalScope]] scope_map,
+        Set[Integer] heredoc_lines,
+        Hash[Prism::Node, Integer] lex_enters,
+        Hash[Prism::Node, Integer] lex_exits
+      ) -> Hash[Prism::Node, node_entry]
+      def build_operand: (
+        Prism::Node node,
+        Hash[Prism::Node, Integer] lex_enters,
+        Hash[Prism::Node, Integer] lex_exits
+      ) -> Operand
+      def child_scope_map: (
+        Prism::Node node,
+        Array[LexicalScope] scope_stack
+      ) -> Hash[Prism::Node, Array[LexicalScope]]
+      def forwarded_param_names: (Prism::ParametersNode? parameters) -> Array[Symbol]
+      def forwarded_param_name: (Prism::Node param) -> Symbol?
+      def assign_scope: (
+        Hash[Prism::Node, Array[LexicalScope]] map,
+        Array[Prism::Node] targets,
+        Array[LexicalScope] scopes
+      ) -> void
+      def record_lex_usage: (Prism::Node node, Array[LexicalScope] scope_stack, Integer seq) -> void
+      def record_compound_write: (
+        (Prism::LocalVariableOperatorWriteNode | Prism::LocalVariableAndWriteNode | Prism::LocalVariableOrWriteNode) node,
+        Array[LexicalScope] scope_stack,
+        Integer seq
+      ) -> void
+      def resolve_scope: (Array[LexicalScope] scope_stack, Integer depth) -> LexicalScope
+      def side_mutation: (
+        Prism::Location target_loc,
+        Prism::Node kept,
+        Operand removed,
+        NodeContext context,
+        protect_all_writes: bool
+      ) -> [Prism::Location, String]?
+      def heredoc_crossed?: (Prism::Location target_loc, Prism::Location kept_loc, Set[Integer] heredoc_lines) -> bool
+      def line_in_range?: (Set[Integer] lines, Integer from_line, Integer to_line) -> bool
+      def scope_safe?: (Operand removed, Array[LexicalScope] base_scope_stack, protect_all_writes: bool) -> bool
+      def unsafe_local_write?: (
+        Prism::Node node,
+        Integer extra_depth,
+        Array[LexicalScope] base_scope_stack,
+        Operand removed,
+        bool protect_all_writes
+      ) -> bool
+      def referenced_after?: (
+        LexicalScope scope,
+        Symbol name,
+        Operand removed,
+        bool protect_all_writes
+      ) -> bool
+      def reads_outside?: (Array[Integer]? reads, Integer enter_seq, Integer exit_seq) -> bool
+      def reads_before?: (Array[Integer]? reads, Integer enter_seq) -> bool
+      def reads_after?: (Array[Integer]? reads, Integer exit_seq) -> bool
+      def collect_numbered_read: (
+        Prism::Node node,
+        Integer extra_depth,
+        Hash[Symbol, Integer] numbered_counts
+      ) -> void
+      def push_removed_children: (Array[[Prism::Node, Integer]] stack, Prism::Node node, Integer extra_depth) -> void
+      def format_replacement: (Prism::Location target_loc, Prism::Node kept, NodeContext context) -> String?
+      def valid_replacement?: (
+        Prism::Location target_loc,
+        Class expected_class,
+        String replacement_bytes,
+        NodeContext context
+      ) -> bool
+      def preserves_spine?: (
+        Prism::Node root,
+        Array[spine_step] spine,
+        Class expected_class,
+        Integer start_offset,
+        Integer kept_len
+      ) -> bool
+    end
   end
 
   class Generator

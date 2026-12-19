@@ -615,7 +615,7 @@ class TestConfig < Minitest::Test
 
   def test_loads_disabled_mutators_and_ignore_rules_and_matches_and_conditions
     expected_default_mutators = %w[boolean conditional case_branch rescue_body logical comparison arithmetic method_body method_call safe_navigation numeric_literal numeric_boundary string_literal string_interpolation heredoc regexp array_element_removal hash_element_removal collection_empty superclass_removal mixin_removal declaration_removal attr_accessor statement_removal rails_validation_removal rails_callback_removal rails_scope_removal]
-    expected_optional_mutators = %w[alias_swap cardinality_swap visibility_removal rails_persistence argument_removal argument_swap symbol_literal rails_association_dependent rails_normalizes_removal]
+    expected_optional_mutators = %w[alias_swap cardinality_swap visibility_removal rails_persistence argument_removal argument_swap symbol_literal rails_association_dependent rails_normalizes_removal logical_side_removal range_boundary]
     expected_known_mutators = expected_default_mutators + expected_optional_mutators
     assert_equal expected_default_mutators, Rbymtnts::Mutators::DEFAULT_NAMES
     assert_equal expected_optional_mutators, Rbymtnts::Mutators::OPTIONAL_NAMES
@@ -1270,6 +1270,8 @@ class TestConfig < Minitest::Test
       File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
         test_command: ruby -e true
         enabled_mutators:
+          - range_boundary
+          - logical_side_removal
           - rails_normalizes_removal
           - rails_association_dependent
           - symbol_literal
@@ -2308,6 +2310,47 @@ class TestConfig < Minitest::Test
       end
 
       %w[rails_association_dependent rails_normalizes_removal].each do |mutator_name|
+        File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+          test_command: ruby -e true
+          enabled_mutators:
+            - #{mutator_name}
+          disabled_mutators:
+            - #{mutator_name}
+        YAML
+        err = assert_raises(Rbymtnts::ConfigError) { Rbymtnts::Config.load(root: dir) }
+        assert_match(/cannot be in both enabled_mutators and disabled_mutators: #{mutator_name}/, err.message)
+      end
+    end
+  end
+
+  def test_logical_side_removal_and_range_boundary_optional_mutators_config_enable_disable_ignore_and_conflict
+    Dir.mktmpdir do |dir|
+      default_config = Rbymtnts::Config.load(root: dir, list: true)
+      refute_includes default_config.generator_mutators, "logical_side_removal"
+      refute_includes default_config.generator_mutators, "range_boundary"
+
+      File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+        test_command: ruby -e true
+        enabled_mutators:
+          - range_boundary
+          - logical_side_removal
+        ignore:
+          - path: lib/legacy/**/*.rb
+            mutators:
+              - logical_side_removal
+              - range_boundary
+      YAML
+      enabled_config = Rbymtnts::Config.load(root: dir)
+      assert_equal(
+        Rbymtnts::Mutators::DEFAULT_NAMES + %w[logical_side_removal range_boundary],
+        enabled_config.generator_mutators
+      )
+      %w[logical_side_removal range_boundary].each do |mutator_name|
+        assert enabled_config.ignored?(build_mutation(file_path: "lib/legacy/filter.rb", mutator: mutator_name, method_scope: nil))
+        refute enabled_config.ignored?(build_mutation(file_path: "lib/filter.rb", mutator: mutator_name, method_scope: nil))
+      end
+
+      %w[logical_side_removal range_boundary].each do |mutator_name|
         File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
           test_command: ruby -e true
           enabled_mutators:
