@@ -430,14 +430,14 @@ class TestMutators < Minitest::Test
       %w[boolean conditional case_branch rescue_body logical logical_side_removal comparison arithmetic range_boundary method_body method_call time_direction safe_navigation numeric_literal numeric_boundary string_literal string_interpolation heredoc regexp array_element_removal hash_element_removal collection_empty superclass_removal mixin_removal declaration_removal attr_accessor statement_removal rails_validation_removal rails_validation_option rails_callback_removal rails_callback_option rails_scope_removal rails_normalizes_removal rails_ar_order rails_ar_query rails_http_status],
       Rbymtnts::Generator.default_mutators.map(&:name)
     )
-    %w[alias_swap cardinality_swap visibility_removal rails_persistence argument_removal argument_swap symbol_literal rails_association_dependent].each do |optional_name|
+    %w[alias_swap cardinality_swap visibility_removal rails_persistence argument_removal argument_swap symbol_literal rails_association_dependent find_detect_swap].each do |optional_name|
       refute_includes Rbymtnts::Generator.default_mutators.map(&:name), optional_name
     end
   end
 
   def test_generator_for_mutators_and_mutators_build_reject_unknown_mutator_names
-    assert_equal %w[boolean alias_swap cardinality_swap],
-      Rbymtnts::Mutators.build(%w[boolean alias_swap cardinality_swap]).map(&:name)
+    assert_equal %w[boolean alias_swap find_detect_swap cardinality_swap],
+      Rbymtnts::Mutators.build(%w[boolean alias_swap find_detect_swap cardinality_swap]).map(&:name)
 
     build_error = assert_raises(ArgumentError) { Rbymtnts::Mutators.build(["unknown_mutator"]) }
     assert_equal 'Unknown mutator: "unknown_mutator"', build_error.message
@@ -446,7 +446,7 @@ class TestMutators < Minitest::Test
     assert_equal 'Unknown mutator: "missing_mutator"', generator_error.message
   end
 
-  def test_alias_swap_mutator_swaps_find_and_detect_in_both_directions
+  def test_find_detect_swap_mutator_swaps_find_and_detect_in_both_directions
     source = <<~RUBY
       # 日本語コメント
       def lookup(一覧, repo, id)
@@ -476,18 +476,26 @@ class TestMutators < Minitest::Test
         :detect
         一覧.find_all(&:even?)
         一覧.find_index(&:even?)
+        一覧.map(&:to_s)
+        一覧.collect(&:to_s)
+        一覧.select(&:even?)
+        一覧.filter(&:even?)
       end
     RUBY
 
-    # Default generator must not emit alias_swap mutations
+    # Default generator must not emit find_detect_swap mutations
     default_mutations = Rbymtnts::Generator.new.generate("lib/lookup.rb", source)
-    assert_empty default_mutations.select { |m| m.mutator == "alias_swap" }
+    assert_empty default_mutations.select { |m| m.mutator == "find_detect_swap" }
 
-    # Generator.for_mutators selects alias_swap explicitly
-    generator = Rbymtnts::Generator.for_mutators(["alias_swap"])
+    # alias_swap must not emit find/detect swaps
+    alias_mutations = Rbymtnts::Generator.for_mutators(["alias_swap"]).generate("lib/lookup.rb", source)
+    assert_equal %w[map collect select filter], alias_mutations.map(&:original)
+
+    # Generator.for_mutators selects find_detect_swap explicitly
+    generator = Rbymtnts::Generator.for_mutators(["find_detect_swap"])
     mutations = generator.generate("lib/lookup.rb", source)
 
-    assert mutations.all? { |m| m.mutator == "alias_swap" }
+    assert mutations.all? { |m| m.mutator == "find_detect_swap" }
     assert_equal 16, mutations.size
 
     applied = mutations.map { |m| m.apply(source).force_encoding("UTF-8") }
@@ -558,6 +566,8 @@ class TestMutators < Minitest::Test
           一覧.filter_map(&:to_s)
           一覧.collect_concat(&:to_s)
           一覧.select!(&:odd?)
+          一覧.find(&:even?)
+          一覧.detect(&:odd?)
         end
       end
     RUBY
@@ -570,6 +580,7 @@ class TestMutators < Minitest::Test
 
     assert mutations.all? { |m| m.mutator == "alias_swap" }
     assert_equal 21, mutations.size
+    assert_empty mutations.select { |m| %w[find detect].include?(m.original) }
 
     applied = mutations.map { |m| m.apply(source).force_encoding("UTF-8") }
     assert_includes applied, source.sub("OPTIONS.map(&:last)", "OPTIONS.collect(&:last)")
@@ -3977,7 +3988,7 @@ class TestMutators < Minitest::Test
 
   def test_visibility_removal_is_optional_and_selectable
     refute_includes Rbymtnts::Generator.default_mutators.map(&:name), "visibility_removal"
-    assert_equal %w[alias_swap cardinality_swap visibility_removal rails_persistence argument_removal argument_swap symbol_literal rails_association_dependent], Rbymtnts::Mutators::OPTIONAL_NAMES
+    assert_equal %w[alias_swap cardinality_swap visibility_removal rails_persistence argument_removal argument_swap symbol_literal rails_association_dependent find_detect_swap], Rbymtnts::Mutators::OPTIONAL_NAMES
     assert_equal %w[visibility_removal], Rbymtnts::Mutators.build(%w[visibility_removal]).map(&:name)
 
     source = "class Account\n  private\n  def pin; end\nend\n"
@@ -9604,10 +9615,12 @@ class TestMutators < Minitest::Test
       ],
       "alias_swap" => [
         replace_once(source, "{ map:,", "{ map: collect,"),
-        replace_once(source, "find:, count:", "find: detect, count:"),
         replace_once(source, "first:, map:,", "first:, map: collect,"),
-        replace_once(source, "find:, size:", "find: detect, size:"),
         replace_once(source, "{ map: map }", "{ map: collect }")
+      ],
+      "find_detect_swap" => [
+        replace_once(source, "find:, count:", "find: detect, count:"),
+        replace_once(source, "find:, size:", "find: detect, size:")
       ],
       "cardinality_swap" => [
         replace_once(source, "count:, saved:", "count: size, saved:"),

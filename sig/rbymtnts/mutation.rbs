@@ -655,6 +655,16 @@ module Rbymtnts
       def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
     end
 
+    class FindDetectSwap
+      include CallNameSwap
+
+      NAME: String
+      REPLACEMENTS: Hash[Symbol, String]
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+    end
+
     class CardinalitySwap
       include CallNameSwap
 

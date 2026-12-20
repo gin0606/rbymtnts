@@ -8,8 +8,6 @@ module Rbymtnts
       NAME = "alias_swap"
 
       REPLACEMENTS = {
-        find: "detect",
-        detect: "find",
         map: "collect",
         collect: "map",
         select: "filter",

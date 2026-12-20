@@ -1675,7 +1675,7 @@ class TestE2ECLI < Minitest::Test
       RUBY
       test_cmd = "#{RbConfig.ruby} -Ilib:test test/lookup_test.rb"
 
-      # 1. Legacy config without enabled_mutators: alias_swap is absent and not counted as ignored
+      # 1. Legacy config without enabled_mutators: find_detect_swap is absent and not counted as ignored
       write_file(dir, ".rbymtnts.yml", <<~YAML)
         test_command: "#{test_cmd}"
         disabled_mutators:
@@ -1684,6 +1684,7 @@ class TestE2ECLI < Minitest::Test
       list_out, list_err, list_status = run_cli(["--list"], chdir: dir)
       assert_equal 0, list_status.exitstatus, "stderr: #{list_err}"
       assert_equal "", list_err
+      refute_includes list_out, "[find_detect_swap]"
       refute_includes list_out, "[alias_swap]"
       assert_includes list_out, "lib/lookup.rb:11 [boolean] true -> false"
       assert_includes list_out, "Total: 1 mutations (ignored: 3)"
@@ -1692,58 +1693,79 @@ class TestE2ECLI < Minitest::Test
       assert_equal 0, run_status.exitstatus, "stderr: #{run_err}\nstdout: #{run_out}"
       assert_includes run_out, "Summary: total=1 killed=1 survived=0 timeout=0 ignored=3 score=100.00%"
 
-      # 2. Disabling an unselected optional mutator (alias_swap) is allowed and does not increase ignored
+      # 2. Disabling an unselected optional mutator (find_detect_swap) is allowed and does not increase ignored
       write_file(dir, ".rbymtnts.yml", <<~YAML)
         test_command: "#{test_cmd}"
         disabled_mutators:
           - method_body
-          - alias_swap
+          - find_detect_swap
       YAML
       dis_list_out, dis_list_err, dis_list_status = run_cli(["--list"], chdir: dir)
       assert_equal 0, dis_list_status.exitstatus, "stderr: #{dis_list_err}"
-      refute_includes dis_list_out, "[alias_swap]"
+      refute_includes dis_list_out, "[find_detect_swap]"
       assert_includes dis_list_out, "Total: 1 mutations (ignored: 3)"
 
       dis_run_out, dis_run_err, dis_run_status = run_cli([], chdir: dir)
       assert_equal 0, dis_run_status.exitstatus, "stderr: #{dis_run_err}\nstdout: #{dis_run_out}"
       assert_includes dis_run_out, "Summary: total=1 killed=1 survived=0 timeout=0 ignored=3 score=100.00%"
 
-      # 3. Enabling an already-default mutator (boolean) is allowed without duplicating mutations
+      # 3. Enabling an already-default mutator (boolean) is allowed without duplicating mutations;
+      #    enabling alias_swap alone does not emit find/detect swaps or count find_detect_swap as ignored
       write_file(dir, ".rbymtnts.yml", <<~YAML)
         test_command: "#{test_cmd}"
         enabled_mutators:
           - boolean
+          - alias_swap
         disabled_mutators:
           - method_body
       YAML
       re_list_out, re_list_err, re_list_status = run_cli(["--list"], chdir: dir)
       assert_equal 0, re_list_status.exitstatus, "stderr: #{re_list_err}"
+      refute_includes re_list_out, "[alias_swap]"
+      refute_includes re_list_out, "[find_detect_swap]"
       assert_includes re_list_out, "Total: 1 mutations (ignored: 3)"
 
       re_run_out, re_run_err, re_run_status = run_cli([], chdir: dir)
       assert_equal 0, re_run_status.exitstatus, "stderr: #{re_run_err}\nstdout: #{re_run_out}"
       assert_includes re_run_out, "Summary: total=1 killed=1 survived=0 timeout=0 ignored=3 score=100.00%"
 
-      # 4. Enabling alias_swap emits both find -> detect and detect -> find, and runs them
+      # 4. Enabling find_detect_swap emits both find -> detect and detect -> find in text and JSON, and runs them
       write_file(dir, ".rbymtnts.yml", <<~YAML)
         test_command: "#{test_cmd}"
         enabled_mutators:
-          - alias_swap
+          - find_detect_swap
         disabled_mutators:
           - method_body
       YAML
       en_list_out, en_list_err, en_list_status = run_cli(["--list"], chdir: dir)
       assert_equal 0, en_list_status.exitstatus, "stderr: #{en_list_err}"
-      assert_includes en_list_out, "lib/lookup.rb:3 [alias_swap] find -> detect"
-      assert_includes en_list_out, "lib/lookup.rb:7 [alias_swap] detect -> find"
+      assert_includes en_list_out, "lib/lookup.rb:3 [find_detect_swap] find -> detect"
+      assert_includes en_list_out, "lib/lookup.rb:7 [find_detect_swap] detect -> find"
       assert_includes en_list_out, "lib/lookup.rb:11 [boolean] true -> false"
       assert_includes en_list_out, "Total: 3 mutations (ignored: 3)"
+
+      en_json_list_out, en_json_list_err, en_json_list_status = run_cli(["--list", "--format", "json"], chdir: dir)
+      assert_equal 0, en_json_list_status.exitstatus, "stderr: #{en_json_list_err}"
+      en_json_list = JSON.parse(en_json_list_out)
+      assert_equal 3, en_json_list["total"]
+      assert_equal 3, en_json_list["ignored"]
+      assert_equal(
+        [["find_detect_swap", "find", "detect"], ["find_detect_swap", "detect", "find"], ["boolean", "true", "false"]],
+        en_json_list["mutations"].map { |m| [m["mutator"], m["original"], m["replacement"]] }
+      )
+
+      en_json_run_out, en_json_run_err, en_json_run_status = run_cli(["--format", "json"], chdir: dir)
+      assert_equal 0, en_json_run_status.exitstatus, "stderr: #{en_json_run_err}\nstdout: #{en_json_run_out}"
+      en_json_run = JSON.parse(en_json_run_out)
+      assert_equal({"total" => 3, "killed" => 3, "survived" => 0, "timeout" => 0, "ignored" => 3, "score" => 100.0},
+        en_json_run["summary"])
+      assert_equal %w[killed killed killed], en_json_run["mutations"].map { |m| m["status"] }
 
       en_run_out, en_run_err, en_run_status = run_cli([], chdir: dir)
       assert_equal 0, en_run_status.exitstatus, "stderr: #{en_run_err}\nstdout: #{en_run_out}"
       assert_includes en_run_out, "Summary: total=3 killed=3 survived=0 timeout=0 ignored=3 score=100.00%"
 
-      # 5. Ignore rule + inline comment work when alias_swap is enabled and skip test execution
+      # 5. Ignore rule + inline comment work when find_detect_swap is enabled and skip test execution
       write_file(dir, "lib/lookup.rb", <<~RUBY)
         class Lookup
           def self.find_entry(store, key)
@@ -1751,7 +1773,7 @@ class TestE2ECLI < Minitest::Test
           end
 
           def self.detect_entry(store, key)
-            store.detect(key) # rbymtnts:disable alias_swap -- skipped inline
+            store.detect(key) # rbymtnts:disable find_detect_swap -- skipped inline
           end
 
           def self.flag
@@ -1762,19 +1784,19 @@ class TestE2ECLI < Minitest::Test
       write_file(dir, ".rbymtnts.yml", <<~YAML)
         test_command: "#{test_cmd}"
         enabled_mutators:
-          - alias_swap
+          - find_detect_swap
         disabled_mutators:
           - method_body
         ignore:
           - method: Lookup.find_entry
             mutators:
-              - alias_swap
+              - find_detect_swap
       YAML
       File.delete(counter_file) if File.exist?(counter_file)
 
       ign_list_out, ign_list_err, ign_list_status = run_cli(["--list"], chdir: dir)
       assert_equal 0, ign_list_status.exitstatus, "stderr: #{ign_list_err}"
-      refute_includes ign_list_out, "[alias_swap]"
+      refute_includes ign_list_out, "[find_detect_swap]"
       assert_includes ign_list_out, "Total: 1 mutations (ignored: 5)"
       refute File.exist?(counter_file)
 
@@ -1786,6 +1808,10 @@ class TestE2ECLI < Minitest::Test
       # 6. Unknown name in enabled_mutators and same name in both enabled/disabled exit 2 without running tests
       [
         ["enabled_mutators:\n  - bogus_opt\n", /Unknown mutator\(s\) in enabled_mutators: bogus_opt/],
+        [
+          "enabled_mutators:\n  - find_detect_swap\ndisabled_mutators:\n  - find_detect_swap\n",
+          /cannot be in both enabled_mutators and disabled_mutators: find_detect_swap/
+        ],
         [
           "enabled_mutators:\n  - alias_swap\ndisabled_mutators:\n  - alias_swap\n",
           /cannot be in both enabled_mutators and disabled_mutators: alias_swap/
@@ -2013,7 +2039,7 @@ class TestE2ECLI < Minitest::Test
         run_git!(dir, "add", ".")
         run_git!(dir, "commit", "-m", "initial")
 
-        # Add a committed branch change including an unselected optional mutator target (alias_swap)
+        # Add a committed branch change including an unselected optional mutator target (find_detect_swap)
         run_git!(dir, "checkout", "-b", "feature")
         write_file(dir, "lib/poster.rb", <<~RUBY)
           class Poster
@@ -2021,7 +2047,7 @@ class TestE2ECLI < Minitest::Test
               log.push(:initial)
               log.push(id)
               log.push(:ignored_inline) # rbymtnts:disable statement_removal -- intentional audit
-              items.find(&:even?) # rbymtnts:disable statement_removal -- alias_swap target in diff must stay unselected
+              items.find(&:even?) # rbymtnts:disable statement_removal -- find_detect_swap target in diff must stay unselected
               :ok
             end
           end
@@ -2029,13 +2055,13 @@ class TestE2ECLI < Minitest::Test
         run_git!(dir, "add", "lib/poster.rb")
         run_git!(dir, "commit", "-m", "add id push")
 
-        # --base main extracts only the added statement_removal lines (and counts inline-ignored separately; no alias_swap)
+        # --base main extracts only the added statement_removal lines (and counts inline-ignored separately; no find_detect_swap)
         base_list_out, base_list_err, base_list_status = run_cli(["--base", "main", "--list", "--format", "json"], chdir: dir)
         assert_equal 0, base_list_status.exitstatus, "stderr: #{base_list_err}"
         assert_equal "", base_list_err
         base_list = JSON.parse(base_list_out)
         assert_equal 1, base_list["total"]
-        # Ignored: method_body (spans changed lines) + 2 inline-disabled statement_removal = 3; alias_swap is NOT counted
+        # Ignored: method_body (spans changed lines) + 2 inline-disabled statement_removal = 3; find_detect_swap is NOT counted
         assert_equal 3, base_list["ignored"]
         assert_equal ["statement_removal"], base_list["mutations"].map { |m| m["mutator"] }
         assert_equal ["log.push(id)"], base_list["mutations"].map { |m| m["original"] }
@@ -2048,7 +2074,7 @@ class TestE2ECLI < Minitest::Test
               log.push(id)
               log.push(:ignored_inline) # rbymtnts:disable statement_removal -- intentional audit
               log << :uncommitted_note
-              items.find(&:even?) # rbymtnts:disable statement_removal -- alias_swap target in diff must stay unselected
+              items.find(&:even?) # rbymtnts:disable statement_removal -- find_detect_swap target in diff must stay unselected
               :ok
             end
           end
@@ -2060,6 +2086,7 @@ class TestE2ECLI < Minitest::Test
         assert_includes unc_list_out, "lib/poster.rb:6 [statement_removal] log << :uncommitted_note -> "
         refute_includes unc_list_out, "log.push(:initial)"
         refute_includes unc_list_out, "log.push(id)"
+        refute_includes unc_list_out, "find_detect_swap"
         refute_includes unc_list_out, "alias_swap"
         assert_includes unc_list_out, "Total: 1 mutations (ignored: 1)"
 
@@ -2207,7 +2234,7 @@ class TestE2ECLI < Minitest::Test
             end
 
             def self.eligible?(n, items)
-              items.find(&:even?) # rbymtnts:disable statement_removal -- alias_swap target must remain unselected
+              items.find(&:even?) # rbymtnts:disable statement_removal -- find_detect_swap target must remain unselected
               _ignored = 5 # rbymtnts:disable numeric_boundary -- intentional
               n < 10
             end
@@ -2226,7 +2253,7 @@ class TestE2ECLI < Minitest::Test
             end
 
             def self.eligible?(n, items)
-              items.find(&:even?) # rbymtnts:disable statement_removal -- alias_swap target must remain unselected
+              items.find(&:even?) # rbymtnts:disable statement_removal -- find_detect_swap target must remain unselected
               _ignored = 5 # rbymtnts:disable numeric_boundary -- intentional
               _untested = 0
               n < 10
@@ -2234,16 +2261,17 @@ class TestE2ECLI < Minitest::Test
           end
         RUBY
 
-        # --uncommitted --list extracts only line 11 (`0 -> -1`, `0 -> 1`) and excludes unselected alias_swap
+        # --uncommitted --list extracts only line 11 (`0 -> -1`, `0 -> 1`) and excludes unselected find_detect_swap
         unc_out, unc_err, unc_status = run_cli(["--uncommitted", "--list"], chdir: dir)
         assert_equal 0, unc_status.exitstatus, "stderr: #{unc_err}"
         assert_includes unc_out, "lib/quota.rb:11 [numeric_boundary] 0 -> -1"
         assert_includes unc_out, "lib/quota.rb:11 [numeric_boundary] 0 -> 1"
+        refute_includes unc_out, "find_detect_swap"
         refute_includes unc_out, "alias_swap"
         refute_includes unc_out, "BASE_LIMIT"
         assert_includes unc_out, "Total: 2 mutations (ignored: 1)"
 
-        # --base main --format json runs line 11 (`0 -> -1`, `0 -> 1` survive) and ignores inline line 10 + method_body + statement_removal + numeric_literal; alias_swap is NOT counted
+        # --base main --format json runs line 11 (`0 -> -1`, `0 -> 1` survive) and ignores inline line 10 + method_body + statement_removal + numeric_literal; find_detect_swap is NOT counted
         run_json_out, run_json_err, run_json_status = run_cli(["--base", "main", "--format", "json"], chdir: dir)
         assert_equal 1, run_json_status.exitstatus, "stderr: #{run_json_err}\nstdout: #{run_json_out}"
         parsed = JSON.parse(run_json_out)
@@ -2251,7 +2279,7 @@ class TestE2ECLI < Minitest::Test
           [["numeric_boundary", "0", "-1", "survived"], ["numeric_boundary", "0", "1", "survived"]],
           parsed["mutations"].map { |m| [m["mutator"], m["original"], m["replacement"], m["status"]] }
         )
-        # Ignored: method_body(1) + statement_removal(1) + numeric_literal(1: line 10 `5->0`) + numeric_boundary(2: line 10 `5->4`,`5->6`) = 5; alias_swap NOT counted
+        # Ignored: method_body(1) + statement_removal(1) + numeric_literal(1: line 10 `5->0`) + numeric_boundary(2: line 10 `5->4`,`5->6`) = 5; find_detect_swap NOT counted
         assert_equal 5, parsed.dig("summary", "ignored")
 
         # Text run output reports SURVIVED [numeric_boundary]

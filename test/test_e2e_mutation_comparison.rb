@@ -362,7 +362,7 @@ class TestE2EMutationComparison < Minitest::Test
     end
   end
 
-  def test_alias_swap_find_and_detect_match_manual_execution_for_equivalent_and_divergent_receivers
+  def test_find_detect_swap_match_manual_execution_for_equivalent_and_divergent_receivers
     original_source = <<~RUBY
       class FinderService
         def self.array_find(items)
@@ -415,32 +415,32 @@ class TestE2EMutationComparison < Minitest::Test
     ) do |project_dir|
       expected_array_find = expected_mutation(
         file_path: "lib/finder_service.rb",
-        mutator: "alias_swap",
+        mutator: "find_detect_swap",
         expected_source: original_source.sub("items.find(&:even?)", "items.detect(&:even?)"),
         label: "equivalent receiver find -> detect"
       )
       expected_array_detect = expected_mutation(
         file_path: "lib/finder_service.rb",
-        mutator: "alias_swap",
+        mutator: "find_detect_swap",
         expected_source: original_source.sub("items.detect(&:even?)", "items.find(&:even?)"),
         label: "equivalent receiver detect -> find"
       )
       expected_store_find = expected_mutation(
         file_path: "lib/finder_service.rb",
-        mutator: "alias_swap",
+        mutator: "find_detect_swap",
         expected_source: original_source.sub("store.find(key)", "store.detect(key)"),
         label: "divergent receiver find -> detect"
       )
       expected_store_detect = expected_mutation(
         file_path: "lib/finder_service.rb",
-        mutator: "alias_swap",
+        mutator: "find_detect_swap",
         expected_source: original_source.sub("store.detect(key)", "store.find(key)"),
         label: "divergent receiver detect -> find"
       )
 
       config_yaml = <<~YAML
         enabled_mutators:
-          - alias_swap
+          - find_detect_swap
         disabled_mutators:
           - method_body
       YAML
@@ -466,19 +466,19 @@ class TestE2EMutationComparison < Minitest::Test
       assert_equal 1, report.cli_exit_status
       assert_equal 4, report.run_json.dig("summary", "ignored") # 4 disabled method_body only
 
-      # Divergent-only run exits 0 when all alias_swap mutations are killed
+      # Divergent-only run exits 0 when all find_detect_swap mutations are killed
       divergent_config_yaml = <<~YAML
         enabled_mutators:
-          - alias_swap
+          - find_detect_swap
         disabled_mutators:
           - method_body
         ignore:
           - method: FinderService.array_find
             mutators:
-              - alias_swap
+              - find_detect_swap
           - method: FinderService.array_detect
             mutators:
-              - alias_swap
+              - find_detect_swap
       YAML
       divergent_report = compare_cli_with_manual(
         project_dir: project_dir,
@@ -493,7 +493,7 @@ class TestE2EMutationComparison < Minitest::Test
     end
   end
 
-  def test_alias_swap_shorthand_preserves_key_and_matches_manual_execution
+  def test_find_detect_swap_shorthand_preserves_key_and_matches_manual_execution
     original_source = <<~RUBY
       class ShorthandHolder
         def initialize(find_val, detect_val)
@@ -546,19 +546,19 @@ class TestE2EMutationComparison < Minitest::Test
     ) do |project_dir|
       expected_hash = expected_mutation(
         file_path: "lib/shorthand_holder.rb",
-        mutator: "alias_swap",
+        mutator: "find_detect_swap",
         expected_source: original_source.sub("{find:}", "{find: detect}"),
         label: "shorthand hash {find:} -> {find: detect}"
       )
       expected_kw = expected_mutation(
         file_path: "lib/shorthand_holder.rb",
-        mutator: "alias_swap",
+        mutator: "find_detect_swap",
         expected_source: original_source.sub("consume(detect:)", "consume(detect: find)"),
         label: "shorthand keyword consume(detect:) -> consume(detect: find)"
       )
       config_yaml = <<~YAML
         enabled_mutators:
-          - alias_swap
+          - find_detect_swap
         disabled_mutators:
           - method_body
           - collection_empty

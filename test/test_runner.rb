@@ -157,14 +157,14 @@ class TestRunner < Minitest::Test
   def test_optional_mutators_are_not_invoked_or_counted_as_ignored_when_unselected
     Dir.mktmpdir do |dir|
       FileUtils.mkdir_p(File.join(dir, "lib"))
-      File.write(File.join(dir, "lib/finder.rb"), <<~RUBY)
-        class Finder
-          def self.first_even(items)
-            items.find(&:even?)
+      File.write(File.join(dir, "lib/mapper.rb"), <<~RUBY)
+        class Mapper
+          def self.to_strings(items)
+            items.map(&:to_s)
           end
 
-          def self.first_odd(items)
-            items.detect(&:odd?)
+          def self.to_symbols(items)
+            items.collect(&:to_sym)
           end
         end
       RUBY
@@ -186,7 +186,7 @@ class TestRunner < Minitest::Test
         # Default config: alias_swap is not instantiated/called and not counted in ignored_count
         default_config = Rbymtnts::Config.load(root: dir, list: true)
         default_list = Rbymtnts::Runner.new(config: default_config, root: dir).list
-        assert_equal %w[method_body method_body], default_list.mutations.map(&:mutator)
+        assert_equal %w[method_body method_call method_body], default_list.mutations.map(&:mutator)
         assert_equal 0, default_list.ignored_count
         assert_equal 0, alias_swap_new_calls
         assert_equal 0, alias_swap_mutate_calls
@@ -196,30 +196,30 @@ class TestRunner < Minitest::Test
           disabled_mutators:
             - alias_swap
           ignore:
-            - path: lib/finder.rb
+            - path: lib/mapper.rb
               mutators:
                 - alias_swap
         YAML
         disabled_config = Rbymtnts::Config.load(root: dir, list: true)
         disabled_list = Rbymtnts::Runner.new(config: disabled_config, root: dir).list
-        assert_equal %w[method_body method_body], disabled_list.mutations.map(&:mutator)
+        assert_equal %w[method_body method_call method_body], disabled_list.mutations.map(&:mutator)
         assert_equal 0, disabled_list.ignored_count
         assert_equal 0, alias_swap_new_calls
         assert_equal 0, alias_swap_mutate_calls
 
         # Enabling alias_swap invokes it and applies ignore rules and inline directives
-        File.write(File.join(dir, "lib/finder.rb"), <<~RUBY)
-          class Finder
-            def self.first_even(items)
-              items.find(&:even?)
+        File.write(File.join(dir, "lib/mapper.rb"), <<~RUBY)
+          class Mapper
+            def self.to_strings(items)
+              items.map(&:to_s)
             end
 
-            def self.first_odd(items)
-              items.detect(&:odd?) # rbymtnts:disable alias_swap -- intentional
+            def self.to_symbols(items)
+              items.collect(&:to_sym) # rbymtnts:disable alias_swap -- intentional
             end
 
-            def self.second_even(items)
-              items.find(&:even?)
+            def self.to_integers(items)
+              items.collect(&:to_i)
             end
           end
         RUBY
@@ -228,8 +228,9 @@ class TestRunner < Minitest::Test
             - alias_swap
           disabled_mutators:
             - method_body
+            - method_call
           ignore:
-            - method: Finder.second_even
+            - method: Mapper.to_integers
               mutators:
                 - alias_swap
         YAML
@@ -239,13 +240,110 @@ class TestRunner < Minitest::Test
         assert_operator alias_swap_mutate_calls, :>, 0
         assert_equal 1, enabled_list.mutations.size
         assert_equal "alias_swap", enabled_list.mutations.first.mutator
-        assert_equal "Finder.first_even", enabled_list.mutations.first.method_scope
-        assert_equal "find", enabled_list.mutations.first.original
-        assert_equal "detect", enabled_list.mutations.first.replacement
-        # Ignored: 3 method_body (disabled_mutators) + 1 alias_swap (inline comment) + 1 alias_swap (ignore rule)
-        assert_equal 5, enabled_list.ignored_count
+        assert_equal "Mapper.to_strings", enabled_list.mutations.first.method_scope
+        assert_equal "map", enabled_list.mutations.first.original
+        assert_equal "collect", enabled_list.mutations.first.replacement
+        # Ignored: 3 method_body + 1 method_call (disabled_mutators) + 1 alias_swap (inline comment) + 1 alias_swap (ignore rule)
+        assert_equal 6, enabled_list.ignored_count
       ensure
         Rbymtnts::Mutators::AliasSwap.singleton_class.remove_method(:new)
+      end
+    end
+  end
+
+  def test_runner_selects_find_detect_swap_independently_from_alias_swap
+    Dir.mktmpdir do |dir|
+      FileUtils.mkdir_p(File.join(dir, "lib"))
+      File.write(File.join(dir, "lib/finder.rb"), <<~RUBY)
+        class Finder
+          def self.first_even(items)
+            items.find(&:even?)
+          end
+
+          def self.first_odd(items)
+            items.detect(&:odd?) # rbymtnts:disable find_detect_swap -- intentional
+          end
+
+          def self.second_even(items)
+            items.find(&:even?)
+          end
+
+          def self.labels(items)
+            items.map(&:to_s)
+          end
+        end
+      RUBY
+
+      find_detect_new_calls = 0
+      find_detect_mutate_calls = 0
+      original_new = Rbymtnts::Mutators::FindDetectSwap.method(:new)
+      Rbymtnts::Mutators::FindDetectSwap.define_singleton_method(:new) do |*args, **kwargs, &block|
+        find_detect_new_calls += 1
+        instance = original_new.call(*args, **kwargs, &block)
+        instance.define_singleton_method(:mutate) do |node|
+          find_detect_mutate_calls += 1
+          super(node)
+        end
+        instance
+      end
+
+      begin
+        # Default config: find_detect_swap is not instantiated/called and not counted in ignored_count
+        File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+          disabled_mutators:
+            - method_body
+            - method_call
+        YAML
+        default_config = Rbymtnts::Config.load(root: dir, list: true)
+        default_list = Rbymtnts::Runner.new(config: default_config, root: dir).list
+        assert_empty default_list.mutations
+        assert_equal 5, default_list.ignored_count # 4 method_body + 1 method_call only
+        assert_equal 0, find_detect_new_calls
+        assert_equal 0, find_detect_mutate_calls
+
+        # Enabling only alias_swap emits map -> collect only and does not instantiate find_detect_swap
+        File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+          enabled_mutators:
+            - alias_swap
+          disabled_mutators:
+            - method_body
+            - method_call
+            - find_detect_swap
+          ignore:
+            - method: Finder.second_even
+              mutators:
+                - find_detect_swap
+        YAML
+        alias_only_config = Rbymtnts::Config.load(root: dir, list: true)
+        alias_only_list = Rbymtnts::Runner.new(config: alias_only_config, root: dir).list
+        assert_equal [["Finder.labels", "alias_swap", "map", "collect"]],
+          alias_only_list.mutations.map { |m| [m.method_scope, m.mutator, m.original, m.replacement] }
+        assert_equal 5, alias_only_list.ignored_count # 4 method_body + 1 method_call only
+        assert_equal 0, find_detect_new_calls
+        assert_equal 0, find_detect_mutate_calls
+
+        # Enabling find_detect_swap runs it and applies inline directive and ignore rule
+        File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+          enabled_mutators:
+            - find_detect_swap
+          disabled_mutators:
+            - method_body
+            - method_call
+          ignore:
+            - method: Finder.second_even
+              mutators:
+                - find_detect_swap
+        YAML
+        fd_config = Rbymtnts::Config.load(root: dir, list: true)
+        fd_list = Rbymtnts::Runner.new(config: fd_config, root: dir).list
+        assert_equal 1, find_detect_new_calls
+        assert_operator find_detect_mutate_calls, :>, 0
+        assert_equal [["Finder.first_even", "find_detect_swap", "find", "detect"]],
+          fd_list.mutations.map { |m| [m.method_scope, m.mutator, m.original, m.replacement] }
+        # Ignored: 4 method_body + 1 method_call + 1 find_detect_swap (inline) + 1 find_detect_swap (ignore rule)
+        assert_equal 7, fd_list.ignored_count
+      ensure
+        Rbymtnts::Mutators::FindDetectSwap.singleton_class.remove_method(:new)
       end
     end
   end
@@ -350,7 +448,7 @@ class TestRunner < Minitest::Test
         RUBY
         File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
           enabled_mutators:
-            - alias_swap
+            - find_detect_swap
           disabled_mutators:
             - method_body
         YAML
@@ -371,7 +469,7 @@ class TestRunner < Minitest::Test
 
         config = Rbymtnts::Config.load(root: dir, list: true, uncommitted: true)
         list_result = Rbymtnts::Runner.new(config: config, root: dir).list
-        assert_equal [["lib/finder.rb", 7, "alias_swap", "detect", "find"]],
+        assert_equal [["lib/finder.rb", 7, "find_detect_swap", "detect", "find"]],
           list_result.mutations.map { |m| [m.file_path, m.start_line, m.mutator, m.original, m.replacement] }
         assert_equal 1, list_result.ignored_count
       end

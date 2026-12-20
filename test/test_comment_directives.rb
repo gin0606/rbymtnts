@@ -126,13 +126,13 @@ class TestCommentDirectives < Minitest::Test
 
   def test_directives_accept_optional_mutator_names
     source = <<~RUBY
-      xs.find(&:even?) # rbymtnts:disable alias_swap -- known equivalent
+      xs.map(&:to_s) # rbymtnts:disable alias_swap -- known equivalent
       # rbymtnts:disable-next-line alias_swap
-      xs.detect(&:odd?)
+      xs.collect(&:to_s)
       # rbymtnts:disable alias_swap
-      xs.find(&:nil?)
+      xs.select(&:nil?)
       # rbymtnts:enable alias_swap
-      xs.detect(&:nil?)
+      xs.filter(&:nil?)
       xs.count # rbymtnts:disable cardinality_swap -- equivalent on Array
       # rbymtnts:disable-next-line cardinality_swap
       xs.size
@@ -140,6 +140,13 @@ class TestCommentDirectives < Minitest::Test
       xs.length
       # rbymtnts:enable cardinality_swap
       xs.count
+      xs.find(&:even?) # rbymtnts:disable find_detect_swap -- known equivalent
+      # rbymtnts:disable-next-line find_detect_swap
+      xs.detect(&:odd?)
+      # rbymtnts:disable find_detect_swap
+      xs.find(&:nil?)
+      # rbymtnts:enable find_detect_swap
+      xs.detect(&:nil?)
     RUBY
 
     directives = Rbymtnts::CommentDirectives.parse(source, file_path: "lib/alias.rb")
@@ -147,6 +154,7 @@ class TestCommentDirectives < Minitest::Test
     assert directives.disabled?(1, "alias_swap")
     refute directives.disabled?(1, "method_call")
     refute directives.disabled?(1, "cardinality_swap")
+    refute directives.disabled?(1, "find_detect_swap")
     assert directives.disabled?(3, "alias_swap")
     assert directives.disabled?(5, "alias_swap")
     refute directives.disabled?(7, "alias_swap")
@@ -155,6 +163,11 @@ class TestCommentDirectives < Minitest::Test
     assert directives.disabled?(10, "cardinality_swap")
     assert directives.disabled?(12, "cardinality_swap")
     refute directives.disabled?(14, "cardinality_swap")
+    assert directives.disabled?(15, "find_detect_swap")
+    refute directives.disabled?(15, "alias_swap")
+    assert directives.disabled?(17, "find_detect_swap")
+    assert directives.disabled?(19, "find_detect_swap")
+    refute directives.disabled?(21, "find_detect_swap")
   end
 
   def test_directives_accept_numeric_and_string_literal_mutator_names
