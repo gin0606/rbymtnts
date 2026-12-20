@@ -968,6 +968,26 @@ class TestMutators < Minitest::Test
     assert_equal 1, rescue_mutations.size
     assert_equal "def fallback\n  nil\nend\n", rescue_mutations.first.apply(heredoc_rescue)
 
+    heredoc_interp = "def interp(x)\n  <<~TXT\n    hello \#{x}\n  TXT\nend\n"
+    interp_mutations = generator.generate("lib/heredoc_interp.rb", heredoc_interp)
+    assert_equal 1, interp_mutations.size
+    assert_equal "def interp(x)\n  nil\nend\n", interp_mutations.first.apply(heredoc_interp)
+
+    heredoc_xstring = "def cmd\n  <<~`CMD`\n    echo hi\n  CMD\nend\n"
+    xstring_mutations = generator.generate("lib/heredoc_xstring.rb", heredoc_xstring)
+    assert_equal 1, xstring_mutations.size
+    assert_equal "def cmd\n  nil\nend\n", xstring_mutations.first.apply(heredoc_xstring)
+
+    heredoc_interp_xstring = "def cmd_interp(x)\n  <<~`CMD`\n    echo \#{x}\n  CMD\nend\n"
+    interp_xstring_mutations = generator.generate("lib/heredoc_interp_xstring.rb", heredoc_interp_xstring)
+    assert_equal 1, interp_xstring_mutations.size
+    assert_equal "def cmd_interp(x)\n  nil\nend\n", interp_xstring_mutations.first.apply(heredoc_interp_xstring)
+
+    heredoc_modifier = "def mod_pair\n  <<~FIRST if <<~SECOND\n    first\n  FIRST\n    second\n  SECOND\nend\n"
+    modifier_mutations = generator.generate("lib/heredoc_modifier.rb", heredoc_modifier)
+    assert_equal 1, modifier_mutations.size
+    assert_equal "def mod_pair\n  nil\nend\n", modifier_mutations.first.apply(heredoc_modifier)
+
     # Character literals (?a) have opening_loc "?" and closing_loc nil, not heredoc openers
     char_literal_src = "def char\n  ?a\nend\n"
     char_mutations = generator.generate("lib/char_lit.rb", char_literal_src)
@@ -977,6 +997,7 @@ class TestMutators < Minitest::Test
     # Endless def heredoc or heredoc closing after `end` is skipped safely
     assert_equal [], generator.generate("lib/endless_hd.rb", "def f = <<~TXT\n  hello\nTXT\n")
     assert_equal [], generator.generate("lib/after_end_hd.rb", "def f; <<~TXT; end\nhello\nTXT\n")
+    assert_equal [], generator.generate("lib/after_end_merge_hd.rb", "def f; <<~TXT; end; def g\nhello\nTXT\n\nend\n")
     assert_equal [], generator.generate("lib/rescue_hd.rb", "def f; 1; rescue; <<~TXT; end\nhello\nTXT\n")
     assert_equal [], generator.generate("lib/rescue_body_hd.rb", "def f; <<~TXT; rescue; 2; end\nhello\nTXT\n")
   end
