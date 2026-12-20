@@ -438,6 +438,17 @@ class TestMutators < Minitest::Test
     assert_equal 'Unknown mutator: "unknown_mutator"', error.message
   end
 
+  def test_generator_for_mutators_and_mutators_build_reject_unknown_mutator_names
+    assert_equal %w[boolean alias_swap cardinality_swap],
+      Rbymtnts::Mutators.build(%w[boolean alias_swap cardinality_swap]).map(&:name)
+
+    build_error = assert_raises(ArgumentError) { Rbymtnts::Mutators.build(["unknown_mutator"]) }
+    assert_equal 'Unknown mutator: "unknown_mutator"', build_error.message
+
+    generator_error = assert_raises(ArgumentError) { Rbymtnts::Generator.for_mutators(["missing_mutator"]) }
+    assert_equal 'Unknown mutator: "missing_mutator"', generator_error.message
+  end
+
   def test_alias_swap_mutator_swaps_find_and_detect_in_both_directions
     source = <<~RUBY
       # 日本語コメント
