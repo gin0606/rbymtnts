@@ -971,8 +971,12 @@ module Rbymtnts
 
       def scope_roots: (Prism::Node node) -> Array[Prism::Node]
       def scope_nodes: (Prism::Node root) -> Array[Prism::Node]
-      def clause_to_nil: (Prism::RescueNode clause, LexicalScope::Index index) -> [Prism::Location, String]?
+      def return_rescue_clauses: (Prism::Node node) -> Array[Prism::RescueNode]
+      def return_begin_for: (Prism::Node node) -> Prism::BeginNode?
+      def clause_to_nil: (Prism::RescueNode clause, LexicalScope::Index index, Prism::Node? return_scope) -> [Prism::Location, String]?
       def fallback_to_nil: (Prism::RescueModifierNode modifier, LexicalScope::Index index) -> [Prism::Location, String]?
+      def equivalent_nil_body?: (Array[Prism::Node] statements, Prism::Node? return_scope) -> bool
+      def nil_exit?: (Prism::Node node, Prism::Node scope) -> bool
       def nil_only?: (Array[Prism::Node] statements) -> bool
       def removable?: (Prism::Node node, LexicalScope::Index index) -> bool
     end

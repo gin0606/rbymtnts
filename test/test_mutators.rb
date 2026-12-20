@@ -8156,7 +8156,7 @@ class TestMutators < Minitest::Test
             items.each do |item|
               yield parse(item)
             rescue ParseError
-              next
+              next :skip
             end
             handler = -> do
               run
@@ -8200,7 +8200,7 @@ class TestMutators < Minitest::Test
         # another rescue clause before that clause's body
         [22, "Feed::Reader#each", "begin\n          reconnect\n        rescue IOError\n          close\n        end"],
         [25, "Feed::Reader#each", "close"],
-        [12, "Feed::Reader#each", "next"],
+        [12, "Feed::Reader#each", "next :skip"],
         [17, "Feed::Reader#each", "return e"],
         [30, "Feed::Reader#size", "-1"],
         [33, "Feed::Reader#first", "default_item"],
@@ -8282,7 +8282,7 @@ class TestMutators < Minitest::Test
       "begin\n  a\nrescue\n  nil; nil\nend\n" => [],
       "a rescue nil\n" => [],
       "def f = a rescue nil\n" => [],
-      # A body that returns nil some other way still changes
+      # A top-level return nil (outside def/->) or a body with a preceding statement still changes
       "begin\n  a\nrescue\n  return nil\nend\n" => ["begin\n  a\nrescue\n  nil\nend\n"],
       "begin\n  a\nrescue\n  log\n  nil\nend\n" => ["begin\n  a\nrescue\n  nil\n  \nend\n"],
       # A body or a fallback holding a heredoc stays; removing it would leave the heredoc's body behind as code
@@ -8297,6 +8297,97 @@ class TestMutators < Minitest::Test
       "begin\n  a\nrescue\n  b\n=begin\nnote\n=end\nend\n" => ["begin\n  a\nrescue\n  nil\n=begin\nnote\n=end\nend\n"]
     }
     cases.each do |code, expected|
+      assert_equal expected, Rbymtnts::Generator.for_mutators(["rescue_body"]).generate("lib/a.rb", code).map { |m| m.apply(code) }, code
+    end
+  end
+
+  def test_rescue_body_skips_equivalent_parentheses_return_and_next_bodies
+    skipped = [
+      # Empty parentheses and nil/() compounds in rescue clauses and modifiers
+      "begin\n  a\nrescue\n  ()\nend\n",
+      "begin\n  a\nrescue\n  (())\nend\n",
+      "begin\n  a\nrescue\n  (nil)\nend\n",
+      "begin\n  a\nrescue\n  (nil; ())\nend\n",
+      "begin\n  a\nrescue\n  nil\n  ()\n  (nil)\nend\n",
+      "a rescue ()\n",
+      "a rescue (())\n",
+      "a rescue (nil)\n",
+      "a rescue (nil; ())\n",
+      "def f = a rescue ()\n",
+      # Return-directly-connected BeginNode in DefNode and LambdaNode with return / return nil / return ()
+      "def f\n  a\nrescue\n  return\nend\n",
+      "def f\n  a\nrescue\n  return nil\nend\n",
+      "def f\n  a\nrescue\n  return ()\nend\n",
+      "def f\n  a\nrescue\n  return()\nend\n",
+      "def f\n  a\nrescue\n  return (nil; ())\nend\n",
+      "def f\n  a\nrescue\n  nil\n  ()\n  return nil\nend\n",
+      "def f\n  a\nrescue A\n  return\nrescue B\n  return nil\nend\n",
+      "def f\n  a\nrescue\n  return nil\nensure\n  cleanup\nend\n",
+      "def f\n  a\nrescue\n  return nil\nelse\n  :ok\nensure\n  cleanup\nend\n",
+      "def f\n  x\n  begin\n    a\n  rescue\n    return nil\n  end\nend\n",
+      "def f\n  x\n  (begin\n    a\n  rescue\n    return\n  end)\nend\n",
+      "def f = (begin; a; rescue; return nil; end)\n",
+      "-> do\n  a\nrescue\n  return\nend\n",
+      "-> {\n  x\n  (begin\n    a\n  rescue\n    return nil\n  end)\n}\n",
+      "-> do\n  a\nrescue\n  return nil\nensure\n  cleanup\nend\n",
+      # Return-directly-connected BeginNode in BlockNode and LambdaNode with next / next nil / next ()
+      "items.each do |item|\n  parse(item)\nrescue ParseError\n  next\nend\n",
+      "items.each do\n  a\nrescue\n  next nil\nend\n",
+      "items.each do\n  a\nrescue\n  next ()\nend\n",
+      "items.each do\n  a\nrescue\n  next()\nend\n",
+      "items.each do\n  a\nrescue\n  nil\n  ()\n  next (nil)\nend\n",
+      "items.each do\n  a\nrescue A\n  next\nrescue B\n  next nil\nend\n",
+      "items.each do\n  a\nrescue\n  next nil\nensure\n  cleanup\nend\n",
+      "items.each {\n  x\n  (begin\n    a\n  rescue\n    next nil\n  end)\n}\n",
+      "-> do\n  a\nrescue\n  next\nend\n",
+      "-> {\n  x\n  (begin\n    a\n  rescue\n    next nil\n  end)\n}\n",
+      "-> do\n  a\nrescue\n  next nil\nensure\n  cleanup\nend\n"
+    ]
+    skipped.each do |code|
+      assert_equal [], Rbymtnts::Generator.for_mutators(["rescue_body"]).generate("lib/a.rb", code), code
+    end
+
+    mutated = {
+      # Parenthesized or multi-statement bodies with non-nil expressions
+      "begin\n  a\nrescue\n  (b)\nend\n" => ["begin\n  a\nrescue\n  nil\nend\n"],
+      "begin\n  a\nrescue\n  (b; nil)\nend\n" => ["begin\n  a\nrescue\n  nil\nend\n"],
+      "begin\n  a\nrescue\n  (nil; b)\nend\n" => ["begin\n  a\nrescue\n  nil\nend\n"],
+      "begin\n  a\nrescue\n  b\n  ()\nend\n" => ["begin\n  a\nrescue\n  nil\n  \nend\n"],
+      "a rescue (b; nil)\n" => ["a rescue nil\n"],
+      "a rescue (nil; b)\n" => ["a rescue nil\n"],
+      # Non-local return in BlockNode and loop-scoped next in DefNode
+      "items.each do\n  a\nrescue\n  return\nend\n" => ["items.each do\n  a\nrescue\n  nil\nend\n"],
+      "items.each do\n  a\nrescue\n  return nil\nend\n" => ["items.each do\n  a\nrescue\n  nil\nend\n"],
+      "def f\n  while cond\n    begin\n      a\n    rescue\n      next nil\n    end\n  end\nend\n" => ["def f\n  while cond\n    begin\n      a\n    rescue\n      nil\n    end\n  end\nend\n"],
+      # Preceding side effects, non-nil or multi/splat exit arguments, or non-trailing return
+      "def f\n  a\nrescue => e\n  log(e)\n  return nil\nend\n" => ["def f\n  a\nrescue => e\n  nil\n  \nend\n"],
+      "def f\n  a\nrescue\n  nil\n  log\n  return nil\nend\n" => ["def f\n  a\nrescue\n  nil\n  \n  \nend\n"],
+      "def f\n  a\nrescue => e\n  return e\nend\n" => ["def f\n  a\nrescue => e\n  nil\nend\n"],
+      "def f\n  a\nrescue\n  return nil, nil\nend\n" => ["def f\n  a\nrescue\n  nil\nend\n"],
+      "def f\n  a\nrescue\n  return *nil\nend\n" => ["def f\n  a\nrescue\n  nil\nend\n"],
+      "def f\n  a\nrescue\n  return\n  nil\nend\n" => ["def f\n  a\nrescue\n  nil\n  \nend\n"],
+      "items.each do\n  a\nrescue => e\n  log(e)\n  next nil\nend\n" => ["items.each do\n  a\nrescue => e\n  nil\n  \nend\n"],
+      "items.each do\n  a\nrescue\n  next 0\nend\n" => ["items.each do\n  a\nrescue\n  nil\nend\n"],
+      "items.each do\n  a\nrescue\n  next nil, nil\nend\n" => ["items.each do\n  a\nrescue\n  nil\nend\n"],
+      "items.each do\n  a\nrescue\n  next *nil\nend\n" => ["items.each do\n  a\nrescue\n  nil\nend\n"],
+      # Explicit begin followed by another statement, inside loops/conditionals/ensure/nested begin/defaults, or rescue modifier
+      "def f\n  begin\n    a\n  rescue\n    return nil\n  end\n  after\nend\n" => ["def f\n  begin\n    a\n  rescue\n    nil\n  end\n  after\nend\n"],
+      "def f\n  (begin\n    a\n  rescue\n    return nil\n  end; after)\nend\n" => ["def f\n  (begin\n    a\n  rescue\n    nil\n  end; after)\nend\n"],
+      "def f\n  begin\n    a\n  rescue\n    return nil\n  end while cond\nend\n" => ["def f\n  begin\n    a\n  rescue\n    nil\n  end while cond\nend\n"],
+      "def f\n  if cond\n    begin\n      a\n    rescue\n      return nil\n    end\n  end\nend\n" => ["def f\n  if cond\n    begin\n      a\n    rescue\n      nil\n    end\n  end\nend\n"],
+      "def f\n  a\nrescue\n  nil\nensure\n  begin\n    cleanup\n  rescue\n    return nil\n  end\nend\n" => ["def f\n  a\nrescue\n  nil\nensure\n  begin\n    cleanup\n  rescue\n    nil\n  end\nend\n"],
+      "def f\n  begin\n    a\n  rescue Inner\n    return nil\n  end\nrescue Outer\n  nil\nelse\n  :ok\nend\n" => ["def f\n  begin\n    a\n  rescue Inner\n    nil\n  end\nrescue Outer\n  nil\nelse\n  :ok\nend\n"],
+      "def f(x = (begin; a; rescue; return nil; end))\n  x\nend\n" => ["def f(x = (begin; a; rescue; nil; end))\n  x\nend\n"],
+      "def f\n  a rescue return\nend\n" => ["def f\n  a rescue nil\nend\n"],
+      "def f\n  a rescue return nil\nend\n" => ["def f\n  a rescue nil\nend\n"],
+      "items.each do\n  begin\n    a\n  rescue\n    next nil\n  end\n  after\nend\n" => ["items.each do\n  begin\n    a\n  rescue\n    nil\n  end\n  after\nend\n"],
+      "items.each do\n  while cond\n    begin\n      a\n    rescue\n      next nil\n    end\n  end\nend\n" => ["items.each do\n  while cond\n    begin\n      a\n    rescue\n      nil\n    end\n  end\nend\n"],
+      "items.each do\n  until cond\n    begin\n      a\n    rescue\n      next nil\n    end\n  end\nend\n" => ["items.each do\n  until cond\n    begin\n      a\n    rescue\n      nil\n    end\n  end\nend\n"],
+      "items.each do\n  for x in xs\n    begin\n      a\n    rescue\n      next nil\n    end\n  end\nend\n" => ["items.each do\n  for x in xs\n    begin\n      a\n    rescue\n      nil\n    end\n  end\nend\n"],
+      "items.each do\n  begin\n    a\n  rescue\n    next nil\n  end while cond\nend\n" => ["items.each do\n  begin\n    a\n  rescue\n    nil\n  end while cond\nend\n"],
+      "items.each { a rescue next nil }\n" => ["items.each { a rescue nil }\n"]
+    }
+    mutated.each do |code, expected|
       assert_equal expected, Rbymtnts::Generator.for_mutators(["rescue_body"]).generate("lib/a.rb", code).map { |m| m.apply(code) }, code
     end
   end
