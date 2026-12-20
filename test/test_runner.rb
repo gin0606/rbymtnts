@@ -874,6 +874,110 @@ class TestRunner < Minitest::Test
     end
   end
 
+  def test_diff_mode_mutates_only_changed_lines_of_minus_diff_targets_and_preserves_git_error_priority
+    with_clean_git_env do
+      Dir.mktmpdir do |dir|
+        init_git_repo(dir)
+        FileUtils.mkdir_p(File.join(dir, "lib"))
+        FileUtils.mkdir_p(File.join(dir, "bin"))
+        FileUtils.mkdir_p(File.join(dir, "assets"))
+        File.write(File.join(dir, ".gitattributes"), <<~ATTR)
+          lib/target.rb -diff
+          bin/tool -diff
+          lib/excluded.rb -diff
+          lib/copy_excluded.rb -diff
+        ATTR
+        File.write(File.join(dir, "lib/target.rb"), <<~RUBY)
+          class Target
+            def unchanged
+              true
+            end
+
+            def changed
+              true
+            end
+          end
+        RUBY
+        File.write(File.join(dir, "bin/tool"), "def run_tool\n  true\nend\n")
+        File.write(File.join(dir, "lib/excluded.rb"), "def ex\n  true\nend\n")
+        File.write(File.join(dir, "lib/copy_excluded.rb"), "def copy_ex\n  true\nend\n")
+        File.binwrite(File.join(dir, "assets/logo.png"), "\x89PNG\r\n\x1a\n\x00\x01".b)
+        File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+          test_command: rake test
+          paths:
+            - lib
+            - bin/tool
+          exclude:
+            - lib/excluded.rb
+          copy_exclude:
+            - lib/copy_excluded.rb
+        YAML
+        run_git!(dir, "add", ".")
+        run_git!(dir, "commit", "-m", "initial")
+
+        File.write(File.join(dir, "lib/target.rb"), <<~RUBY)
+          class Target
+            def unchanged
+              true
+            end
+
+            def changed
+              false
+            end
+          end
+        RUBY
+        File.write(File.join(dir, "bin/tool"), "def run_tool\n  false\nend\n")
+        File.write(File.join(dir, "lib/excluded.rb"), "def ex\n  false\nend\n")
+        File.write(File.join(dir, "lib/copy_excluded.rb"), "def copy_ex\n  false\nend\n")
+        File.binwrite(File.join(dir, "assets/logo.png"), "\x89PNG\r\n\x1a\n\x00\x02".b)
+
+        config = Rbymtnts::Config.load(root: dir, uncommitted: true)
+        list_result = Rbymtnts::Runner.new(config: config, root: dir).list
+        found = list_result.mutations.map { |m| [m.file_path, m.start_line, m.end_line, m.mutator] }
+        assert_equal(
+          [
+            ["bin/tool", 2, 2, "method_body"],
+            ["bin/tool", 2, 2, "boolean"],
+            ["lib/target.rb", 7, 7, "method_body"],
+            ["lib/target.rb", 7, 7, "boolean"]
+          ],
+          found
+        )
+
+        # Commit target changes so only excluded/copy_excluded -diff .rb files and logo.png remain modified:
+        # Runner must pass FileFinder-filtered targets so stage 2 never runs git diff --text
+        run_git!(dir, "add", "lib/target.rb", "bin/tool")
+        run_git!(dir, "commit", "-m", "commit target changes")
+
+        git_commands = []
+        original_new = Rbymtnts::GitDiff.method(:new)
+        Rbymtnts::GitDiff.define_singleton_method(:new) do |*args, **kwargs, &block|
+          instance = original_new.call(*args, **kwargs, &block)
+          instance.define_singleton_method(:capture_git) do |*git_args|
+            git_commands << git_args
+            super(*git_args)
+          end
+          instance
+        end
+        begin
+          excluded_only_result = Rbymtnts::Runner.new(config: config, root: dir).list
+        ensure
+          Rbymtnts::GitDiff.singleton_class.remove_method(:new)
+        end
+        assert_empty excluded_only_result.mutations
+        assert git_commands.any? { |args| args.include?("--numstat") }
+        refute git_commands.any? { |args| args.include?("--text") }
+      end
+
+      # Non-git directory with a missing explicit path must still raise GitError before FileFinder ConfigError
+      Dir.mktmpdir do |non_git_dir|
+        config = Rbymtnts::Config.load(root: non_git_dir, paths: ["lib/missing.rb"], list: true, uncommitted: true)
+        err = assert_raises(Rbymtnts::GitError) { Rbymtnts::Runner.new(config: config, root: non_git_dir).list }
+        assert_match(/Not a git repository/, err.message)
+      end
+    end
+  end
+
   def test_sequential_run_sets_worker_1_without_test_env_number_and_emits_progress
     Dir.mktmpdir do |dir|
       create_sample_file(dir)

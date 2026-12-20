@@ -865,6 +865,102 @@ class TestE2ECLI < Minitest::Test
     end
   end
 
+  def test_git_diff_targets_changed_lines_of_minus_diff_ruby_files_alongside_non_target_binaries
+    with_clean_git_env do
+      Dir.mktmpdir do |dir|
+        init_git_repo(dir)
+        test_cmd = "#{RbConfig.ruby} -Ilib:test test/attr_test.rb"
+
+        write_file(dir, ".gitattributes", <<~ATTR)
+          lib/attr_target.rb -diff
+          lib/attr_excluded.rb -diff
+        ATTR
+        write_file(dir, "lib/attr_target.rb", <<~RUBY)
+          class AttrTarget
+            def self.untouched_flag
+              true
+            end
+
+            def self.changed_value(a, b)
+              unchanged = a > 0
+              result = b + 1
+              unchanged ? result : 0
+            end
+          end
+        RUBY
+        write_file(dir, "lib/attr_excluded.rb", "class AttrExcluded\n  def self.val\n    true\n  end\nend\n")
+        FileUtils.mkdir_p(File.join(dir, "assets"))
+        File.binwrite(File.join(dir, "assets/logo.png"), "\x89PNG\r\n\x1a\n\x00\x01".b)
+        write_file(dir, "test/attr_test.rb", <<~RUBY)
+          require "minitest/autorun"
+          require "attr_target"
+
+          class AttrTest < Minitest::Test
+            def test_changed_line_only
+              # Deliberately omits untouched_flag and a <= 0 so any mutation outside
+              # the changed line would survive and fail the CLI run.
+              assert_equal 12, AttrTarget.changed_value(5, 2)
+            end
+          end
+        RUBY
+        write_file(dir, ".rbymtnts.yml", <<~YAML)
+          test_command: "#{test_cmd}"
+          exclude:
+            - lib/attr_excluded.rb
+        YAML
+        run_git!(dir, "add", ".")
+        run_git!(dir, "commit", "-m", "initial")
+
+        run_git!(dir, "checkout", "-b", "feature")
+
+        # Modify only line 8 of lib/attr_target.rb, plus excluded -diff file and non-target binary asset
+        write_file(dir, "lib/attr_target.rb", <<~RUBY)
+          class AttrTarget
+            def self.untouched_flag
+              true
+            end
+
+            def self.changed_value(a, b)
+              unchanged = a > 0
+              result = b + 10
+              unchanged ? result : 0
+            end
+          end
+        RUBY
+        write_file(dir, "lib/attr_excluded.rb", "class AttrExcluded\n  def self.val\n    false\n  end\nend\n")
+        File.binwrite(File.join(dir, "assets/logo.png"), "\x89PNG\r\n\x1a\n\x00\x02".b)
+
+        # --uncommitted --list and run
+        unc_list_out, unc_list_err, unc_list_status = run_cli(["--uncommitted", "--list"], chdir: dir)
+        assert_equal 0, unc_list_status.exitstatus, "stderr: #{unc_list_err}"
+        assert_equal "", unc_list_err
+        assert_includes unc_list_out, "lib/attr_target.rb:7-9 [method_body]"
+        assert_includes unc_list_out, "lib/attr_target.rb:8 [arithmetic] + -> -"
+        assert_includes unc_list_out, "lib/attr_target.rb:8 [numeric_literal] 10 -> 0"
+        assert_includes unc_list_out, "lib/attr_target.rb:8 [numeric_boundary] 10 -> 9"
+        assert_includes unc_list_out, "lib/attr_target.rb:8 [numeric_boundary] 10 -> 11"
+        refute_includes unc_list_out, "lib/attr_target.rb:3 ["
+        refute_includes unc_list_out, "lib/attr_target.rb:7 ["
+        refute_includes unc_list_out, "lib/attr_excluded.rb"
+        assert_includes unc_list_out, "Total: 5 mutations (ignored: 0)"
+
+        unc_out, unc_err, unc_status = run_cli(["--uncommitted"], chdir: dir)
+        assert_equal 0, unc_status.exitstatus, "stderr: #{unc_err}\nstdout: #{unc_out}"
+        assert_progress_only_stderr(unc_err, expected_total: 5, workers: 1)
+        assert_includes unc_out, "Summary: total=5 killed=5 survived=0 timeout=0 ignored=0 score=100.00%"
+
+        # Commit changes on feature and verify --base main detects the exact same 5 mutations
+        run_git!(dir, "add", ".")
+        run_git!(dir, "commit", "-m", "update minus-diff target and binary")
+
+        base_out, base_err, base_status = run_cli(["--base", "main"], chdir: dir)
+        assert_equal 0, base_status.exitstatus, "stderr: #{base_err}\nstdout: #{base_out}"
+        assert_progress_only_stderr(base_err, expected_total: 5, workers: 1)
+        assert_includes base_out, "Summary: total=5 killed=5 survived=0 timeout=0 ignored=0 score=100.00%"
+      end
+    end
+  end
+
   def test_git_diff_errors_exit_2
     with_clean_git_env do
       Dir.mktmpdir do |non_git_dir|

@@ -3,11 +3,18 @@ module Rbymtnts
     HUNK_HEADER: Regexp
     DIFF_HEADER: String
     PLUS_HEADER: String
+    BINARY_FILES_HEADER: String
     DEV_NULL: String
     B_PREFIX: String
+    RB_SUFFIX: String
     OCTAL_PREFIX: Regexp
+    MAX_PATHSPEC_BYTES: Integer
+    DIFF_BASE_ARGS: Array[String]
     GIT_PATH_ENV_VARS: Array[String]
+    GIT_DISABLED_BOOL_ENV_VARS: Array[String]
     SIMPLE_ESCAPES: Hash[String, String]
+
+    type target_paths_input = Array[String] | Set[String] | (^() -> Array[String])
 
     class Changes
       attr_reader tracked: Hash[String, Array[Range[Integer]]]
@@ -35,16 +42,24 @@ module Rbymtnts
     def self.normalize_range: (Range[Integer] range) -> Range[Integer]?
     def self.ranges_overlap?: (Array[Range[Integer]] ranges, Integer start_line, Integer end_line) -> bool
     def self.parse_diff: (String diff_text) -> Hash[String, Array[Range[Integer]]]
+    def self.parse_diff_with_binary_flag: (String diff_text) -> [Hash[String, Array[Range[Integer]]], bool]
+    def self.parse_numstat_binary_entries: (String numstat_output) -> Array[[String?, String]]
     private def self.parse_hunk_header: (String line) -> [Integer, Integer]?
     def self.parse_plus_path: (String line) -> String?
     private def self.unquote_c_path: (String raw) -> String?
     def self.decode_path: (String bytes) -> String
 
     def initialize: (?root: String) -> void
-    def collect: (?base: String?, ?uncommitted: bool) -> Changes
+    def collect: (?base: String?, ?uncommitted: bool, ?target_paths: target_paths_input?) -> Changes
 
     private
 
+    def merge_binary_diffs!: (Hash[String, Array[Range[Integer]]] tracked, String target_commit, target_paths_input? target_paths) -> void
+    def filter_binary_entries: (Array[[String?, String]] entries, target_paths_input? target_paths) -> Array[[String?, String]]
+    def resolve_target_byte_keys: (target_paths_input target_paths) -> Set[String]
+    def chunk_pathspecs: (Array[[String?, String]] entries, ?max_bytes: Integer) -> Array[Array[String]]
+    def run_numstat: (String target_commit) -> String
+    def run_text_diff: (String target_commit, Array[String] pathspecs) -> String
     def ensure_git_work_tree!: () -> void
     def resolve_commit: (String ref) -> String
     def resolve_merge_base: (String base) -> String

@@ -61,7 +61,7 @@ module Rbymtnts
     ) -> RunResult
     def discover_mutations: () -> [Hash[String, String], Array[Mutation], Integer, Integer, Array[IgnoredMutation]?]
     def filter_by_only_ids: (Array[Mutation] mutations) -> [Array[Mutation], Integer]
-    def collect_git_diff: () -> GitDiff::Changes?
+    def collect_git_diff: (?target_paths: GitDiff::target_paths_input?) -> GitDiff::Changes?
     def build_file_digests: (Hash[String, String] sources) -> Hash[String, String]
     def run_baselines: (String test_command, Array[Workspace] workspaces) -> Float
     def run_baseline: (String test_command, Workspace workspace, worker_number: Integer, multi_worker: bool) -> CommandRunner::Result

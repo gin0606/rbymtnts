@@ -132,21 +132,26 @@ module Rbymtnts
     end
 
     def discover_mutations
-      diff = collect_git_diff
-      target_ranges = FileFinder.new(
-        root: @root,
-        paths: @config.paths,
-        exclude: @config.exclude,
-        copy_exclude: @config.copy_exclude
-      ).find_with_ranges
-      target_ranges = target_ranges.select { |rel_path, _| diff.include_file?(rel_path) } if diff
+      target_ranges = nil #: Hash[String, :all | Array[Range[Integer]]]?
+      load_target_ranges = -> do
+        target_ranges ||= FileFinder.new(
+          root: @root,
+          paths: @config.paths,
+          exclude: @config.exclude,
+          copy_exclude: @config.copy_exclude
+        ).find_with_ranges
+      end
+
+      diff = collect_git_diff(target_paths: -> { load_target_ranges.call.keys })
+      resolved_target_ranges = load_target_ranges.call
+      resolved_target_ranges = resolved_target_ranges.select { |rel_path, _| diff.include_file?(rel_path) } if diff
 
       sources = {} #: Hash[String, String]
       mutations = [] #: Array[Mutation]
       ignored_count = 0
       ignored_mutations = @config.show_ignored? ? [] : nil #: Array[IgnoredMutation]?
 
-      target_ranges.each do |rel_path, path_ranges|
+      resolved_target_ranges.each do |rel_path, path_ranges|
         check_cancelled!
         source_bytes = File.binread(File.join(@root, rel_path))
         sources[rel_path] = source_bytes
@@ -188,10 +193,10 @@ module Rbymtnts
       [filtered, (requested - matched).size]
     end
 
-    def collect_git_diff
+    def collect_git_diff(target_paths: nil)
       return nil unless @config.diff_mode?
 
-      GitDiff.new(root: @root).collect(base: @config.base, uncommitted: @config.uncommitted?)
+      GitDiff.new(root: @root).collect(base: @config.base, uncommitted: @config.uncommitted?, target_paths: target_paths)
     end
 
     def build_file_digests(sources)

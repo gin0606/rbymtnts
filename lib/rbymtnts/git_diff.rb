@@ -8,15 +8,35 @@ module Rbymtnts
     HUNK_HEADER = /\A@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/n
     DIFF_HEADER = "diff --git ".b
     PLUS_HEADER = "+++ ".b
+    BINARY_FILES_HEADER = "Binary files ".b
     DEV_NULL = File.join("", "dev", "null").b
     B_PREFIX = "b/".b
+    RB_SUFFIX = ".rb".b
     OCTAL_PREFIX = /\A[0-7]{1,3}/n
+    MAX_PATHSPEC_BYTES = 32_768
+    DIFF_BASE_ARGS = %w[
+      --unified=0
+      --inter-hunk-context=0
+      --no-color
+      --no-ext-diff
+      --no-textconv
+      -M
+      --src-prefix=a/
+      --dst-prefix=b/
+      --relative
+    ].freeze
     GIT_PATH_ENV_VARS = %w[
       GIT_DIR
       GIT_WORK_TREE
       GIT_INDEX_FILE
       GIT_OBJECT_DIRECTORY
       GIT_COMMON_DIR
+    ].freeze
+    GIT_DISABLED_BOOL_ENV_VARS = %w[
+      GIT_LITERAL_PATHSPECS
+      GIT_GLOB_PATHSPECS
+      GIT_NOGLOB_PATHSPECS
+      GIT_ICASE_PATHSPECS
     ].freeze
 
     SIMPLE_ESCAPES = {
@@ -132,11 +152,16 @@ module Rbymtnts
     end
 
     def self.parse_diff(diff_text)
+      parse_diff_with_binary_flag(diff_text)[0]
+    end
+
+    def self.parse_diff_with_binary_flag(diff_text)
       ranges_by_file = {} #: Hash[String, Array[Range[Integer]]]
       current_file = nil #: String?
       new_remaining = 0
       new_line = 0
       run_start = nil #: Integer?
+      has_binary = false
 
       flush_run = -> do
         if current_file && run_start
@@ -172,6 +197,8 @@ module Rbymtnts
           current_file = nil
         elsif line.start_with?(PLUS_HEADER)
           current_file = parse_plus_path(line)
+        elsif current_file.nil? && line.start_with?(BINARY_FILES_HEADER)
+          has_binary = true
         elsif (hunk = parse_hunk_header(line))
           new_start, new_count = hunk
           new_line = new_start
@@ -183,7 +210,36 @@ module Rbymtnts
       end
 
       flush_run.call
-      ranges_by_file
+      [ranges_by_file, has_binary]
+    end
+
+    def self.parse_numstat_binary_entries(numstat_output)
+      entries = [] #: Array[[String?, String]]
+      tokens = numstat_output.b.split("\0".b)
+      i = 0
+
+      while i < tokens.length
+        added, deleted, path_bytes = tokens[i].split("\t".b, 3)
+        unless path_bytes
+          i += 1
+          next
+        end
+
+        is_binary = added == "-".b && deleted == "-".b
+        if path_bytes.empty?
+          old_bytes = tokens[i + 1]
+          new_bytes = tokens[i + 2]
+          i += 3
+          if is_binary && old_bytes && !old_bytes.empty? && new_bytes && !new_bytes.empty?
+            entries << [decode_path(old_bytes), decode_path(new_bytes)]
+          end
+        else
+          i += 1
+          entries << [nil, decode_path(path_bytes)] if is_binary
+        end
+      end
+
+      entries
     end
 
     def self.parse_hunk_header(line)
@@ -260,7 +316,7 @@ module Rbymtnts
       end
     end
 
-    def collect(base: nil, uncommitted: false)
+    def collect(base: nil, uncommitted: false, target_paths: nil)
       if !base.nil? && uncommitted
         raise ConfigError, "Cannot specify both --base and --uncommitted"
       end
@@ -280,26 +336,108 @@ module Rbymtnts
 
       diff_output = run_git(
         "diff",
-        "--unified=0",
-        "--inter-hunk-context=0",
-        "--no-color",
-        "--no-ext-diff",
-        "--no-textconv",
-        "-M",
-        "--src-prefix=a/",
-        "--dst-prefix=b/",
-        "--relative",
+        *DIFF_BASE_ARGS,
         target_commit,
         "--",
         git_options: ["-c", "diff.suppressBlankEmpty=false"]
       )
-      tracked = self.class.parse_diff(diff_output)
+      tracked, has_binary = self.class.parse_diff_with_binary_flag(diff_output)
       untracked = list_untracked_files
+      merge_binary_diffs!(tracked, target_commit, target_paths) if has_binary
 
       Changes.new(tracked: tracked, untracked: untracked)
     end
 
     private
+
+    def merge_binary_diffs!(tracked, target_commit, target_paths)
+      numstat_output = run_numstat(target_commit)
+      binary_entries = self.class.parse_numstat_binary_entries(numstat_output)
+      return if binary_entries.empty?
+
+      matched_entries = filter_binary_entries(binary_entries, target_paths)
+      return if matched_entries.empty?
+
+      matched_new_byte_keys = matched_entries.each_with_object(Set.new) { |(_old_path, new_path), set| set.add(new_path.b) }
+      chunk_pathspecs(matched_entries).each do |chunk|
+        text_diff_output = run_text_diff(target_commit, chunk)
+        self.class.parse_diff(text_diff_output).each do |path, ranges|
+          next unless matched_new_byte_keys.include?(path.b)
+
+          tracked[path] = ranges
+        end
+      end
+    end
+
+    def filter_binary_entries(entries, target_paths)
+      if target_paths.nil?
+        return entries.select { |_old_path, new_path| new_path.b.end_with?(RB_SUFFIX) }
+      end
+
+      target_byte_keys = resolve_target_byte_keys(target_paths)
+      entries.select { |_old_path, new_path| target_byte_keys.include?(new_path.b) }
+    end
+
+    def resolve_target_byte_keys(target_paths)
+      paths = target_paths.is_a?(Proc) ? target_paths.call : target_paths
+      paths.each_with_object(Set.new) { |path, set| set.add(path.b) }
+    end
+
+    def chunk_pathspecs(entries, max_bytes: MAX_PATHSPEC_BYTES)
+      chunks = [] #: Array[Array[String]]
+      current_chunk = [] #: Array[String]
+      current_bytes = 0
+      seen_in_chunk = Set.new #: Set[String]
+
+      entries.each do |old_path, new_path|
+        pair_paths = (old_path && old_path.b != new_path.b) ? [old_path, new_path] : [new_path]
+        added_paths = pair_paths.reject { |path| seen_in_chunk.include?(path.b) }
+
+        if !current_chunk.empty? && current_bytes + added_paths.sum { |path| path.bytesize + 1 } > max_bytes
+          chunks << current_chunk
+          current_chunk = []
+          current_bytes = 0
+          seen_in_chunk = Set.new
+          added_paths = pair_paths
+        end
+
+        added_paths.each do |path|
+          seen_in_chunk.add(path.b)
+          current_chunk << path
+          current_bytes += path.bytesize + 1
+        end
+      end
+
+      chunks << current_chunk unless current_chunk.empty?
+      chunks
+    end
+
+    def run_numstat(target_commit)
+      run_git(
+        "diff",
+        "--numstat",
+        "-z",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "-M",
+        "--relative",
+        target_commit,
+        "--"
+      )
+    end
+
+    def run_text_diff(target_commit, pathspecs)
+      run_git(
+        "diff",
+        "--text",
+        *DIFF_BASE_ARGS,
+        target_commit,
+        "--",
+        *pathspecs,
+        git_options: ["--literal-pathspecs", "-c", "diff.suppressBlankEmpty=false"]
+      )
+    end
 
     def ensure_git_work_tree!
       stdout, stderr, status = capture_git("rev-parse", "--is-inside-work-tree")
@@ -360,7 +498,12 @@ module Rbymtnts
     end
 
     def git_env
-      env = {"GIT_DIFF_OPTS" => ""} #: Hash[String, String]
+      env = {
+        "GIT_DIFF_OPTS" => "",
+        "LC_ALL" => "C",
+        "LANGUAGE" => ""
+      } #: Hash[String, String]
+      GIT_DISABLED_BOOL_ENV_VARS.each { |key| env[key] = "0" }
       cwd = nil #: String?
 
       GIT_PATH_ENV_VARS.each do |key|

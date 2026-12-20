@@ -510,26 +510,346 @@ class TestGitDiff < Minitest::Test
     end
   end
 
-  def test_collect_suspected_bug_silently_drops_minus_diff_and_nul_ruby_files
-    # SUSPECTED_BUG: GitDiff#collect currently omits .rb files that git treats as
-    # binary (via .gitattributes -diff/binary or raw NUL bytes) because stage 1 runs
-    # without --text and parse_diff ignores "Binary files ... differ". Expected
-    # behavior is to collect changed line ranges for target .rb files without
-    # running --text on non-target binary assets.
+  def test_parse_numstat_binary_entries_handles_binary_text_renames_tabs_and_malformed_tokens
+    output = [
+      "3\t1\tlib/text.rb",
+      "-\t0\tlib/partial_added.rb",
+      "0\t-\tlib/partial_deleted.rb",
+      "1\t1\t",
+      "lib/old_text.rb",
+      "lib/new_text.rb",
+      "-\t-\tlib/bin_mod.rb",
+      "-\t-\t",
+      "lib/old_bin.rb",
+      "-\t-\tlib/new_bin.rb",
+      "-\t-\tlib/tab\there.rb",
+      "-\t-\tlib/日本語.rb",
+      "malformed_without_tabs",
+      "-\t-\tlib/after_no_tabs.rb",
+      "-\tonly_one_tab",
+      "-\t-\tlib/after_one_tab.rb",
+      "-\t-\t",
+      "",
+      "lib/empty_old.rb",
+      "-\t-\t",
+      "lib/missing_new.rb",
+      "",
+      "-\t-\t",
+      "lib/truncated_at_eof.rb"
+    ].join("\0").b + "\0".b
+
+    assert_equal(
+      [
+        [nil, "lib/bin_mod.rb"],
+        ["lib/old_bin.rb", "-\t-\tlib/new_bin.rb"],
+        [nil, "lib/tab\there.rb"],
+        [nil, "lib/日本語.rb"],
+        [nil, "lib/after_no_tabs.rb"],
+        [nil, "lib/after_one_tab.rb"]
+      ],
+      Rbymtnts::GitDiff.parse_numstat_binary_entries(output)
+    )
+    assert_equal [], Rbymtnts::GitDiff.parse_numstat_binary_entries("-\t-\t\0")
+    assert_equal [], Rbymtnts::GitDiff.parse_numstat_binary_entries("")
+  end
+
+  def test_collect_minus_diff_and_binary_attr_ruby_files_for_all_git_operations
     with_clean_git_env do
       Dir.mktmpdir do |dir|
         init_git_repo(dir)
-        write_file(dir, ".gitattributes", "lib/attr_minus_diff.rb -diff\n")
-        write_file(dir, "lib/attr_minus_diff.rb", "def a\n  true\nend\n")
-        write_file(dir, "lib/with_nul.rb", "def b\n  true\nend\n__END__\n\x00data\n")
+        write_file(dir, ".gitattributes", <<~ATTR)
+          lib/minus_* -diff
+          lib/bin_* binary
+          lib/typechange_* -diff
+        ATTR
+        write_file(dir, "lib/minus_mod.rb", "def a\n  x = true\n  y = true\nend\n")
+        write_file(dir, "lib/bin_mod.rb", "def b\n  x = true\n  y = true\nend\n")
+        write_file(dir, "lib/minus_ren_edit.rb", "a = 1\nb = 2\nc = 3\nd = 4\ne = 5\n")
+        write_file(dir, "lib/bin_ren_edit.rb", "a = 1\nb = 2\nc = 3\nd = 4\ne = 5\n")
+        write_file(dir, "lib/minus_ren_same.rb", "same1 = true\nsame2 = false\n")
+        write_file(dir, "lib/bin_ren_same.rb", "same1 = true\nsame2 = false\n")
+        write_file(dir, "lib/minus_del_hunk.rb", "def d\n  a = true\n  b = false\n  a\nend\n")
+        write_file(dir, "lib/bin_del_hunk.rb", "def d\n  a = true\n  b = false\n  a\nend\n")
+        write_file(dir, "lib/minus_deleted.rb", "def gone\n  true\nend\n")
+        write_file(dir, "lib/bin_deleted.rb", "def gone\n  true\nend\n")
+        File.symlink("minus_mod.rb", File.join(dir, "lib/typechange_sym_to_file.rb"))
+        write_file(dir, "lib/typechange_file_to_sym.rb", "def old_file\n  true\nend\n")
         run_git!(dir, "add", ".")
         run_git!(dir, "commit", "-m", "initial")
 
-        write_file(dir, "lib/attr_minus_diff.rb", "def a\n  false\nend\n")
-        write_file(dir, "lib/with_nul.rb", "def b\n  false\nend\n__END__\n\x00data\n")
+        # (a) modifications (changed line only)
+        write_file(dir, "lib/minus_mod.rb", "def a\n  x = true\n  y = false\nend\n")
+        write_file(dir, "lib/bin_mod.rb", "def b\n  x = false\n  y = true\nend\n")
+        # (b) newly staged files (all lines)
+        write_file(dir, "lib/minus_staged.rb", "class MinusStaged\n  def self.label\n    \"minus\"\n  end\nend\n")
+        write_file(dir, "lib/bin_staged.rb", "class BinStaged\n  def self.label\n    \"bin\"\n  end\nend\n")
+        run_git!(dir, "add", "lib/minus_staged.rb", "lib/bin_staged.rb")
+        # (c) rename + edit (changed line only)
+        run_git!(dir, "mv", "lib/minus_ren_edit.rb", "lib/minus_ren_edited.rb")
+        write_file(dir, "lib/minus_ren_edited.rb", "a = 1\nb = 2\nc = 3\nd = 4\ne = 50\n")
+        run_git!(dir, "mv", "lib/bin_ren_edit.rb", "lib/bin_ren_edited.rb")
+        write_file(dir, "lib/bin_ren_edited.rb", "a = 1\nb = 2\nc = 30\nd = 4\ne = 5\n")
+        # (d) 100% unchanged renames (0 lines)
+        run_git!(dir, "mv", "lib/minus_ren_same.rb", "lib/minus_ren_same2.rb")
+        run_git!(dir, "mv", "lib/bin_ren_same.rb", "lib/bin_ren_same2.rb")
+        # (e) delete-only hunk and file deletion (0 lines)
+        write_file(dir, "lib/minus_del_hunk.rb", "def d\n  a = true\n  a\nend\n")
+        write_file(dir, "lib/bin_del_hunk.rb", "def d\n  a = true\n  a\nend\n")
+        run_git!(dir, "rm", "lib/minus_deleted.rb", "lib/bin_deleted.rb")
+        # Typechanges: symlink -> binary regular file, binary regular file -> symlink
+        File.delete(File.join(dir, "lib/typechange_sym_to_file.rb"))
+        write_file(dir, "lib/typechange_sym_to_file.rb", "class SymNowFile\n  def self.answer\n    42\n  end\nend\n")
+        File.delete(File.join(dir, "lib/typechange_file_to_sym.rb"))
+        File.symlink("minus_mod.rb", File.join(dir, "lib/typechange_file_to_sym.rb"))
 
-        changes = Rbymtnts::GitDiff.new(root: dir).collect(uncommitted: true)
-        assert_equal({}, changes.tracked)
+        target_paths = [
+          "lib/minus_mod.rb",
+          "lib/bin_mod.rb",
+          "lib/minus_staged.rb",
+          "lib/bin_staged.rb",
+          "lib/minus_ren_edited.rb",
+          "lib/bin_ren_edited.rb",
+          "lib/minus_ren_same2.rb",
+          "lib/bin_ren_same2.rb",
+          "lib/minus_del_hunk.rb",
+          "lib/bin_del_hunk.rb",
+          "lib/typechange_sym_to_file.rb"
+        ]
+
+        changes = Rbymtnts::GitDiff.new(root: dir).collect(uncommitted: true, target_paths: target_paths)
+        assert_equal [3..3], changes.ranges_for("lib/minus_mod.rb")
+        assert_equal [2..2], changes.ranges_for("lib/bin_mod.rb")
+        assert_equal [1..5], changes.ranges_for("lib/minus_staged.rb")
+        assert_equal [1..5], changes.ranges_for("lib/bin_staged.rb")
+        assert_equal [5..5], changes.ranges_for("lib/minus_ren_edited.rb")
+        assert_equal [3..3], changes.ranges_for("lib/bin_ren_edited.rb")
+        refute changes.include_file?("lib/minus_ren_same2.rb")
+        refute changes.include_file?("lib/bin_ren_same2.rb")
+        refute changes.include_file?("lib/minus_del_hunk.rb")
+        refute changes.include_file?("lib/bin_del_hunk.rb")
+        refute changes.include_file?("lib/minus_deleted.rb")
+        refute changes.include_file?("lib/bin_deleted.rb")
+        assert_equal [1..5], changes.ranges_for("lib/typechange_sym_to_file.rb")
+
+        # Existing direct call signature (without target_paths) remains backward compatible
+        compat_changes = Rbymtnts::GitDiff.new(root: dir).collect(uncommitted: true)
+        assert_equal [3..3], compat_changes.ranges_for("lib/minus_mod.rb")
+        assert_equal [2..2], compat_changes.ranges_for("lib/bin_mod.rb")
+        assert_equal [1..5], compat_changes.ranges_for("lib/minus_staged.rb")
+        assert_equal [5..5], compat_changes.ranges_for("lib/minus_ren_edited.rb")
+        refute compat_changes.include_file?("lib/minus_ren_same2.rb")
+        refute compat_changes.include_file?("lib/minus_del_hunk.rb")
+        refute compat_changes.include_file?("lib/minus_deleted.rb")
+      end
+    end
+  end
+
+  def test_collect_raw_nul_ruby_files_after_and_before_commit
+    with_clean_git_env do
+      Dir.mktmpdir do |dir|
+        init_git_repo(dir)
+        write_file(dir, "lib/with_nul_after.rb", "def a\n  x = true\n  y = true\nend\n__END__\n\x00data\n")
+        write_file(dir, "lib/nul_only_in_base.rb", "def b\n  x = true\n  y = true\nend\n__END__\n\x00old\n")
+        run_git!(dir, "add", ".")
+        run_git!(dir, "commit", "-m", "initial")
+
+        # Edit line 3 while keeping raw NUL after __END__
+        write_file(dir, "lib/with_nul_after.rb", "def a\n  x = true\n  y = false\nend\n__END__\n\x00data\n")
+        # Remove raw NUL from working tree and edit line 2
+        write_file(dir, "lib/nul_only_in_base.rb", "def b\n  x = false\n  y = true\nend\n")
+
+        changes = Rbymtnts::GitDiff.new(root: dir).collect(
+          uncommitted: true,
+          target_paths: ["lib/with_nul_after.rb", "lib/nul_only_in_base.rb"]
+        )
+        assert_equal [3..3], changes.ranges_for("lib/with_nul_after.rb")
+        assert_equal [2..2], changes.ranges_for("lib/nul_only_in_base.rb")
+      end
+    end
+  end
+
+  def test_collect_skips_extra_git_calls_for_text_only_and_skips_text_diff_for_non_target_binaries
+    with_clean_git_env do
+      Dir.mktmpdir do |dir|
+        init_git_repo(dir)
+        write_file(dir, ".gitattributes", "lib/excluded.rb -diff\nlib/unchanged_ren.rb -diff\n")
+        write_file(dir, "lib/text.rb", "def t\n  true\nend\n")
+        write_file(dir, "lib/excluded.rb", "def ex\n  true\nend\n")
+        write_file(dir, "lib/unchanged_ren.rb", "def r\n  true\nend\n")
+        write_file(dir, "assets/logo.png", "\x89PNG\r\n\x1a\n\x00\x01".b)
+        run_git!(dir, "add", ".")
+        run_git!(dir, "commit", "-m", "initial")
+
+        # 1. Text-only change (even adding literal "Binary files ..." text in hunk) + 100% unchanged -diff rename:
+        #    Must NOT invoke --numstat or --text
+        write_file(dir, "lib/text.rb", "def t\n  # Binary files a/x and b/x differ\n  false\nend\n")
+        run_git!(dir, "mv", "lib/unchanged_ren.rb", "lib/unchanged_ren2.rb")
+
+        git_diff_text_only = Rbymtnts::GitDiff.new(root: dir)
+        recorded_text_only = record_capture_git_calls(git_diff_text_only)
+        target_paths_called = false
+        text_changes = git_diff_text_only.collect(
+          uncommitted: true,
+          target_paths: -> {
+            target_paths_called = true
+            ["lib/text.rb", "lib/unchanged_ren2.rb"]
+          }
+        )
+        assert_equal [2..3], text_changes.ranges_for("lib/text.rb")
+        refute text_changes.include_file?("lib/unchanged_ren2.rb")
+        refute target_paths_called, "target_paths provider must not be called when stage 1 has no binary diff"
+        refute recorded_text_only.any? { |args| args.include?("--numstat") }
+        refute recorded_text_only.any? { |args| args.include?("--text") }
+
+        # 2. Non-target binary asset only (after committing the unchanged rename):
+        #    even without target_paths, --numstat runs but --text must NOT run
+        run_git!(dir, "commit", "-m", "commit unchanged rename")
+        write_file(dir, "assets/logo.png", "\x89PNG\r\n\x1a\n\x00\x02".b)
+        git_diff_asset_only = Rbymtnts::GitDiff.new(root: dir)
+        recorded_asset_only = record_capture_git_calls(git_diff_asset_only)
+        asset_only_changes = git_diff_asset_only.collect(uncommitted: true)
+        assert_equal [2..3], asset_only_changes.ranges_for("lib/text.rb")
+        refute asset_only_changes.include_file?("assets/logo.png")
+        assert recorded_asset_only.any? { |args| args.include?("--numstat") }
+        refute recorded_asset_only.any? { |args| args.include?("--text") }
+
+        # 3. Non-target binary asset AND excluded -diff .rb modified with target_paths:
+        #    Stage 2a runs --numstat, but Stage 2b (--text) must NOT run
+        write_file(dir, "lib/excluded.rb", "def ex\n  false\nend\n")
+
+        git_diff_non_target = Rbymtnts::GitDiff.new(root: dir)
+        recorded_non_target = record_capture_git_calls(git_diff_non_target)
+        non_target_changes = git_diff_non_target.collect(
+          uncommitted: true,
+          target_paths: ["lib/text.rb"]
+        )
+        assert_equal [2..3], non_target_changes.ranges_for("lib/text.rb")
+        refute non_target_changes.include_file?("lib/excluded.rb")
+        refute non_target_changes.include_file?("assets/logo.png")
+        assert recorded_non_target.any? { |args| args.include?("--numstat") }
+        refute recorded_non_target.any? { |args| args.include?("--text") }
+      end
+    end
+  end
+
+  def test_collect_binary_ruby_files_with_special_paths_relative_subdir_non_english_locale_and_chunking
+    with_clean_git_env do
+      Dir.mktmpdir do |dir|
+        init_git_repo(dir)
+        run_git!(dir, "config", "core.quotepath", "true")
+        run_git!(dir, "config", "diff.renames", "false")
+        write_file(dir, ".gitattributes", "*.rb -diff\npkg/lib/dir_collision -diff\n")
+        write_file(dir, "pkg/lib/my file.rb", "a = true\nb = true\n")
+        write_file(dir, "pkg/lib/a and b.rb", "a = true\nb = true\n")
+        write_file(dir, "pkg/lib/[glob]*.rb", "a = true\nb = true\n")
+        write_file(dir, "pkg/lib/g.rb", "untargeted_glob_match = true\n")
+        write_file(dir, "pkg/lib/q?.rb", "a = true\nb = true\n")
+        write_file(dir, "pkg/:root_colon.rb", "a = true\nb = true\n")
+        write_file(dir, "pkg/lib/:colon.rb", "a = true\nb = true\n")
+        write_file(dir, "pkg/lib/日本語.rb", "a = true\nb = true\n")
+        write_file(dir, "pkg/lib/old space and [1].rb", "l1 = 1\nl2 = 2\nl3 = 3\nl4 = 4\n")
+        write_file(dir, "pkg/lib/dir_collision", "d1 = 1\nd2 = 2\nd3 = 3\nd4 = 4\nd5 = 5\n")
+        write_file(dir, "outside_bin.rb", "out = true\n")
+        run_git!(dir, "add", ".")
+        run_git!(dir, "commit", "-m", "initial")
+
+        write_file(dir, "pkg/lib/my file.rb", "a = true\nb = false\n")
+        write_file(dir, "pkg/lib/a and b.rb", "a = false\nb = true\n")
+        write_file(dir, "pkg/lib/[glob]*.rb", "a = true\nb = false\n")
+        write_file(dir, "pkg/lib/g.rb", "untargeted_glob_match = false\n")
+        write_file(dir, "pkg/lib/q?.rb", "a = false\nb = true\n")
+        write_file(dir, "pkg/:root_colon.rb", "a = true\nb = false\n")
+        write_file(dir, "pkg/lib/:colon.rb", "a = true\nb = false\n")
+        write_file(dir, "pkg/lib/日本語.rb", "a = false\nb = true\n")
+        run_git!(dir, "mv", "pkg/lib/old space and [1].rb", "pkg/lib/new space and [2].rb")
+        write_file(dir, "pkg/lib/new space and [2].rb", "l1 = 1\nl2 = 2\nl3 = 3\nl4 = 40\n")
+        # File renamed while its old path becomes a directory containing an untargeted file:
+        # git diff --text -- lib/dir_collision lib/dir_collision_moved.rb also emits lib/dir_collision/child.rb
+        run_git!(dir, "mv", "pkg/lib/dir_collision", "pkg/lib/dir_collision_moved.rb")
+        write_file(dir, "pkg/lib/dir_collision_moved.rb", "d1 = 1\nd2 = 2\nd3 = 3\nd4 = 4\nd5 = 50\n")
+        write_file(dir, "pkg/lib/dir_collision/child.rb", "child = true\n")
+        run_git!(dir, "add", "pkg/lib/dir_collision/child.rb")
+        write_file(dir, "outside_bin.rb", "out = false\n")
+
+        targets = [
+          "lib/my file.rb",
+          "lib/a and b.rb",
+          "lib/[glob]*.rb",
+          "lib/q?.rb",
+          ":root_colon.rb",
+          "lib/:colon.rb",
+          "lib/日本語.rb",
+          "lib/new space and [2].rb",
+          "lib/dir_collision_moved.rb"
+        ]
+
+        # Test under non-English locale AND adversarial pathspec env vars from subdirectory
+        saved_env = %w[LC_ALL LANG LANGUAGE GIT_LITERAL_PATHSPECS GIT_GLOB_PATHSPECS GIT_NOGLOB_PATHSPECS GIT_ICASE_PATHSPECS]
+          .each_with_object({}) { |k, h| h[k] = ENV[k] if ENV.key?(k) }
+        begin
+          ENV["LC_ALL"] = "ja_JP.UTF-8"
+          ENV["LANG"] = "ja_JP.UTF-8"
+          ENV["LANGUAGE"] = "ja"
+          ENV["GIT_LITERAL_PATHSPECS"] = "1"
+          ENV["GIT_GLOB_PATHSPECS"] = "1"
+          ENV["GIT_NOGLOB_PATHSPECS"] = "1"
+          ENV["GIT_ICASE_PATHSPECS"] = "1"
+
+          sub_diff = Rbymtnts::GitDiff.new(root: File.join(dir, "pkg"))
+          changes = sub_diff.collect(uncommitted: true, target_paths: targets.to_set)
+
+          assert_equal [2..2], changes.ranges_for("lib/my file.rb")
+          assert_equal [1..1], changes.ranges_for("lib/a and b.rb")
+          assert_equal [2..2], changes.ranges_for("lib/[glob]*.rb")
+          refute changes.include_file?("lib/g.rb"), "literal pathspec must not expand [glob]* to match sibling files"
+          assert_equal [1..1], changes.ranges_for("lib/q?.rb")
+          assert_equal [2..2], changes.ranges_for(":root_colon.rb")
+          assert_equal [2..2], changes.ranges_for("lib/:colon.rb")
+          assert_equal [1..1], changes.ranges_for("lib/日本語.rb")
+          assert_equal [4..4], changes.ranges_for("lib/new space and [2].rb")
+          assert_equal [5..5], changes.ranges_for("lib/dir_collision_moved.rb")
+          refute changes.include_file?("lib/dir_collision/child.rb"), "stage 2 must not leak untargeted paths matched via old_path prefix"
+          refute changes.include_file?("outside_bin.rb")
+
+          # Verify chunking keeps rename pairs together across multiple --text invocations
+          chunked_diff = Rbymtnts::GitDiff.new(root: File.join(dir, "pkg"))
+          chunked_diff.define_singleton_method(:chunk_pathspecs) do |entries, max_bytes: 60|
+            super(entries, max_bytes: 60)
+          end
+          recorded = record_capture_git_calls(chunked_diff)
+          chunked_changes = chunked_diff.collect(uncommitted: true, target_paths: targets)
+          text_calls = recorded.select { |args| args.include?("--text") }
+          assert_operator text_calls.size, :>, 1, "Expected multiple chunked git diff --text invocations"
+          assert_equal [4..4], chunked_changes.ranges_for("lib/new space and [2].rb")
+          assert_equal [2..2], chunked_changes.ranges_for("lib/my file.rb")
+          assert_equal [1..1], chunked_changes.ranges_for("lib/日本語.rb")
+
+          # Direct boundary verification of chunk_pathspecs packing, splitting, dedup, and oversized entries
+          assert_equal [], sub_diff.send(:chunk_pathspecs, [], max_bytes: 10)
+          # "a.rb" (5 bytes) + "b.rb" (5 bytes) == 10 fits in 1 chunk; "c.rb" (5) pushes to next chunk
+          assert_equal(
+            [["a.rb", "b.rb"], ["c.rb"]],
+            sub_diff.send(:chunk_pathspecs, [[nil, "a.rb"], [nil, "b.rb"], [nil, "c.rb"]], max_bytes: 10)
+          )
+          # Deduplicate shared path within a chunk and identical old/new path
+          assert_equal(
+            [["a.rb", "b.rb"]],
+            sub_diff.send(:chunk_pathspecs, [["a.rb", "a.rb"], ["a.rb", "b.rb"]], max_bytes: 10)
+          )
+          # Rename pair stays intact in next chunk and oversized single entry is not dropped or preceded by []
+          assert_equal(
+            [["very_long_single_file.rb"], ["old1.rb", "new1.rb"]],
+            sub_diff.send(:chunk_pathspecs, [[nil, "very_long_single_file.rb"], ["old1.rb", "new1.rb"]], max_bytes: 12)
+          )
+        ensure
+          %w[LC_ALL LANG LANGUAGE GIT_LITERAL_PATHSPECS GIT_GLOB_PATHSPECS GIT_NOGLOB_PATHSPECS GIT_ICASE_PATHSPECS].each do |k|
+            if saved_env.key?(k)
+              ENV[k] = saved_env[k]
+            else
+              ENV.delete(k)
+            end
+          end
+        end
       end
     end
   end
@@ -600,6 +920,11 @@ class TestGitDiff < Minitest::Test
         sanitized_env = diff.send(:git_env)
         refute sanitized_env.key?("GIT_DIR")
         assert_equal "", sanitized_env["GIT_DIFF_OPTS"]
+        assert_equal "C", sanitized_env["LC_ALL"]
+        assert_equal "", sanitized_env["LANGUAGE"]
+        %w[GIT_LITERAL_PATHSPECS GIT_GLOB_PATHSPECS GIT_NOGLOB_PATHSPECS GIT_ICASE_PATHSPECS].each do |key|
+          assert_equal "0", sanitized_env[key]
+        end
 
         # Fallback messages when git exits non-zero with empty stderr vs non-empty stderr
         ok_status = Struct.new(:exitstatus) { def success? = true }.new(0)
@@ -638,6 +963,15 @@ class TestGitDiff < Minitest::Test
   end
 
   private
+
+  def record_capture_git_calls(git_diff)
+    calls = []
+    git_diff.define_singleton_method(:capture_git) do |*args|
+      calls << args
+      super(*args)
+    end
+    calls
+  end
 
   def write_file(root, rel_path, content)
     full = File.join(root, rel_path)
