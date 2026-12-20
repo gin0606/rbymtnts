@@ -154,6 +154,13 @@ class TestCommentDirectives < Minitest::Test
       xs.each { |x| audit(x) }
       # rbymtnts:enable block_body
       xs.each { |x| keep(x) }
+      def a(x = 1); x; end # rbymtnts:disable default_argument -- covered via callers
+      # rbymtnts:disable-next-line default_argument
+      def b(x = 1); x; end
+      # rbymtnts:disable default_argument
+      def c(x = 1); x; end
+      # rbymtnts:enable default_argument
+      def d(x = 1); x; end
     RUBY
 
     directives = Rbymtnts::CommentDirectives.parse(source, file_path: "lib/alias.rb")
@@ -163,6 +170,7 @@ class TestCommentDirectives < Minitest::Test
     refute directives.disabled?(1, "cardinality_swap")
     refute directives.disabled?(1, "find_detect_swap")
     refute directives.disabled?(1, "block_body")
+    refute directives.disabled?(1, "default_argument")
     assert directives.disabled?(3, "alias_swap")
     assert directives.disabled?(5, "alias_swap")
     refute directives.disabled?(7, "alias_swap")
@@ -181,6 +189,11 @@ class TestCommentDirectives < Minitest::Test
     assert directives.disabled?(24, "block_body")
     assert directives.disabled?(26, "block_body")
     refute directives.disabled?(28, "block_body")
+    assert directives.disabled?(29, "default_argument")
+    refute directives.disabled?(29, "block_body")
+    assert directives.disabled?(31, "default_argument")
+    assert directives.disabled?(33, "default_argument")
+    refute directives.disabled?(35, "default_argument")
   end
 
   def test_directives_accept_numeric_and_string_literal_mutator_names

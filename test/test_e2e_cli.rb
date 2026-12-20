@@ -5234,6 +5234,130 @@ class TestE2ECLI < Minitest::Test
     end
   end
 
+  def test_cli_optional_default_argument_list_json_ignore_directives_and_execution
+    Dir.mktmpdir do |dir|
+      write_file(dir, "lib/formatter.rb", <<~RUBY)
+        class Formatter
+          def self.format(value, prefix: "[info]")
+            "\#{prefix} \#{value}"
+          end
+
+          def self.audited(value = "anon") # rbymtnts:disable default_argument -- covered via integration
+            value
+          end
+
+          def self.skipped_by_rule(value = "skip")
+            value
+          end
+
+          def self.untested_default(value = "fallback")
+            value
+          end
+        end
+      RUBY
+
+      write_file(dir, "test/formatter_test.rb", <<~RUBY)
+        require "minitest/autorun"
+        require "formatter"
+
+        class FormatterTest < Minitest::Test
+          def test_format_uses_default_prefix
+            assert_equal "[info] ok", Formatter.format("ok")
+          end
+
+          def test_untested_default_always_passes_value
+            assert_equal "custom", Formatter.untested_default("custom")
+          end
+        end
+      RUBY
+
+      test_cmd = "#{RbConfig.ruby} -Ilib:test test/formatter_test.rb"
+
+      # 1. Default config without enabled_mutators omits default_argument and does not count it as ignored
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        test_command: "#{test_cmd}"
+        disabled_mutators:
+          - method_body
+          - string_literal
+          - string_interpolation
+      YAML
+      def_list_out, def_list_err, def_list_status = run_cli(["--list"], chdir: dir)
+      assert_equal 0, def_list_status.exitstatus, "stderr: #{def_list_err}"
+      assert_equal "", def_list_err
+      refute_includes def_list_out, "[default_argument]"
+      assert_includes def_list_out, "Total: 0 mutations (ignored: 11)"
+
+      # 2. Enabling default_argument exposes it in --list / --format json, applies ignore method: and inline directive,
+      #    kills tested omitted-argument path, and detects surviving untested default
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        test_command: "#{test_cmd}"
+        enabled_mutators:
+          - default_argument
+        disabled_mutators:
+          - method_body
+          - string_literal
+          - string_interpolation
+        ignore:
+          - method: Formatter.skipped_by_rule
+            mutators:
+              - default_argument
+      YAML
+
+      list_out, list_err, list_status = run_cli(["--list"], chdir: dir)
+      assert_equal 0, list_status.exitstatus, "stderr: #{list_err}"
+      assert_equal "", list_err
+      assert_includes list_out, 'lib/formatter.rb:2 [default_argument] "[info]" -> '
+      assert_includes list_out, 'lib/formatter.rb:14 [default_argument] = "fallback" -> '
+      assert_includes list_out, "Total: 2 mutations (ignored: 13)"
+
+      json_list_out, json_list_err, json_list_status = run_cli(["--list", "--format", "json"], chdir: dir)
+      assert_equal 0, json_list_status.exitstatus, "stderr: #{json_list_err}"
+      json_list = JSON.parse(json_list_out)
+      assert_equal 2, json_list["total"]
+      assert_equal 13, json_list["ignored"]
+      assert_equal(
+        [
+          ["Formatter.format", "default_argument", ' "[info]"', ""],
+          ["Formatter.untested_default", "default_argument", ' = "fallback"', ""]
+        ],
+        json_list["mutations"].map { |m| [m["method_scope"], m["mutator"], m["original"], m["replacement"]] }
+      )
+
+      json_run_out, json_run_err, json_run_status = run_cli(["--format", "json"], chdir: dir)
+      assert_equal 1, json_run_status.exitstatus, "stderr: #{json_run_err}\nstdout: #{json_run_out}"
+      json_run = JSON.parse(json_run_out)
+      assert_equal(
+        {"total" => 2, "killed" => 1, "survived" => 1, "timeout" => 0, "ignored" => 13, "score" => 50.0},
+        json_run["summary"]
+      )
+      assert_equal(
+        [["Formatter.format", "killed"], ["Formatter.untested_default", "survived"]],
+        json_run["mutations"].map { |m| [m["method_scope"], m["status"]] }
+      )
+
+      # 3. Ignoring the untested method results in 100% kill score and exit 0
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        test_command: "#{test_cmd}"
+        enabled_mutators:
+          - default_argument
+        disabled_mutators:
+          - method_body
+          - string_literal
+          - string_interpolation
+        ignore:
+          - method: Formatter.skipped_by_rule
+            mutators:
+              - default_argument
+          - method: Formatter.untested_default
+            mutators:
+              - default_argument
+      YAML
+      pass_out, pass_err, pass_status = run_cli([], chdir: dir)
+      assert_equal 0, pass_status.exitstatus, "stderr: #{pass_err}\nstdout: #{pass_out}"
+      assert_includes pass_out, "Summary: total=1 killed=1 survived=0 timeout=0 ignored=14 score=100.00%"
+    end
+  end
+
   private
 
   def run_cli(args, chdir:, env: {})

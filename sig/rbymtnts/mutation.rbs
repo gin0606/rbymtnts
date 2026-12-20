@@ -391,6 +391,52 @@ module Rbymtnts
       def crosses_outer_heredoc?: (Prism::Location location, Array[[Integer, Integer, Integer]] heredocs) -> bool
     end
 
+    class DefaultArgument
+      include HeredocGuard
+      include LexicalScope
+
+      NAME: String
+      TRAILING_COMMA: Regexp
+      LINE_BREAK: Regexp
+
+      @heredocs: Array[[Integer, Integer]]
+      @program_defs: Set[Prism::DefNode]?
+
+      def initialize: () -> void
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+
+      private
+
+      def record_program: (Prism::ProgramNode program) -> void
+      def collect_optional_mutations: (
+        Prism::DefNode def_node,
+        Prism::ParametersNode parameters,
+        LexicalScope::Index index,
+        Array[[Integer, Integer]] heredocs,
+        Array[[Prism::Location, String]] mutations
+      ) -> void
+      def collect_keyword_mutations: (
+        Prism::DefNode def_node,
+        Prism::ParametersNode parameters,
+        LexicalScope::Index index,
+        Array[[Integer, Integer]] heredocs,
+        Array[[Prism::Location, String]] mutations
+      ) -> void
+      def mutate_parameter: (
+        Prism::DefNode def_node,
+        (Prism::OptionalParameterNode | Prism::OptionalKeywordParameterNode) param,
+        LexicalScope::Index index,
+        Array[[Integer, Integer]] heredocs,
+        keyword: bool
+      ) -> [Prism::Location, String]?
+      def following_comma_offset: (Prism::Location def_location, Integer from_offset, Integer limit_offset) -> Integer?
+      def line_breaks: (Prism::Location location) -> String
+      def collect_heredocs: (Prism::Node root, ?defs: Set[Prism::DefNode]?) -> Array[[Integer, Integer]]
+      def heredoc_span: (Prism::Node node) -> [Integer, Integer]?
+      def crosses_outer_heredoc?: (Prism::Location location, Array[[Integer, Integer]] heredocs) -> bool
+    end
+
     class MethodCall
       include CallNameSwap
 

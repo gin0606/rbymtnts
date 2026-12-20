@@ -4009,7 +4009,7 @@ class TestMutators < Minitest::Test
 
   def test_visibility_removal_is_optional_and_selectable
     refute_includes Rbymtnts::Generator.default_mutators.map(&:name), "visibility_removal"
-    assert_equal %w[alias_swap cardinality_swap visibility_removal rails_persistence argument_removal argument_swap symbol_literal rails_association_dependent find_detect_swap block_body], Rbymtnts::Mutators::OPTIONAL_NAMES
+    assert_equal %w[alias_swap cardinality_swap visibility_removal rails_persistence argument_removal argument_swap symbol_literal rails_association_dependent find_detect_swap block_body default_argument], Rbymtnts::Mutators::OPTIONAL_NAMES
     assert_equal %w[visibility_removal], Rbymtnts::Mutators.build(%w[visibility_removal]).map(&:name)
 
     source = "class Account\n  private\n  def pin; end\nend\n"
@@ -15087,6 +15087,384 @@ class TestMutators < Minitest::Test
     heredoc_program = Prism.parse("foo(<<~TXT)\n#{"x" * 120}\nTXT\n", version: Rbymtnts::Generator::PRISM_VERSION).value
     reused.mutate(heredoc_program)
     clean_def_src = "def clean(items)\n  items.each do |x|\n    step_one(x)\n    step_two(x)\n  end\nend\n"
+    clean_def = Prism.parse(clean_def_src, version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first
+    assert_equal 1, reused.mutate(clean_def).size
+  end
+
+  def test_default_argument_is_optional_and_selectable
+    refute_includes Rbymtnts::Generator.default_mutators.map(&:name), "default_argument"
+    assert_includes Rbymtnts::Mutators::OPTIONAL_NAMES, "default_argument"
+    assert_equal %w[default_argument], Rbymtnts::Mutators.build(%w[default_argument]).map(&:name)
+
+    source = "def greet(name = 'world', loud: false); [name, loud]; end\n"
+    assert_empty Rbymtnts::Generator.new.generate("lib/greeter.rb", source).select { |m| m.mutator == "default_argument" }
+    mutations = Rbymtnts::Generator.for_mutators(["default_argument"]).generate("lib/greeter.rb", source)
+    assert_equal %w[default_argument default_argument], mutations.map(&:mutator)
+  end
+
+  def test_default_argument_mutates_targets_compiles_with_iseq_and_raises_argument_error
+    generator = Rbymtnts::Generator.for_mutators(["default_argument"])
+
+    cases = [
+      {
+        src: "def f(a = nil); a; end\n",
+        expected: ["def f(a); a; end\n"],
+        call_args: [[]]
+      },
+      {
+        src: "def f(a = 1, b = 2); [a, b]; end\n",
+        expected: [
+          "def f(a, b = 2); [a, b]; end\n",
+          "def f(a = 1, b); [a, b]; end\n"
+        ],
+        call_args: [[], []]
+      },
+      {
+        src: "def f(a = 1, b = 2, c = 3); [a, b, c]; end\n",
+        expected: [
+          "def f(a, b = 2, c = 3); [a, b, c]; end\n",
+          "def f(a = 1, b = 2, c); [a, b, c]; end\n"
+        ],
+        call_args: [[], []]
+      },
+      {
+        src: "def f(a = 1, b = 2, p); [a, b, p]; end\n",
+        expected: [
+          "def f(a, b = 2, p); [a, b, p]; end\n",
+          "def f(a = 1, b, p); [a, b, p]; end\n"
+        ],
+        call_args: [[:p_only], [:p_only]]
+      },
+      {
+        src: "def f(a = 1, b = 2, c = 3, p); [a, b, c, p]; end\n",
+        expected: [
+          "def f(a, b = 2, c = 3, p); [a, b, c, p]; end\n",
+          "def f(a = 1, b = 2, c, p); [a, b, c, p]; end\n"
+        ],
+        call_args: [[:p_only], [:p_only]]
+      },
+      {
+        src: "def f(a = 1, *rest); [a, rest]; end\n",
+        expected: ["def f(a, *rest); [a, rest]; end\n"],
+        call_args: [[]]
+      },
+      {
+        src: "def f(a = 1, b = 2, *rest); [a, b, rest]; end\n",
+        expected: ["def f(a, b = 2, *rest); [a, b, rest]; end\n"],
+        call_args: [[]]
+      },
+      {
+        src: "def f(a = 1, b = 2, *); [a, b]; end\n",
+        expected: ["def f(a, b = 2, *); [a, b]; end\n"],
+        call_args: [[]]
+      },
+      {
+        src: "def f(a = 1, ...); a; end\n",
+        expected: ["def f(a, ...); a; end\n"],
+        call_args: [[]]
+      },
+      {
+        src: "def f(a = 1, b = 2, ...); [a, b]; end\n",
+        expected: ["def f(a, b = 2, ...); [a, b]; end\n"],
+        call_args: [[]]
+      },
+      {
+        src: "def f(a = 1, b = 2, **kw); [a, b, kw]; end\n",
+        expected: [
+          "def f(a, b = 2, **kw); [a, b, kw]; end\n",
+          "def f(a = 1, b, **kw); [a, b, kw]; end\n"
+        ],
+        call_args: [[], []]
+      },
+      {
+        src: "def f(a = 1, b = 2, **nil); [a, b]; end\n",
+        expected: [
+          "def f(a, b = 2, **nil); [a, b]; end\n",
+          "def f(a = 1, b, **nil); [a, b]; end\n"
+        ],
+        call_args: [[], []]
+      },
+      {
+        src: "def f(a = 1, b = 2, &blk); [a, b, blk]; end\n",
+        expected: [
+          "def f(a, b = 2, &blk); [a, b, blk]; end\n",
+          "def f(a = 1, b, &blk); [a, b, blk]; end\n"
+        ],
+        call_args: [[], []]
+      },
+      {
+        src: "CONST = 10\ndef f(req:, a: nil, b: 1, c: CONST, d: 1 + 2); [req, a, b, c, d]; end\n",
+        expected: [
+          "CONST = 10\ndef f(req:, a:, b: 1, c: CONST, d: 1 + 2); [req, a, b, c, d]; end\n",
+          "CONST = 10\ndef f(req:, a: nil, b:, c: CONST, d: 1 + 2); [req, a, b, c, d]; end\n",
+          "CONST = 10\ndef f(req:, a: nil, b: 1, c:, d: 1 + 2); [req, a, b, c, d]; end\n",
+          "CONST = 10\ndef f(req:, a: nil, b: 1, c: CONST, d:); [req, a, b, c, d]; end\n"
+        ],
+        call_kwargs: [{req: 0}, {req: 0}, {req: 0}, {req: 0}]
+      },
+      {
+        src: "def f a = 1, b = 2, k: 3; [a, b, k]; end\n",
+        expected: [
+          "def f a, b = 2, k: 3; [a, b, k]; end\n",
+          "def f a = 1, b, k: 3; [a, b, k]; end\n",
+          "def f a = 1, b = 2, k:; [a, b, k]; end\n"
+        ],
+        call_args: [[], [], []]
+      },
+      {
+        src: "def f(a = 1, k: 2) = [a, k]\n",
+        expected: [
+          "def f(a, k: 2) = [a, k]\n",
+          "def f(a = 1, k:) = [a, k]\n"
+        ],
+        call_args: [[], []]
+      },
+      {
+        src: "def self.f(a = 1, k: 2); [a, k]; end\n",
+        expected: [
+          "def self.f(a, k: 2); [a, k]; end\n",
+          "def self.f(a = 1, k:); [a, k]; end\n"
+        ],
+        singleton: true,
+        call_args: [[], []]
+      }
+    ]
+
+    cases.each do |entry|
+      src = entry.fetch(:src)
+      mutations = generator.generate("lib/defaults.rb", src)
+      actual = mutations.map { |m| m.apply(src) }
+      assert_equal entry.fetch(:expected), actual, "Mismatch for #{src.inspect}"
+
+      orig_mod = Module.new
+      orig_mod.module_eval(src)
+      orig_target = entry[:singleton] ? orig_mod : Object.new.extend(orig_mod)
+
+      actual.each_with_index do |mutated, idx|
+        assert Prism.parse(mutated, version: Rbymtnts::Generator::PRISM_VERSION).success?,
+          "Expected valid Prism parse for #{mutated.inspect}"
+        assert RubyVM::InstructionSequence.compile(mutated),
+          "Expected valid CRuby compilation for #{mutated.inspect}"
+
+        args = entry.fetch(:call_args, [])[idx] || []
+        kwargs = entry.fetch(:call_kwargs, [])[idx] || {}
+        orig_target.f(*args, **kwargs)
+
+        mut_mod = Module.new
+        mut_mod.module_eval(mutated)
+        mut_target = entry[:singleton] ? mut_mod : Object.new.extend(mut_mod)
+        assert_raises(ArgumentError, "Expected ArgumentError for #{mutated.inspect}") do
+          mut_target.f(*args, **kwargs)
+        end
+      end
+    end
+  end
+
+  def test_default_argument_handles_multiline_layout_and_comma_shifting
+    generator = Rbymtnts::Generator.for_mutators(["default_argument"])
+
+    cases = {
+      # Parenthesized multiline keyword keeps line breaks before comma or rparen
+      "def f(\n  k: (\n    1 +\n    2\n  ),\n  m: 3\n)\n  [k, m]\nend\n" => [
+        "def f(\n  k:\n\n\n,\n  m: 3\n)\n  [k, m]\nend\n",
+        "def f(\n  k: (\n    1 +\n    2\n  ),\n  m:\n)\n  [k, m]\nend\n"
+      ],
+      # Parenthesized multiline keyword with CRLF preserves CRLF line breaks
+      "def f(\r\n  k: (\r\n    1 +\r\n    2\r\n  )\r\n)\r\n  k\r\nend\r\n" => [
+        "def f(\r\n  k:\r\n\r\n\r\n\r\n)\r\n  k\r\nend\r\n"
+      ],
+      # Parenthesized multiline positional with trailing comma shifts line breaks after comma
+      "def f(\n  a = (\n    1 +\n    2\n  ),\n  b = 3\n)\n  [a, b]\nend\n" => [
+        "def f(\n  a,\n\n\n\n  b = 3\n)\n  [a, b]\nend\n",
+        "def f(\n  a = (\n    1 +\n    2\n  ),\n  b\n)\n  [a, b]\nend\n"
+      ],
+      # Spaces, backslash line continuation before comma, and inline comment after comma
+      "def f(\n  a = (\n    1 +\n    2\n  ) \\\n  , # comment\n  b = 3\n)\n  [a, b]\nend\n" => [
+        "def f(\n  a,\n\n\n\n # comment\n  b = 3\n)\n  [a, b]\nend\n",
+        "def f(\n  a = (\n    1 +\n    2\n  ) \\\n  , # comment\n  b\n)\n  [a, b]\nend\n"
+      ],
+      # Parenthesized multiline positional as last parameter (no following comma) keeps line breaks
+      # even when a trailing comment contains a comma
+      "def f(\n  a = (\n    1 +\n    2\n  ) # trailing, comment\n)\n  a\nend\n" => [
+        "def f(\n  a\n\n\n # trailing, comment\n)\n  a\nend\n"
+      ],
+      # Parenthesized multiline positional in endless def with following parameter
+      "def f(\n  a = (\n    1 +\n    2\n  ), b = 3\n) = [a, b]\n" => [
+        "def f(\n  a,\n\n\n b = 3\n) = [a, b]\n",
+        "def f(\n  a = (\n    1 +\n    2\n  ), b\n) = [a, b]\n"
+      ],
+      # Parenless multiline positional and keyword replace default with empty string
+      "def f a = {\n  x: 1\n}, k: {\n  y: 2\n}\n  [a, k]\nend\n" => [
+        "def f a, k: {\n  y: 2\n}\n  [a, k]\nend\n",
+        "def f a = {\n  x: 1\n}, k:\n  [a, k]\nend\n"
+      ]
+    }
+
+    cases.each do |src, expected|
+      mutations = generator.generate("lib/layout.rb", src)
+      actual = mutations.map { |m| m.apply(src) }
+      assert_equal expected, actual, "Mismatch for #{src.inspect}"
+      mutations.each do |m|
+        assert_equal Encoding::UTF_8, m.replacement.encoding
+      end
+      actual.each do |mutated|
+        assert Prism.parse(mutated, version: Rbymtnts::Generator::PRISM_VERSION).success?,
+          "Expected valid Prism parse for #{mutated.inspect}"
+        assert RubyVM::InstructionSequence.compile(mutated),
+          "Expected valid CRuby compilation for #{mutated.inspect}"
+      end
+    end
+
+    # Single-line positional parameter before a comma replaces only the default part without consuming the comma
+    single_line = "def f(a = 1, b = 2); [a, b]; end\n"
+    single_mutations = generator.generate("lib/single_line.rb", single_line)
+    assert_equal [[" = 1", ""], [" = 2", ""]], single_mutations.map { |m| [m.original, m.replacement] }
+  end
+
+  def test_default_argument_excludes_blocks_lambdas_invalid_positions_lexical_defs_and_heredocs
+    generator = Rbymtnts::Generator.for_mutators(["default_argument"])
+
+    # 1. Blocks and lambdas (top-level and inside defs) are excluded; enclosing def param is still mutated
+    blocks_src = <<~RUBY
+      items.each { |a = 1, k: 2| [a, k] }
+      fn = ->(a = 1, k: 2) { [a, k] }
+      def outer(x = ->(y = 1) { y })
+        items.map { |z = 2, w: 3| [z, w] }
+        x
+      end
+    RUBY
+    block_mutations = generator.generate("lib/blocks.rb", blocks_src)
+    assert_equal [replace_once(blocks_src, "def outer(x = ->(y = 1) { y })", "def outer(x)")],
+      block_mutations.map { |m| m.apply(blocks_src) }
+
+    # 2. Invalid positional positions (middle optional, non-first with *rest / * / ...) are excluded
+    #    directly by the mutator (not merely filtered later by Prism.parse_success?)
+    assert_equal [], generator.generate("lib/no_defaults.rb", "def f(a, *r, b, k:, **kw, &blk); end\ndef g; end\n")
+    direct_mutator = Rbymtnts::Mutators::DefaultArgument.new
+    middle_def = Prism.parse("def f(a = 1, b = 2, c = 3); [a, b, c]; end\n", version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first
+    assert_equal [" = 1", " = 3"], direct_mutator.mutate(middle_def).map { |loc, _| loc.slice }
+    rest_def = Prism.parse("def f(a = 1, b = 2, *rest); [a, b, rest]; end\n", version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first
+    assert_equal [" = 1"], direct_mutator.mutate(rest_def).map { |loc, _| loc.slice }
+    fwd_def = Prism.parse("def f(a = 1, b = 2, ...); [a, b]; end\n", version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first
+    assert_equal [" = 1"], direct_mutator.mutate(fwd_def).map { |loc, _| loc.slice }
+
+    # 3. LexicalScope: exclude first-time local definition referenced by later param or body/closure;
+    #    allow previously defined, self-assigned, reassigned before read, or unread/internal locals
+    lexical_excluded = <<~RUBY
+      def ref_in_body(a = (x = 1))
+        x
+      end
+      def ref_in_next_param(a = (x = 1), b = x)
+        b
+      end
+      def ref_in_next_kw(k1: (x = 1), k2: x)
+        k2
+      end
+      def ref_in_closure(a = (x = 1))
+        tap { x }
+      end
+    RUBY
+    lexical_excluded_mutations = generator.generate("lib/lex_skip.rb", lexical_excluded)
+    # Only `b = x` and `k2: x` are mutable (their defaults define no new local)
+    assert_equal(
+      [
+        replace_once(lexical_excluded, "b = x", "b"),
+        replace_once(lexical_excluded, "k2: x", "k2:")
+      ],
+      lexical_excluded_mutations.map { |m| m.apply(lexical_excluded) }
+    )
+    assert_lexical_invariants(lexical_excluded, lexical_excluded_mutations)
+
+    lexical_allowed = <<~RUBY
+      def prior_param(x, a = (x = 1))
+        x
+      end
+      def self_assign(a = (a = 1))
+        a
+      end
+      def reassigned(a = (x = 1))
+        x = 2
+        x
+      end
+      def unread(a = (x = 1))
+        a
+      end
+      def internal_only(a = (x = 1; x + 1))
+        a
+      end
+    RUBY
+    lexical_allowed_mutations = generator.generate("lib/lex_allow.rb", lexical_allowed)
+    assert_equal 5, lexical_allowed_mutations.size
+    assert_lexical_invariants(lexical_allowed, lexical_allowed_mutations)
+
+    # 4. Heredocs: defaults containing heredoc or spanning a same-line preceding heredoc are excluded
+    heredoc_skipped = [
+      "def f(a = <<~TXT)\n  hi\nTXT\n  a\nend\n",
+      "def f(k: <<~TXT.strip)\n  hi\nTXT\n  k\nend\n",
+      "def f(a = <<~\"TXT\")\n  hi \#{1}\nTXT\n  a\nend\n",
+      "def f(a = <<~`CMD`)\n  echo hi\nCMD\n  a\nend\n",
+      "def f(a = <<~`CMD`)\n  echo \#{1}\nCMD\n  a\nend\n",
+      "def f(a = <<~TXT, b = (\nhello\nTXT\n  1 +\n  2\n))\n  [a, b]\nend\n",
+      "def f(a = <<~TXT, b =\nhello\nTXT\n  1)\n  [a, b]\nend\n",
+      "foo(<<~TXT, def f(a =\nhello\nTXT\n  1)\n  a\nend)\n",
+      "foo(<<~TXT, def f(a = (\nhello\nTXT\n  1 +\n  2\n))\n  a\nend)\n",
+      # Outer heredocs before parenless DefNode with a second matching delimiter
+      # (unguarded removal would still parse while swallowing the following call into the heredoc)
+      "foo(<<~TXT, def f a =\nhello\nTXT\n  1; a; end)\nbar(<<~TXT)\n  second\nTXT\n",
+      "foo(<<~\"TXT\", def f a =\nhello \#{1}\nTXT\n  1; a; end)\nbar(<<~\"TXT\")\n  second\nTXT\n",
+      "foo(<<~`CMD`, def f a =\necho hi\nCMD\n  1; a; end)\nbar(<<~`CMD`)\n  echo two\nCMD\n",
+      "foo(<<~`CMD`, def f a =\necho \#{1}\nCMD\n  1; a; end)\nbar(<<~`CMD`)\n  echo two\nCMD\n"
+    ]
+    heredoc_skipped.each do |src|
+      assert_equal [], generator.generate("lib/hd_skip.rb", src), "Expected skip for #{src.inspect}"
+    end
+
+    # Safe heredoc boundaries: single-line default after same-line heredoc, completed preceding heredoc,
+    # non-heredoc multiline string/xstring literals, def inside heredoc interpolation,
+    # and multiline default followed by a later parameter's heredoc
+    heredoc_safe = {
+      "def f(a = <<~TXT, b = 1)\nhello\nTXT\n  [a, b]\nend\n" =>
+        "def f(a = <<~TXT, b)\nhello\nTXT\n  [a, b]\nend\n",
+      "foo(<<~TXT)\n  earlier\nTXT\ndef f(a = 1)\n  a\nend\n" =>
+        "foo(<<~TXT)\n  earlier\nTXT\ndef f(a)\n  a\nend\n",
+      "foo(\"line1\\nline2\", def f(a = 1)\n  a\nend)\n" =>
+        "foo(\"line1\\nline2\", def f(a)\n  a\nend)\n",
+      "def f(a = \"m1\nm2\", b = (\n  1 +\n  2\n))\n  [a, b]\nend\n" => [
+        "def f(a,\n b = (\n  1 +\n  2\n))\n  [a, b]\nend\n",
+        "def f(a = \"m1\nm2\", b\n\n\n)\n  [a, b]\nend\n"
+      ],
+      "def f(a = \"m1 \#{1}\nm2\", b = (\n  1 +\n  2\n))\n  [a, b]\nend\n" => [
+        "def f(a,\n b = (\n  1 +\n  2\n))\n  [a, b]\nend\n",
+        "def f(a = \"m1 \#{1}\nm2\", b\n\n\n)\n  [a, b]\nend\n"
+      ],
+      "def f(a = `cmd1\ncmd2`, b = (\n  1 +\n  2\n))\n  [a, b]\nend\n" => [
+        "def f(a,\n b = (\n  1 +\n  2\n))\n  [a, b]\nend\n",
+        "def f(a = `cmd1\ncmd2`, b\n\n\n)\n  [a, b]\nend\n"
+      ],
+      "def f(a = `cmd1 \#{1}\ncmd2`, b = (\n  1 +\n  2\n))\n  [a, b]\nend\n" => [
+        "def f(a,\n b = (\n  1 +\n  2\n))\n  [a, b]\nend\n",
+        "def f(a = `cmd1 \#{1}\ncmd2`, b\n\n\n)\n  [a, b]\nend\n"
+      ],
+      "<<~TXT\n  \#{def f(a = 1); a; end}\nTXT\n" =>
+        "<<~TXT\n  \#{def f(a); a; end}\nTXT\n",
+      "def f(\n  a = (\n    1 +\n    2\n  ), b = <<~TXT\nhello\nTXT\n)\n  [a, b]\nend\n" =>
+        "def f(\n  a,\n\n\n b = <<~TXT\nhello\nTXT\n)\n  [a, b]\nend\n"
+    }
+    heredoc_safe.each do |src, expected|
+      expected_list = Array(expected)
+      mutations = generator.generate("lib/hd_safe.rb", src)
+      assert_equal expected_list, mutations.map { |m| m.apply(src) }, "Mismatch for #{src.inspect}"
+      expected_list.each { |code| assert RubyVM::InstructionSequence.compile(code) }
+    end
+
+    # Direct DefNode mutation without ProgramNode and instance reuse across ASTs
+    direct_src = "def f(a = <<~TXT, b =\nhello\nTXT\n  1)\n  [a, b]\nend\n"
+    def_node = Prism.parse(direct_src, version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first
+    assert_equal [], Rbymtnts::Mutators::DefaultArgument.new.mutate(def_node)
+
+    reused = Rbymtnts::Mutators::DefaultArgument.new
+    reused.mutate(Prism.parse("foo(<<~TXT)\n#{"x" * 120}\nTXT\n", version: Rbymtnts::Generator::PRISM_VERSION).value)
+    clean_def_src = "def clean(a = 1); a; end\n"
     clean_def = Prism.parse(clean_def_src, version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first
     assert_equal 1, reused.mutate(clean_def).size
   end
