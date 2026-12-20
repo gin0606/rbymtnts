@@ -9,6 +9,7 @@ module Rbymtnts
     # also serve the elements of array and hash literals, which are always delimited.
     module ArgumentList
       include HeredocGuard
+      include LexicalScope
 
       # Operator names (including index access `[]`) start with a symbol character, and only setters
       # (`a.b = c`) end with `=` otherwise. Bytes are compared so that multibyte names in any
@@ -192,21 +193,6 @@ module Rbymtnts
         HEREDOC_OPENER.match?(slice(location, line_start, offset).b)
       end
 
-      # Whether the argument could define a local variable of the call's scope, which later code
-      # would read as a method call once the argument is gone or moved after it.
-      def declares_local?(argument)
-        scope_nodes(argument).any? do |node|
-          case node
-          when Prism::LocalVariableWriteNode, Prism::LocalVariableOperatorWriteNode, Prism::LocalVariableAndWriteNode,
-               Prism::LocalVariableOrWriteNode, Prism::LocalVariableTargetNode
-            # A local of an enclosing scope (depth 1 or more inside a block) was defined before the call.
-            node.depth == 0
-          else
-            false
-          end
-        end
-      end
-
       # The implicit parameters (`_1`..`_9`, `it`) of the enclosing block that the argument reads.
       def implicit_parameter_reads(argument)
         scope_nodes(argument).filter_map do |node|
@@ -235,25 +221,10 @@ module Rbymtnts
         nodes = [] #: Array[Prism::Node]
         stack = [root] #: Array[Prism::Node]
         while (current = stack.pop)
-          case current
-          when Prism::BlockNode, Prism::LambdaNode
-            next
-          when Prism::DefNode
-            stack.concat([current.receiver].compact)
-            next
-          when Prism::ClassNode
-            stack.concat([current.constant_path, current.superclass].compact)
-            next
-          when Prism::ModuleNode
-            stack << current.constant_path
-            next
-          when Prism::SingletonClassNode
-            stack << current.expression
-            next
-          end
+          next if current.is_a?(Prism::BlockNode) || current.is_a?(Prism::LambdaNode)
 
           nodes << current
-          stack.concat(current.compact_child_nodes)
+          LexicalScope::Index.each_same_scope_child(current) { |child| stack << child }
         end
         nodes
       end

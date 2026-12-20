@@ -15,13 +15,13 @@ module Rbymtnts
 
       private
 
-      def mutate_call_options(call, removable_keys:, key_replacements: nil, replace_on: false)
+      def mutate_call_options(call, removable_keys:, key_replacements: nil, replace_on: false, context_node: call)
         last_argument = (call.arguments&.arguments || []).last
         mutations = case last_argument
         when Prism::KeywordHashNode
-          mutate_keyword_options(call, last_argument.elements, removable_keys, key_replacements, replace_on)
+          mutate_keyword_options(call, last_argument.elements, removable_keys, key_replacements, replace_on, context_node)
         when Prism::HashNode
-          mutate_hash_options(last_argument, removable_keys, key_replacements, replace_on)
+          mutate_hash_options(last_argument, removable_keys, key_replacements, replace_on, context_node: context_node)
         else
           return []
         end
@@ -29,21 +29,21 @@ module Rbymtnts
         mutations
       end
 
-      def mutate_keyword_options(call, peers, removable_keys, key_replacements, replace_on)
+      def mutate_keyword_options(call, peers, removable_keys, key_replacements, replace_on, context_node)
         list = call_argument_list(call)
         items = list.fetch(0)
         mutate_option_list(items, peers, removable_keys, key_replacements, replace_on) do |mutations, item, shared, index|
-          next unless option_removable?(item) && shared.fetch(index)
+          next unless option_removable?(item, context_node) && shared.fetch(index)
 
           removal = remove_argument(call, list, index)
           mutations << removal if removal
         end
       end
 
-      def mutate_hash_options(hash_node, removable_keys, key_replacements, replace_on)
+      def mutate_hash_options(hash_node, removable_keys, key_replacements, replace_on, context_node: hash_node)
         elements = hash_node.elements
         mutate_option_list(elements, elements, removable_keys, key_replacements, replace_on) do |mutations, _item, shared, index|
-          append_hash_removal(mutations, hash_node, elements, shared, index)
+          append_hash_removal(mutations, hash_node, elements, shared, index, context_node)
         end
       end
 
@@ -60,11 +60,11 @@ module Rbymtnts
         mutations
       end
 
-      def append_hash_removal(mutations, hash_node, elements, shared, index)
-        return unless option_removable?(elements.fetch(index))
+      def append_hash_removal(mutations, hash_node, elements, shared, index, context_node)
+        return unless option_removable?(elements.fetch(index), context_node)
 
         if elements.size == 1
-          mutations.concat(emptying(hash_node))
+          mutations.concat(emptying(hash_node, context_node: context_node))
         elsif shared.fetch(index)
           removal = comma_removal(hash_node.location, elements, index, hash_node.closing_loc)
           mutations << removal if removal
@@ -122,8 +122,8 @@ module Rbymtnts
         end
       end
 
-      def option_removable?(item)
-        removable?(item) && !defines_method?(item)
+      def option_removable?(item, context_node)
+        removable?(item, context_node) && !defines_method?(item)
       end
 
       def defines_method?(root)

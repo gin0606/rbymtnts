@@ -3392,9 +3392,9 @@ class TestMutators < Minitest::Test
         def local_bindings(rows, log, str)
           rows.each_with_object(acc = {}) { |r, h| h[r] = 1 }
           log.push(x = 1)
-          log.push(x += 1)
-          log.push(x ||= 2)
-          log.push(x &&= 3)
+          log.push(x_op += 1)
+          log.push(x_or ||= 2)
+          log.push(x_and &&= 3)
           log.push(/(?<hit>\\w+)/ =~ str)
           log.push((a, b = 1, 2))
           log.push(def (h = Object.new).call; end)
@@ -3406,7 +3406,7 @@ class TestMutators < Minitest::Test
             log.push(block_local)
             block_local
           end
-          [acc, x, hit, a, b, h, o]
+          [acc, x, x_op, x_or, x_and, hit, a, b, h, o]
         end
 
         def implicit_params(pairs, items, log)
@@ -6958,7 +6958,7 @@ class TestMutators < Minitest::Test
       heads(def (owner = self).helper; end, class Child < (base = Object); end)
       more_heads(module (namespace = Object)::Mixin; end, class << (target = Object.new); end)
       superclass_after((z = 1; class Outer; end), 2)
-      z
+      [owner, base, namespace, target, z]
     RUBY
 
     removals = Rbymtnts::Generator.for_mutators(["argument_removal"]).generate("lib/run.rb", source)
@@ -7003,6 +7003,7 @@ class TestMutators < Minitest::Test
     swaps = Rbymtnts::Generator.for_mutators(["argument_swap"]).generate("lib/run.rb", source)
     assert_equal(
       [
+        ["local(x = a, b)", "local(b, x = a)"],
         ["pair(_1, _2)", "pair(_2, _1)"],
         ["item(it, a)", "item(a, it)"],
         ["nested(proc { _1 }, proc { |y| z = y },", "nested(proc { |y| z = y }, proc { _1 },"],
@@ -7014,9 +7015,13 @@ class TestMutators < Minitest::Test
         ["triple(_1, _2.upcase, _2)", "triple(_2, _2.upcase, _1)"],
         ["triple(_1, _2.upcase, _2)", "triple(_1, _2, _2.upcase)"],
         ["mixed(_1 + _2, _1)", "mixed(_1, _1 + _2)"],
+        ["defined_after((y = a; def helper; end), b)", "defined_after(b, (y = a; def helper; end))"],
         ["listed([_1, def helper; end], a)", "listed(a, [_1, def helper; end])"],
         ["def helper; local = 1; end, class Inner; local = 2; end", "class Inner; local = 2; end, def helper; local = 1; end"],
-        ["module Mixin; local = 3; end, class << self; local = 4; end", "class << self; local = 4; end, module Mixin; local = 3; end"]
+        ["module Mixin; local = 3; end, class << self; local = 4; end", "class << self; local = 4; end, module Mixin; local = 3; end"],
+        ["heads(def (owner = self).helper; end, class Child < (base = Object); end)", "heads(class Child < (base = Object); end, def (owner = self).helper; end)"],
+        ["more_heads(module (namespace = Object)::Mixin; end, class << (target = Object.new); end)", "more_heads(class << (target = Object.new); end, module (namespace = Object)::Mixin; end)"],
+        ["superclass_after((z = 1; class Outer; end), 2)", "superclass_after(2, (z = 1; class Outer; end))"]
       ].map { |from, to| replace_once(source, from, to) },
       swaps.map { |m| m.apply(source) }
     )
@@ -7513,8 +7518,10 @@ class TestMutators < Minitest::Test
         [5, "array_element_removal", "a,"],
         [8, "array_element_removal", "a"],
         [9, "hash_element_removal", ", j: a"],
-        # A local variable defined in the literal stays, since later reads of it would become method calls
+        # A local variable defined in the literal stays for element removal when read by a later element,
+        # while emptying the whole literal removes both the definition and its only read
         [12, "array_element_removal", ", x"],
+        [12, "collection_empty", "[(x = a), x]"],
         # `<<b` may open a heredoc whose body would lie below its line, so the comma-less gap after it is
         # not removed with the last element. The literal holds no heredoc, so it is still emptied
         [13, "array_element_removal", "a,"],
@@ -12330,7 +12337,7 @@ class TestMutators < Minitest::Test
         validates :reuses_local, presence: true, if: local_pred
         validates :scope_local, uniqueness: { scope: (scope_col = :org_id) }
         validates :scope_local_multi, uniqueness: { scope: (scope_col2 = :org_id), case_sensitive: false }
-        validates :reuses_scope_local, uniqueness: { scope: scope_col }
+        validates :reuses_scope_local, uniqueness: { scope: [scope_col, scope_col2] }
         validates :defines_helper, presence: true, if: def inline_pred? = true
         validates :defines_lambda_helper, presence: true, if: -> { def lazy_pred? = true }
         validates :scope_defines_helper, uniqueness: { scope: def inline_scope = :org_id }
@@ -12437,7 +12444,7 @@ class TestMutators < Minitest::Test
         [15, ", unless: :update", ""],
         [16, ', on: :"publish"', ""],
         [42, ", if: local_pred", ""],
-        [45, "{ scope: scope_col }", "{}"],
+        [45, "{ scope: [scope_col, scope_col2] }", "{}"],
         [62, ":create", ":update"],
         [129, ", if: _1.nil?", ""],
         [130, "scope: _1, ", ""]
@@ -13632,7 +13639,606 @@ class TestMutators < Minitest::Test
     )
   end
 
+  def test_lexical_scope_relaxes_predefined_and_unread_locals_across_all_ten_mutators
+    case_source = <<~RUBY
+      def classify(x, param, items)
+        result = nil
+        case x
+        when 1 then result = :a
+        when 2 then param = :b
+        when 3 then unread = :c
+        when 4 then redef = :d
+        end
+        redef = :after
+        items.each do
+          case x
+          when 1 then result = :outer
+          end
+        end
+        [result, param, redef]
+      end
+    RUBY
+    case_muts = Rbymtnts::Generator.for_mutators(%w[case_branch]).generate("lib/case_relax.rb", case_source)
+    assert_equal(
+      [
+        "when 1 then result = :a",
+        "when 2 then param = :b",
+        "when 3 then unread = :c",
+        "when 4 then redef = :d",
+        "result = :outer"
+      ],
+      case_muts.map(&:original)
+    )
+    assert_lexical_invariants(case_source, case_muts)
+
+    stmt_source = <<~RUBY
+      def run(log, param, items)
+        pre = 0
+        log.push(pre = 1)
+        log.push(param = 2)
+        log.push(unread = 3)
+        log.push(redef = 4)
+        redef = 5
+        items.each do
+          log.push(pre = 6)
+          :ok
+        end
+        [pre, param, redef]
+      end
+    RUBY
+    stmt_muts = Rbymtnts::Generator.for_mutators(%w[statement_removal]).generate("lib/stmt_relax.rb", stmt_source)
+    assert_equal(
+      [
+        "log.push(pre = 1)",
+        "log.push(param = 2)",
+        "log.push(unread = 3)",
+        "log.push(redef = 4)",
+        "items.each do\n    log.push(pre = 6)\n    :ok\n  end",
+        "log.push(pre = 6)"
+      ],
+      stmt_muts.map(&:original)
+    )
+    assert_lexical_invariants(stmt_source, stmt_muts)
+
+    arg_source = <<~RUBY
+      def run(a, param, items)
+        pre = 0
+        foo(pre = 1, param = 2)
+        bar(unread = 3, a)
+        baz(a, (closed = 1; closed + 2))
+        items.each { qux(pre = 4, a) }
+        [pre, param]
+      end
+    RUBY
+    arg_rem_muts = Rbymtnts::Generator.for_mutators(%w[argument_removal]).generate("lib/arg_relax.rb", arg_source)
+    assert_equal(
+      [
+        "pre = 1, ",
+        ", param = 2",
+        "unread = 3, ",
+        ", a",
+        "a, ",
+        ", (closed = 1; closed + 2)",
+        "pre = 4, ",
+        ", a"
+      ],
+      arg_rem_muts.map(&:original)
+    )
+    assert_lexical_invariants(arg_source, arg_rem_muts)
+
+    arg_swap_muts = Rbymtnts::Generator.for_mutators(%w[argument_swap]).generate("lib/arg_relax.rb", arg_source)
+    assert_equal(
+      [
+        "param = 2, pre = 1",
+        "a, unread = 3",
+        "(closed = 1; closed + 2), a",
+        "a, pre = 4"
+      ],
+      arg_swap_muts.map(&:replacement)
+    )
+    assert_lexical_invariants(arg_source, arg_swap_muts)
+
+    collection_source = <<~RUBY
+      def run(param, items)
+        pre = 0
+        a = [pre = 1, param = 2, unread = 3]
+        h = {p: (pre = 4), q: (param = 5), r: (unread2 = 6)}
+        e = [pre = 7]
+        e2 = {u: (unread3 = 8)}
+        items.each do
+          [pre = 9, param = 10]
+          {k: (pre = 11), m: (param = 12)}
+        end
+        [a, h, e, e2, pre, param]
+      end
+    RUBY
+    arr_muts = Rbymtnts::Generator.for_mutators(%w[array_element_removal]).generate("lib/col_relax.rb", collection_source)
+    assert_includes arr_muts.map(&:original), "pre = 1, "
+    assert_includes arr_muts.map(&:original), "param = 2, "
+    assert_includes arr_muts.map(&:original), ", unread = 3"
+    assert_includes arr_muts.map(&:original), "pre = 9, "
+    assert_lexical_invariants(collection_source, arr_muts)
+
+    hash_muts = Rbymtnts::Generator.for_mutators(%w[hash_element_removal]).generate("lib/col_relax.rb", collection_source)
+    assert_includes hash_muts.map(&:original), "p: (pre = 4), "
+    assert_includes hash_muts.map(&:original), "q: (param = 5), "
+    assert_includes hash_muts.map(&:original), ", r: (unread2 = 6)"
+    assert_includes hash_muts.map(&:original), "k: (pre = 11), "
+    assert_lexical_invariants(collection_source, hash_muts)
+
+    empty_muts = Rbymtnts::Generator.for_mutators(%w[collection_empty]).generate("lib/col_relax.rb", collection_source)
+    assert_includes empty_muts.map(&:original), "[pre = 7]"
+    assert_includes empty_muts.map(&:original), "{u: (unread3 = 8)}"
+    assert_includes empty_muts.map(&:original), "[pre = 9, param = 10]"
+    assert_includes empty_muts.map(&:original), "{k: (pre = 11), m: (param = 12)}"
+    assert_lexical_invariants(collection_source, empty_muts)
+
+    query_source = <<~RUBY
+      def fetch(relation, lim, items)
+        pre = 5
+        relation.limit(pre = 10).offset(lim = 2).limit(unread = 3)
+        items.each { relation.limit(pre = 20) }
+        [pre, lim]
+      end
+    RUBY
+    query_muts = Rbymtnts::Generator.for_mutators(%w[rails_ar_query]).generate("lib/query_relax.rb", query_source)
+    assert_equal(
+      [".limit(unread = 3)", ".offset(lim = 2)", ".limit(pre = 10)", ".limit(pre = 20)"],
+      query_muts.map(&:original)
+    )
+    assert_lexical_invariants(query_source, query_muts)
+
+    rails_val_source = <<~RUBY
+      class User < ApplicationRecord
+        pred = nil
+        validates :a, presence: true, if: (pred = :ok?)
+        validates :b, presence: true, if: (unread_pred = :yes?)
+        validates :c, uniqueness: { scope: (pred = :org_id) }
+        validates :d, uniqueness: { scope: (unread_scope = :team_id), case_sensitive: false }
+        pred
+      end
+    RUBY
+    val_muts = Rbymtnts::Generator.for_mutators(%w[rails_validation_option]).generate("app/models/user.rb", rails_val_source)
+    assert_equal(
+      [
+        ", if: (pred = :ok?)",
+        ", if: (unread_pred = :yes?)",
+        "{ scope: (pred = :org_id) }",
+        "scope: (unread_scope = :team_id), "
+      ],
+      val_muts.map(&:original)
+    )
+    assert_lexical_invariants(rails_val_source, val_muts)
+
+    rails_cb_source = <<~RUBY
+      class OrdersController < ApplicationController
+        actions = nil
+        before_action :load_order, only: (actions = %i[show])
+        before_action :check_flag, if: (unread_flag = :enabled?)
+        actions
+      end
+    RUBY
+    cb_muts = Rbymtnts::Generator.for_mutators(%w[rails_callback_option]).generate("app/controllers/orders_controller.rb", rails_cb_source)
+    assert_includes cb_muts.map(&:original), ", only: (actions = %i[show])"
+    assert_includes cb_muts.map(&:original), ", if: (unread_flag = :enabled?)"
+    assert_lexical_invariants(rails_cb_source, cb_muts)
+  end
+
+  def test_lexical_scope_direct_subtree_mutate_fallback_and_range_api
+    # Direct mutate on subtrees without visiting ProgramNode works across all 10 relaxed mutators and rescue_body
+    case_node = Prism.parse("case x\nwhen 1 then u = 1\nwhen 2 then :b\nend\n", version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first
+    assert_equal ["when 1 then u = 1", "when 2 then :b"], Rbymtnts::Mutators::CaseBranch.new.mutate(case_node).map { |loc, _| loc.slice }
+
+    def_node = Prism.parse("def f(p); log.push(p = 1); log.push(u = 2); p; end\n", version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first
+    assert_equal ["log.push(p = 1)", "log.push(u = 2)"], Rbymtnts::Mutators::StatementRemoval.new.mutate(def_node).map { |loc, _| loc.slice }
+
+    call_node = Prism.parse("foo(a, (x = 1; x + 2))\n", version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first
+    assert_equal ["a, ", ", (x = 1; x + 2)"], Rbymtnts::Mutators::ArgumentRemoval.new.mutate(call_node).map { |loc, _| loc.slice }
+    assert_equal ["(x = 1; x + 2), a"], Rbymtnts::Mutators::ArgumentSwap.new.mutate(call_node).map(&:last)
+
+    unsafe_call = Prism.parse("foo(x = 1, x)\n", version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first
+    assert_equal [", x"], Rbymtnts::Mutators::ArgumentRemoval.new.mutate(unsafe_call).map { |loc, _| loc.slice }
+    assert_equal [], Rbymtnts::Mutators::ArgumentSwap.new.mutate(unsafe_call)
+
+    arr_node = Prism.parse("[u = 1, (x = 2; x)]\n", version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first
+    assert_equal ["u = 1, ", ", (x = 2; x)"], Rbymtnts::Mutators::ArrayElementRemoval.new.mutate(arr_node).map { |loc, _| loc.slice }
+    assert_equal ["[u = 1, (x = 2; x)]"], Rbymtnts::Mutators::CollectionEmpty.new.mutate(arr_node).map { |loc, _| loc.slice }
+    empty_arr = Prism.parse("[]\n", version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first
+    assert_equal [], Rbymtnts::Mutators::CollectionEmpty.new.mutate(empty_arr)
+
+    hash_node = Prism.parse("{a: (u = 1), b: 2}\n", version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first
+    assert_equal ["a: (u = 1), ", ", b: 2"], Rbymtnts::Mutators::HashElementRemoval.new.mutate(hash_node).map { |loc, _| loc.slice }
+
+    query_prog = Prism.parse("def f; User.limit(u = 10); end\n", version: Rbymtnts::Generator::PRISM_VERSION).value
+    query_call = query_prog.statements.body.first.body.body.first
+    assert_equal [[".limit(u = 10)", ""]], Rbymtnts::Mutators::RailsArQuery.new.mutate(query_call).map { |loc, rep| [loc.slice, rep] }
+
+    where_not_prog = Prism.parse("def f; User.where.not(a: 1); end\n", version: Rbymtnts::Generator::PRISM_VERSION).value
+    where_not_call = where_not_prog.statements.body.first.body.body.first
+    assert_equal [[".not", ""]], Rbymtnts::Mutators::RailsArQuery.new.mutate(where_not_call).map { |loc, rep| [loc.slice, rep] }
+
+    multiline_where_not = Prism.parse("User.where\n  .not(a: 1)\n", version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first
+    assert_equal [["where\n  .not", "where"]], Rbymtnts::Mutators::RailsArQuery.new.mutate(multiline_where_not).map { |loc, rep| [loc.slice, rep] }
+
+    hd_query_prog = Prism.parse("def f\n  query(<<~SQL).where\n    SELECT 1\n  SQL\n    .not(a: 1)\nend\n", version: Rbymtnts::Generator::PRISM_VERSION).value
+    hd_query_call = hd_query_prog.statements.body.first.body.body.first
+    assert_equal [], Rbymtnts::Mutators::RailsArQuery.new.mutate(hd_query_call)
+
+    comment_hd_chain = Prism.parse("User.where(<<~\"#\").\n  SELECT 1\n#\n  limit(10)\n", version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first
+    assert_equal [], Rbymtnts::Mutators::RailsArQuery.new.mutate(comment_hd_chain)
+
+    comment_hd_where_not = Prism.parse("User\n  .where(<<~\"#\").where\n# body\n#\n  .not(\n    #\n    a: 1\n  )\n", version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first
+    assert_equal [], Rbymtnts::Mutators::RailsArQuery.new.mutate(comment_hd_where_not)
+
+    preceding_hd_where = Prism.parse("foo(<<~EOS, User.where\n  hello\nEOS\n  .not(id: 1))\n", version: Rbymtnts::Generator::PRISM_VERSION).value
+    preceding_where_call = preceding_hd_where.statements.body.first.arguments.arguments[1]
+    assert_equal [], Rbymtnts::Mutators::RailsArQuery.new.mutate(preceding_where_call)
+
+    preceding_hd_limit = Prism.parse("foo(<<~EOS, User\n  hello\nEOS\n  .limit(10))\n", version: Rbymtnts::Generator::PRISM_VERSION).value
+    preceding_limit_call = preceding_hd_limit.statements.body.first.arguments.arguments[1]
+    assert_equal [], Rbymtnts::Mutators::RailsArQuery.new.mutate(preceding_limit_call)
+
+    implicit_query_prog = Prism.parse("items.map { User.limit(_1) }\n", version: Rbymtnts::Generator::PRISM_VERSION).value
+    implicit_query_call = implicit_query_prog.statements.body.first.block.body.body.first
+    assert_equal [], Rbymtnts::Mutators::RailsArQuery.new.mutate(implicit_query_call)
+
+    val_class = Prism.parse(<<~RUBY, version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first
+      class Account < ApplicationRecord
+        validates :a, presence: true, if: (u = :ok?)
+        validates :b, presence: true, if: (used_if = :ok?)
+        validates :c, uniqueness: { scope: (used_sub = :org_id) }
+        validates_uniqueness_of :d, scope: (used_uniq = :team_id)
+        validates :e, { presence: true, if: (used_hash = :ok?) }
+        [used_if, used_sub, used_uniq, used_hash]
+      end
+    RUBY
+    assert_equal [", if: (u = :ok?)"], Rbymtnts::Mutators::RailsValidationOption.new.mutate(val_class).map { |loc, _| loc.slice }
+
+    cb_class = Prism.parse(<<~RUBY, version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first
+      class PostsController < ApplicationController
+        before_action :auth, if: (u = :ok?)
+        before_action :guard, if: (used_ctrl = :ok?)
+        used_ctrl
+      end
+    RUBY
+    assert_equal [", if: (u = :ok?)"], Rbymtnts::Mutators::RailsCallbackOption.new.mutate(cb_class).map { |loc, _| loc.slice }
+
+    model_cb_class = Prism.parse(<<~RUBY, version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first
+      class User < ApplicationRecord
+        before_save :norm, if: (u = :ok?)
+        before_save :sync, if: (used_model = :ok?)
+        used_model
+      end
+    RUBY
+    assert_equal [", if: (u = :ok?)"], Rbymtnts::Mutators::RailsCallbackOption.new.mutate(model_cb_class).map { |loc, _| loc.slice }
+
+    rescue_def = Prism.parse("def f(p); work; rescue; p = 1; end\n", version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first
+    assert_equal [["p = 1", "nil"]], Rbymtnts::Mutators::RescueBody.new.mutate(rescue_def).map { |loc, rep| [loc.slice, rep] }
+
+    # Direct mutate on subtrees containing outer-scope locals (depth 1 and depth 2) does not raise IndexError
+    outer_prog = Prism.parse("def f; outer = 0; [1].each { [2].each { foo(outer += 1, outer) } }; end\n", version: Rbymtnts::Generator::PRISM_VERSION).value
+    block_call = outer_prog.statements.body.first.body.body[1].block.body.body.first.block.body.body.first
+    assert_equal ["outer += 1, ", ", outer"], Rbymtnts::Mutators::ArgumentRemoval.new.mutate(block_call).map { |loc, _| loc.slice }
+    assert_equal ["outer, outer += 1"], Rbymtnts::Mutators::ArgumentSwap.new.mutate(block_call).map(&:last)
+    sub_index = Rbymtnts::Mutators::LexicalScope::Index.build(block_call)
+    assert sub_index.safe_to_remove?(block_call, protect_all_writes: true)
+
+    depth1_prog = Prism.parse("def f; outer = 0; [1].each { (outer = 1) && outer; outer += 1 }; end\n", version: Rbymtnts::Generator::PRISM_VERSION).value
+    depth1_block = depth1_prog.statements.body.first.body.body[1].block
+    depth1_and = depth1_block.body.body.first
+    depth1_full_index = Rbymtnts::Mutators::LexicalScope::Index.build(depth1_prog)
+    refute depth1_full_index.scope_stack(depth1_and).fetch(-1).defs.key?(:outer)
+    depth1_sub_index = Rbymtnts::Mutators::LexicalScope::Index.build(depth1_and)
+    assert_empty depth1_sub_index.scope_stack(depth1_and).fetch(-1).reads
+    assert depth1_sub_index.safe_to_remove?(depth1_and.left, protect_all_writes: true)
+
+    # LogicalSideRemoval preserves its ProgramNode-visit gate for direct subtree mutate
+    and_node = Prism.parse("a && b\n", version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first
+    assert_equal [], Rbymtnts::Mutators::LogicalSideRemoval.new.mutate(and_node)
+
+    # Half-open range API safe_to_remove_range? supports RescueNode without its subsequent clause
+    rescue_prog = Prism.parse(<<~RUBY, version: Rbymtnts::Generator::PRISM_VERSION).value
+      def f
+        begin
+          work
+        rescue A => e
+          msg = e.message
+        rescue B
+          msg = :fallback
+          only_r2 = :b
+        end
+        [msg, only_r2]
+      end
+    RUBY
+    index = Rbymtnts::Mutators::LexicalScope::Index.build(rescue_prog)
+    begin_node = rescue_prog.statements.body.first.body.body.first
+    r1 = begin_node.rescue_clause
+    r2 = r1.subsequent
+    assert index.safe_to_remove_range?(r1, index.lex_enter(r1), index.lex_enter(r2))
+    refute index.safe_to_remove_range?(r2, index.lex_enter(r2), index.lex_exit(r2))
+    assert index.safe_to_remove_range?([], 0, 0)
+
+    rescue_protect_prog = Prism.parse(<<~RUBY, version: Rbymtnts::Generator::PRISM_VERSION).value
+      def f
+        begin
+          work
+        rescue A
+          tmp = :unused
+        rescue B
+          keep = :used
+        end
+        keep
+      end
+    RUBY
+    p_index = Rbymtnts::Mutators::LexicalScope::Index.build(rescue_protect_prog)
+    pr1 = rescue_protect_prog.statements.body.first.body.body.first.rescue_clause
+    pr2 = pr1.subsequent
+    assert p_index.safe_to_remove_range?(pr1, p_index.lex_enter(pr1), p_index.lex_enter(pr2), protect_all_writes: true)
+    refute p_index.safe_to_remove_range?(pr2, p_index.lex_enter(pr2), p_index.lex_exit(pr2), protect_all_writes: true)
+
+    pair_prog = Prism.parse("def f; a = 1; b = 2; b; end\n", version: Rbymtnts::Generator::PRISM_VERSION).value
+    w_a, w_b = pair_prog.statements.body.first.body.body
+    pair_index = Rbymtnts::Mutators::LexicalScope::Index.build(pair_prog)
+    assert pair_index.safe_to_remove_range?([w_a, w_b], pair_index.lex_enter(w_a), pair_index.lex_enter(w_b), protect_all_writes: true)
+
+    # Half-open range API with read between r1 and r2 rejects removing r1
+    rescue_read_prog = Prism.parse(<<~RUBY, version: Rbymtnts::Generator::PRISM_VERSION).value
+      def f
+        begin
+          work
+        rescue A
+          msg = :a
+        rescue B
+          log(msg)
+        end
+      end
+    RUBY
+    index2 = Rbymtnts::Mutators::LexicalScope::Index.build(rescue_read_prog)
+    r1_read = rescue_read_prog.statements.body.first.body.body.first.rescue_clause
+    r2_read = r1_read.subsequent
+    refute index2.safe_to_remove_range?(r1_read, index2.lex_enter(r1_read), index2.lex_enter(r2_read))
+    refute index2.safe_to_remove_range?(r1_read, index2.lex_enter(r1_read), index2.lex_enter(r2_read), protect_all_writes: true)
+  end
+
+  def test_lexical_scope_protects_first_definitions_and_depth_boundaries
+    # Depth > 0 write in an inner block must not count as a later depth == 0 redefinition
+    depth_source = <<~RUBY
+      def run(items, x)
+        case x
+        when 1 then msg = :a
+        when 2 then :b
+        end
+        items.each { msg = :seen }
+        msg
+      end
+
+      def run_args(items)
+        foo(msg = :a, :b)
+        items.each { msg = :seen }
+        msg
+      end
+
+      def run_stmt(log, items)
+        log.push(msg = :a)
+        items.each { msg = :seen }
+        msg
+      end
+
+      def run_query(relation, items)
+        relation.limit(lim = 10)
+        items.each { lim = 20 }
+        lim
+      end
+
+      def run_collections(a)
+        arr = [arr_ext = 1, a]
+        hsh = {k: (hash_ext = 1), m: 2}
+        [arr, hsh, arr_ext, hash_ext]
+      end
+    RUBY
+    assert_equal ["when 2 then :b"], Rbymtnts::Generator.for_mutators(%w[case_branch]).generate("lib/depth.rb", depth_source).map(&:original)
+    assert_equal [", :b"], Rbymtnts::Generator.for_mutators(%w[argument_removal]).generate("lib/depth.rb", depth_source).select { |m| m.method_scope == "#run_args" }.map(&:original)
+    refute_includes Rbymtnts::Generator.for_mutators(%w[statement_removal]).generate("lib/depth.rb", depth_source).map(&:original), "log.push(msg = :a)"
+    assert_empty Rbymtnts::Generator.for_mutators(%w[rails_ar_query]).generate("lib/depth.rb", depth_source)
+    col_muts = Rbymtnts::Generator.for_mutators(COLLECTION_MUTATORS).generate("lib/depth.rb", depth_source)
+    refute col_muts.any? { |m| m.original.include?("arr_ext =") || m.original.include?("hash_ext =") }
+
+    # All definition forms, postfix modifiers, MatchWriteNode order, class constant_path, block compound write, and forwarding super
+    forms_source = <<~RUBY
+      def all_forms(val, str, cond, items)
+        foo(plain = 1, :ok)
+        foo(op += 1, :ok)
+        foo(orv ||= 1, :ok)
+        foo(andv &&= 1, :ok)
+        foo((m1, m2 = 1, 2), :ok)
+        foo((val in [pat]), :ok)
+        foo(/(?<cap>a)/ =~ str, :ok)
+        foo(post_if = 1, :ok) if use(post_if)
+        foo(post_unless = 1, :ok) unless use(post_unless)
+        foo(post_until = 1, :ok) until use(post_until)
+        use(post_pre = 1) if foo(post_pre = 2, :ok)
+        use(post_pre2 = 1) unless foo(post_pre2 = 2, :ok)
+        use(post_until_pre = 1) until foo(post_until_pre = 2, :ok)
+        foo(redef_op = 1, :ok)
+        redef_op += 1
+        items.each { foo(blk_op += 1, :ok); blk_op }
+        [plain, op, orv, andv, m1, m2, pat, cap, post_pre, post_pre2, post_until_pre, redef_op]
+      end
+
+      foo(class (cls_ns = Object)::Sub; end, :ok)
+      cls_ns
+
+      def forwarded(param)
+        foo(param = 1, :ok)
+        (param = 2) && check
+        super
+      end
+    RUBY
+    arg_rem = Rbymtnts::Generator.for_mutators(%w[argument_removal]).generate("lib/forms.rb", forms_source)
+    removed_originals = arg_rem.select { |m| m.method_scope == "#all_forms" }.map(&:original)
+    %w[plain op orv andv m1 pat cap post_if= post_unless= post_until= blk_op].each do |marker|
+      pattern = marker.end_with?("=") ? /\b#{Regexp.escape(marker.delete_suffix("="))} =/ : /\b#{Regexp.escape(marker)}\b/
+      refute removed_originals.any? { |orig| pattern.match?(orig) }, "Expected first definition of #{marker} to be protected"
+    end
+    assert_includes removed_originals, "post_pre = 2, "
+    assert_includes removed_originals, "post_pre2 = 2, "
+    assert_includes removed_originals, "post_until_pre = 2, "
+    assert_includes removed_originals, "redef_op = 1, "
+    top_removed = arg_rem.select { |m| m.method_scope.nil? }.map(&:original)
+    assert_equal [", :ok"], top_removed
+    assert_includes arg_rem.select { |m| m.method_scope == "#forwarded" }.map(&:original), "param = 1, "
+    assert_equal ["(param = 2)"], Rbymtnts::Generator.for_mutators(%w[logical_side_removal]).generate("lib/forms.rb", forms_source).map(&:replacement)
+    assert_lexical_invariants(forms_source, arg_rem)
+  end
+
+  def test_argument_swap_lexical_scope_guards_and_relaxations
+    source = <<~RUBY
+      def swap_cases(a, b, param, items)
+        # Blocked: read (or compound write) lacks a preceding definition after swapping
+        c1 = foo(x1 = 1, x1)
+        c2 = foo(x2 = 1, x2 += 2)
+        c3 = foo(x3 = 1, (x3 += 2; x3 + 1))
+        c4 = foo(x4 = 1, items.map { x4 })
+        c5 = foo(a, *(x5 = [1]), x5)
+        c13 = foo(x13 = 1, x13, b)
+        c14 = foo((x14_safe = 1; x14_bad = 1), x14_bad)
+        c15 = foo(x16 = 1, a, x16, b)
+        c17 = foo(a, x17 ||= 1)
+
+        # Blocked: bare method call or implicit `it` moves after first definition (hijacking)
+        c6 = foo(x6, x6 = 1)
+        c7 = foo(items.map { x7 }, x7 = 1)
+        c8 = foo({ x8: }, x8 = 1)
+        c9 = foo(a, x9, x9 = 1)
+        c10 = foo(x10, *(x10 = [1]), b)
+        c11 = foo((x11; x11 = 1), x11 = 2)
+        c12 = foo(/(?<x12>a)/ =~ x12, x12 = 2)
+        c18 = items.each { foo(blk_x = 1, blk_x); foo(blk_y, blk_y = 1) }
+
+        # Allowed: self-contained slot, non-bare calls, both slots define, or predefined local
+        ok1 = foo(a, (ok_x = 1; ok_x + 2))
+        ok2 = foo(a, (ok_c = 1; ok_c += 2))
+        ok3 = foo(ok_m1(), ok_m1 = 1)
+        ok4 = foo(obj.ok_m2, ok_m2 = 1)
+        ok5 = foo(ok_m3(1), ok_m3 = 1)
+        ok5b = foo((ok_m3_bare 1), ok_m3_bare = 1)
+        ok6 = foo(ok_m4 { 1 }, ok_m4 = 1)
+        ok7 = foo(ok_both = 1, (ok_both = 2; ok_both + 3))
+        ok8 = foo(a, (ok_self; ok_self = 1))
+        ok9 = foo(a, /(?<ok_rx>a)/ =~ ok_rx)
+        ok9b = foo(y15 = 1, x15 = 1, x15, z15 = 2)
+        pre = 0
+        ok10 = foo(pre = 1, pre)
+        ok11 = foo(pre, pre = 2)
+        ok12 = foo(param = 1, param)
+        [c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15, c17, c18, ok1, ok2, ok3, ok4, ok5, ok5b, ok6, ok7, ok8, ok9, ok9b, ok10, ok11, ok12]
+      end
+
+      def swap_implicit_it_hijack(items)
+        foo(items.map { it }, it = 1)
+      end
+
+      def swap_implicit_it_lambda
+        foo(-> { it }, it = 1)
+      end
+
+      def swap_implicit_it_same_block
+        tap { foo(it, it = 1) }
+      end
+
+      def swap_implicit_it_shorthand(items)
+        foo(items.map { {it:} }, it = 1)
+      end
+
+      def swap_predefined_it(items)
+        it = 0
+        foo(items.map { it }, it = 1)
+      end
+    RUBY
+
+    swaps = Rbymtnts::Generator.for_mutators(%w[argument_swap]).generate("lib/swaps.rb", source)
+    by_line = swaps.group_by(&:start_line).transform_values { |ms| ms.map(&:replacement) }
+
+    assert_nil by_line[3]
+    assert_nil by_line[4]
+    assert_nil by_line[5]
+    assert_nil by_line[6]
+    assert_nil by_line[7]
+    assert_equal ["b, x13"], by_line[8]
+    assert_nil by_line[9]
+    assert_equal ["a, x16 = 1", "x16, a", "b, x16, a", "b, x16"], by_line[10]
+    assert_nil by_line[11]
+    assert_nil by_line[14]
+    assert_nil by_line[15]
+    assert_nil by_line[16]
+    assert_equal ["x9, a"], by_line[17]
+    assert_nil by_line[18]
+    assert_nil by_line[19]
+    assert_nil by_line[20]
+    assert_nil by_line[21]
+
+    assert_equal ["(ok_x = 1; ok_x + 2), a"], by_line[24]
+    assert_equal ["(ok_c = 1; ok_c += 2), a"], by_line[25]
+    assert_equal ["ok_m1 = 1, ok_m1()"], by_line[26]
+    assert_equal ["ok_m2 = 1, obj.ok_m2"], by_line[27]
+    assert_equal ["ok_m3 = 1, ok_m3(1)"], by_line[28]
+    assert_equal ["ok_m3_bare = 1, (ok_m3_bare 1)"], by_line[29]
+    assert_equal ["ok_m4 = 1, ok_m4 { 1 }"], by_line[30]
+    assert_equal ["(ok_both = 2; ok_both + 3), ok_both = 1"], by_line[31]
+    assert_equal ["(ok_self; ok_self = 1), a"], by_line[32]
+    assert_equal ["/(?<ok_rx>a)/ =~ ok_rx, a"], by_line[33]
+    assert_includes by_line[34], "z15 = 2, x15 = 1, x15, y15 = 1"
+    assert_equal ["pre, pre = 1"], by_line[36]
+    assert_equal ["pre = 2, pre"], by_line[37]
+    assert_equal ["param, param = 1"], by_line[38]
+
+    assert_nil by_line[43]
+    assert_nil by_line[47]
+    assert_nil by_line[51]
+    assert_nil by_line[55]
+    assert_equal ["it = 1, items.map { it }"], by_line[60]
+
+    assert_lexical_invariants(source, swaps)
+  end
+
   private
+
+  def assert_lexical_invariants(source, mutations)
+    orig_bare = bare_call_names(source)
+    orig_locals = local_read_names(source)
+    mutations.each do |mutation|
+      mutated = mutation.apply(source)
+      assert Prism.parse_success?(mutated, version: Rbymtnts::Generator::PRISM_VERSION), "Invalid Ruby from #{mutation.inspect}"
+      mut_bare = bare_call_names(mutated)
+      mut_locals = local_read_names(mutated)
+      new_bare = mut_bare - orig_bare
+      assert_empty(new_bare, "Local read turned into bare call #{new_bare.to_a.inspect} by #{mutation.inspect}")
+      new_locals = mut_locals - orig_locals
+      assert_empty(new_locals, "Bare call hijacked into local read #{new_locals.to_a.inspect} by #{mutation.inspect}")
+    end
+  end
+
+  def bare_call_names(code)
+    names = Set.new
+    stack = [Prism.parse(code, version: Rbymtnts::Generator::PRISM_VERSION).value]
+    while (node = stack.pop)
+      if node.is_a?(Prism::CallNode) && node.receiver.nil? && node.opening_loc.nil? && node.arguments.nil? && node.block.nil?
+        names << node.name
+      end
+      stack.concat(node.compact_child_nodes)
+    end
+    names
+  end
+
+  def local_read_names(code)
+    names = Set.new
+    stack = [Prism.parse(code, version: Rbymtnts::Generator::PRISM_VERSION).value]
+    while (node = stack.pop)
+      names << node.name if node.is_a?(Prism::LocalVariableReadNode)
+      stack.concat(node.compact_child_nodes)
+    end
+    names
+  end
 
   def regexp_results(code)
     source = "x = #{code}\n"

@@ -4906,6 +4906,81 @@ class TestE2ECLI < Minitest::Test
     end
   end
 
+  def test_lexical_scope_relaxation_and_guards_via_cli
+    Dir.mktmpdir do |dir|
+      write_file(dir, "lib/classifier.rb", <<~RUBY)
+        class Classifier
+          def self.label(code)
+            result = nil
+            case code
+            when 1 then result = :one
+            when 2 then result = :two
+            end
+            result
+          end
+
+          def self.combine(a, b)
+            [a, b]
+          end
+
+          def self.pick(a, items)
+            [
+              combine(a, (x = 1; x + 2)),
+              combine(y = 1, y),
+              combine(items.map { z }, z = 1)
+            ]
+          end
+
+          def self.z
+            9
+          end
+        end
+      RUBY
+
+      write_file(dir, "test/classifier_test.rb", <<~RUBY)
+        require "minitest/autorun"
+        require "classifier"
+
+        class ClassifierTest < Minitest::Test
+          def test_label
+            assert_equal :one, Classifier.label(1)
+            assert_equal :two, Classifier.label(2)
+            assert_nil Classifier.label(3)
+          end
+
+          def test_pick
+            assert_equal [[10, 3], [1, 1], [[9], 1]], Classifier.pick(10, [1])
+          end
+        end
+      RUBY
+
+      disabled = (Rbymtnts::Mutators::DEFAULT_NAMES - %w[case_branch]).map { |name| "  - #{name}\n" }.join
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        test_command: "#{RbConfig.ruby} -Ilib:test test/classifier_test.rb"
+        enabled_mutators:
+          - argument_swap
+        disabled_mutators:
+        #{disabled.chomp}
+      YAML
+
+      list_out, list_err, list_status = run_cli(["--list", "--format", "json"], chdir: dir)
+      assert_equal 0, list_status.exitstatus, "stderr: #{list_err}\nstdout: #{list_out}"
+      muts = JSON.parse(list_out).fetch("mutations")
+      assert_equal(
+        [
+          ["case_branch", "when 1 then result = :one"],
+          ["case_branch", "when 2 then result = :two"],
+          ["argument_swap", "a, (x = 1; x + 2)"]
+        ],
+        muts.map { |m| [m["mutator"], m["original"]] }
+      )
+
+      run_out, run_err, run_status = run_cli([], chdir: dir)
+      assert_equal 0, run_status.exitstatus, "stderr: #{run_err}\nstdout: #{run_out}"
+      assert_match(/Summary: total=3 killed=3 survived=0 timeout=0 ignored=\d+ score=100\.00%/, run_out)
+    end
+  end
+
   private
 
   def run_cli(args, chdir:, env: {})

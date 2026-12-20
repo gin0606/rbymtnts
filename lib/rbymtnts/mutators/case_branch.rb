@@ -9,7 +9,6 @@ module Rbymtnts
     # single clause is replaced with `nil` instead: a value that matches it then gives `nil` rather than
     # reaching `else`. `else` is kept, and `case`/`in` is another node and is not mutated.
     class CaseBranch
-      include ArgumentList
       include LayoutKeeping
 
       NAME = "case_branch"
@@ -23,6 +22,7 @@ module Rbymtnts
       end
 
       def mutate(node)
+        record_lexical_scope(node)
         return [] unless node.is_a?(Prism::CaseNode)
 
         clauses = node.conditions.grep(Prism::WhenNode)
@@ -35,17 +35,17 @@ module Rbymtnts
         reads = implicit_parameter_reads(node).tally
         # In source order: a clause starts before its conditions, and a body comes after them.
         if node.conditions.size > 1
-          clauses.flat_map { |clause| [clause_removal(clause, reads), *condition_removals(clause, reads)].compact }
+          clauses.flat_map { |clause| [clause_removal(node, clause, reads), *condition_removals(node, clause, reads)].compact }
         else
-          clauses.flat_map { |clause| [*condition_removals(clause, reads), body_to_nil(clause, reads)].compact }
+          clauses.flat_map { |clause| [*condition_removals(node, clause, reads), body_to_nil(node, clause, reads)].compact }
         end
       end
 
       private
 
       # Removes the clause, keeping the line breaks and comments in it, so the lines after it do not move.
-      def clause_removal(clause, reads)
-        return nil unless removable?(clause, reads)
+      def clause_removal(context_node, clause, reads)
+        return nil unless removable?(clause, context_node, reads)
 
         parts = [clause.keyword_loc, *clause.conditions.map(&:location), clause.then_keyword_loc]
         parts.concat(clause.statements&.body&.map(&:location) || [])
@@ -54,14 +54,14 @@ module Rbymtnts
 
       # Replaces the statements of the only clause with `nil`, keeping the line breaks and comments
       # between them. An empty body is already `nil`.
-      def body_to_nil(clause, reads)
+      def body_to_nil(context_node, clause, reads)
         statements = clause.statements
-        return nil if statements.nil? || !removable?(statements, reads)
+        return nil if statements.nil? || !removable?(statements, context_node, reads)
 
         keep_layout(clause.location, statements.body.map(&:location), "nil")
       end
 
-      def condition_removals(clause, reads)
+      def condition_removals(context_node, clause, reads)
         conditions = clause.conditions
         return [] if conditions.size < 2
 
@@ -69,7 +69,7 @@ module Rbymtnts
         # Conditions are never wrapped in parentheses, so no name or closing is given.
         list = [conditions, nil, nil] #: ArgumentList::list
         conditions.each_with_index.filter_map do |condition, index|
-          next unless removable?(condition, reads)
+          next unless removable?(condition, context_node, reads)
 
           following = conditions[index + 1]
           if following
@@ -112,11 +112,8 @@ module Rbymtnts
         LITERALS.any? { |type| node.is_a?(type) }
       end
 
-      # Whether the bytes can go without taking a heredoc body with them, leaving later reads of a local
-      # variable they define to become method calls, or changing the parameters of the enclosing block
-      # by removing the only reads in the case of one of its implicit parameters.
-      def removable?(node, reads)
-        return false unless heredoc_free?(node) && !declares_local?(node)
+      def removable?(node, context_node, reads)
+        return false unless heredoc_free?(node) && lexical_safe_to_remove?(node, context_node: context_node)
 
         implicit_parameter_reads(node).tally.all? { |parameter, count| reads.fetch(parameter) > count }
       end

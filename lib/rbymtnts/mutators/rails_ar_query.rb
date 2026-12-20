@@ -12,14 +12,15 @@ module Rbymtnts
       REPLACEMENT_CANDIDATES = ["".b, " ".b].freeze
 
       class CallContext
-        attr_reader :source_bytes, :spine, :enclosing_implicit_reads, :heredoc_lines, :following_op
+        attr_reader :source_bytes, :spine, :enclosing_implicit_reads, :heredoc_lines, :following_op, :base_offset
 
-        def initialize(source_bytes:, spine:, enclosing_implicit_reads:, heredoc_lines:, following_op:)
+        def initialize(source_bytes:, spine:, enclosing_implicit_reads:, heredoc_lines:, following_op:, base_offset: 0)
           @source_bytes = source_bytes
           @spine = spine
           @enclosing_implicit_reads = enclosing_implicit_reads
           @heredoc_lines = heredoc_lines
           @following_op = following_op
+          @base_offset = base_offset
         end
       end
 
@@ -28,9 +29,12 @@ module Rbymtnts
       end
 
       def mutate(node)
+        record_lexical_scope(node)
         @program_contexts = record_program(node) if node.is_a?(Prism::ProgramNode)
-        context = @program_contexts&.[](node)
-        return [] unless node.is_a?(Prism::CallNode) && context
+        return [] unless node.is_a?(Prism::CallNode)
+
+        context = @program_contexts&.[](node) || standalone_context(node)
+        return [] unless context
 
         where_not_call?(node) ? mutate_where_not(node, context) : mutate_chain_removal(node, context)
       end
@@ -172,7 +176,7 @@ module Rbymtnts
         return [] unless receiver && op_loc && msg_loc # rbymtnts:disable conditional, logical -- Steep type narrowing (guaranteed by target_call?)
 
         arguments = node.arguments
-        return [] if arguments && !removable_call_arguments?(arguments, context)
+        return [] if arguments && !removable_call_arguments?(node, arguments, context)
 
         chain_removal_candidates(node.location, receiver.location, op_loc, msg_loc, context.following_op).each do |del_loc, rep_bytes|
           next if heredoc_crossed?(del_loc, context.heredoc_lines)
@@ -183,15 +187,39 @@ module Rbymtnts
         []
       end
 
-      def removable_call_arguments?(arguments, context)
+      def standalone_context(node)
+        return nil unless target_call?(node)
+
+        heredoc_lines = Set.new #: Set[Integer]
+        loc = node.location
+        heredoc_lines << loc.start_line if heredoc_opened_before?(loc, loc.start_offset)
+        stack = [node] #: Array[Prism::Node]
+        while (current = stack.pop)
+          heredoc_lines << current.location.start_line if heredoc_node?(current)
+          stack.concat(current.compact_child_nodes)
+        end
+        CallContext.new(
+          source_bytes: node.slice.b,
+          spine: [[0, 1], [0, 1]],
+          enclosing_implicit_reads: {},
+          heredoc_lines: heredoc_lines,
+          following_op: nil,
+          base_offset: loc.start_offset
+        )
+      end
+
+      def removable_call_arguments?(call_node, arguments, context)
         !contains_heredoc?(arguments) &&
-          !declares_local?(arguments) &&
+          lexical_safe_to_remove?(arguments, context_node: call_node) &&
           implicit_params_safe?(arguments, context)
       end
 
       def implicit_params_safe?(arguments, context)
         enclosing = context.enclosing_implicit_reads
-        implicit_parameter_reads(arguments).tally.all? { |param, count| enclosing.fetch(param) > count }
+        implicit_parameter_reads(arguments).tally.all? do |param, count|
+          total = enclosing[param]
+          !total.nil? && total > count
+        end
       end
 
       def chain_removal_candidates(loc, recv_loc, op_loc, msg_loc, following_op)
@@ -224,21 +252,24 @@ module Rbymtnts
 
       def valid_where_not?(node, del_loc, rep_bytes, context)
         target = mutated_spine_target(context, del_loc, rep_bytes)
+        base = context.base_offset
         target.is_a?(Prism::CallNode) &&
           target.name == :where &&
-          target.location.start_offset == node.location.start_offset &&
-          target.location.end_offset == node.location.end_offset - del_loc.length + rep_bytes.bytesize
+          target.location.start_offset == node.location.start_offset - base &&
+          target.location.end_offset == node.location.end_offset - base - del_loc.length + rep_bytes.bytesize
       end
 
       def valid_chain_removal?(receiver, del_loc, rep_bytes, context)
         target = mutated_spine_target(context, del_loc, rep_bytes)
+        base = context.base_offset
         target.instance_of?(receiver.class) &&
-          target.location.start_offset == receiver.location.start_offset &&
-          target.location.end_offset == receiver.location.end_offset
+          target.location.start_offset == receiver.location.start_offset - base &&
+          target.location.end_offset == receiver.location.end_offset - base
       end
 
       def mutated_spine_target(context, del_loc, rep_bytes)
-        mutated = Mutation.replace_bytes(context.source_bytes, del_loc.start_offset, del_loc.end_offset, rep_bytes)
+        base = context.base_offset
+        mutated = Mutation.replace_bytes(context.source_bytes, del_loc.start_offset - base, del_loc.end_offset - base, rep_bytes)
         parsed = Prism.parse(mutated, version: Generator::PRISM_VERSION)
         return nil unless parsed.success?
 

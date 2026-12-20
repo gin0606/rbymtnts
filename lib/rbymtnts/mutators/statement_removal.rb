@@ -5,6 +5,8 @@ require "prism"
 module Rbymtnts
   module Mutators
     class StatementRemoval
+      include LexicalScope
+
       NAME = "statement_removal"
       NUMBERED_PARAM_NAME = /\A_[1-9]\z/
 
@@ -13,8 +15,10 @@ module Rbymtnts
       end
 
       def mutate(node)
+        record_lexical_scope(node)
         return [] unless node.is_a?(Prism::DefNode)
 
+        index = lexical_index_for(node)
         heredocs = collect_heredocs(node)
         outer_line = outer_heredoc_line(node)
         mutations = [] #: Array[[Prism::Location, String]]
@@ -103,7 +107,8 @@ module Rbymtnts
           else
             if allow_direct_removal && !value_used && removable_statement?(current) &&
                 heredoc_safe?(current.location, heredocs, outer_line) &&
-                !binds_scope_or_implicit_param?(current, implicit_params)
+                !reads_implicit_param?(current, implicit_params) &&
+                index.safe_to_remove?(current)
               mutations << [current.location, ""]
             end
             current.compact_child_nodes.reverse_each { |child| push_expr(stack, child, implicit_params: implicit_params) }
@@ -180,7 +185,7 @@ module Rbymtnts
         end
       end
 
-      def binds_scope_or_implicit_param?(root, implicit_params)
+      def reads_implicit_param?(root, implicit_params)
         stack = root.compact_child_nodes
         while (current = stack.pop)
           case current
@@ -193,12 +198,6 @@ module Rbymtnts
           when Prism::SingletonClassNode
             stack << current.expression
             next
-          when Prism::LocalVariableWriteNode,
-               Prism::LocalVariableOperatorWriteNode,
-               Prism::LocalVariableOrWriteNode,
-               Prism::LocalVariableAndWriteNode,
-               Prism::LocalVariableTargetNode
-            return true
           when Prism::ItLocalVariableReadNode
             return true
           when Prism::LocalVariableReadNode

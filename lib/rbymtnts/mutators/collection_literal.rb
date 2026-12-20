@@ -15,7 +15,10 @@ module Rbymtnts
       private
 
       def collection_parts(node)
-        record_pattern_literals(node) if node.is_a?(Prism::ProgramNode)
+        if node.is_a?(Prism::ProgramNode)
+          record_pattern_literals(node)
+          record_lexical_scope(node)
+        end
         case node
         when Prism::ArrayNode, Prism::HashNode
           return nil if @pattern_literals&.include?(node)
@@ -39,7 +42,7 @@ module Rbymtnts
         words = opening.slice.start_with?("%")
         shared = implicit_reads_shared(elements.map { |element| implicit_parameter_reads(element) })
         elements.each_index.filter_map do |index|
-          next unless removable?(elements.fetch(index)) && shared.fetch(index)
+          next unless removable?(elements.fetch(index), node) && shared.fetch(index)
 
           if words
             word_removal(location, elements, index)
@@ -53,12 +56,12 @@ module Rbymtnts
       # -> `%w[]`, `{a: 1}` -> `{}`), so the empty literal reads the same way in its place. The line
       # breaks between and within the elements and the comments between them stay, so the lines after
       # the literal do not move.
-      def emptying(node)
+      def emptying(node, context_node: node)
         parts = collection_parts(node)
         return [] if parts.nil?
 
         elements, opening, closing = parts
-        return [] if elements.empty? || !removable?(node) || !implicit_parameter_reads(node).empty?
+        return [] if elements.empty? || !removable?(node, context_node) || !implicit_parameter_reads(node).empty?
 
         location = node.location
         ends = [opening.end_offset] + elements.map { |element| element.location.end_offset }
@@ -119,10 +122,8 @@ module Rbymtnts
         end
       end
 
-      # Whether the bytes can go without taking a heredoc body with them or leaving later reads of a
-      # local variable they define to become method calls.
-      def removable?(node)
-        heredoc_free?(node) && !declares_local?(node)
+      def removable?(node, context_node = node)
+        heredoc_free?(node) && lexical_safe_to_remove?(node, context_node: context_node)
       end
 
       def comma_removal(location, elements, index, closing)
