@@ -262,6 +262,15 @@ class TestGitDiff < Minitest::Test
       Rbymtnts::GitDiff.parse_diff(truncated_hunk)
     )
 
+    # Truncated hunk at EOF must still flush its active run
+    eof_truncated_hunk = <<~DIFF
+      diff --git a/lib/eof_trunc.rb b/lib/eof_trunc.rb
+      +++ b/lib/eof_trunc.rb
+      @@ -1,3 +1,3 @@
+      +only_one_of_three
+    DIFF
+    assert_equal({"lib/eof_trunc.rb" => [1..1]}, Rbymtnts::GitDiff.parse_diff(eof_truncated_hunk))
+
     # Hunks ending in '+' or ' ' must decrement new_remaining to 0 so a following +++ header is parsed, not swallowed
     adjacent_plus_headers = <<~DIFF
       +++ b/lib/after_add.rb
@@ -486,6 +495,41 @@ class TestGitDiff < Minitest::Test
         refute sub_uncommitted.include_file?("lib/renamed.rb")
         refute sub_uncommitted.include_file?("lib/ignored.rb")
         refute sub_uncommitted.include_file?("outside.rb")
+
+        # Absolute GIT_DIR / GIT_WORK_TREE / GIT_INDEX_FILE from another cwd must not be joined onto cwd
+        abs_uncommitted = Dir.chdir(caller_cwd) do
+          ENV["GIT_DIR"] = File.join(dir, ".git")
+          ENV["GIT_WORK_TREE"] = dir
+          ENV["GIT_INDEX_FILE"] = File.join(dir, ".git/index")
+          ENV.delete("GIT_OBJECT_DIRECTORY")
+          ENV.delete("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+          Rbymtnts::GitDiff.new(root: File.join(dir, "pkg")).collect(uncommitted: true)
+        end
+        assert_equal [4..4], abs_uncommitted.ranges_for("lib/feature.rb")
+      end
+    end
+  end
+
+  def test_collect_suspected_bug_silently_drops_minus_diff_and_nul_ruby_files
+    # SUSPECTED_BUG: GitDiff#collect currently omits .rb files that git treats as
+    # binary (via .gitattributes -diff/binary or raw NUL bytes) because stage 1 runs
+    # without --text and parse_diff ignores "Binary files ... differ". Expected
+    # behavior is to collect changed line ranges for target .rb files without
+    # running --text on non-target binary assets.
+    with_clean_git_env do
+      Dir.mktmpdir do |dir|
+        init_git_repo(dir)
+        write_file(dir, ".gitattributes", "lib/attr_minus_diff.rb -diff\n")
+        write_file(dir, "lib/attr_minus_diff.rb", "def a\n  true\nend\n")
+        write_file(dir, "lib/with_nul.rb", "def b\n  true\nend\n__END__\n\x00data\n")
+        run_git!(dir, "add", ".")
+        run_git!(dir, "commit", "-m", "initial")
+
+        write_file(dir, "lib/attr_minus_diff.rb", "def a\n  false\nend\n")
+        write_file(dir, "lib/with_nul.rb", "def b\n  false\nend\n__END__\n\x00data\n")
+
+        changes = Rbymtnts::GitDiff.new(root: dir).collect(uncommitted: true)
+        assert_equal({}, changes.tracked)
       end
     end
   end
@@ -505,10 +549,14 @@ class TestGitDiff < Minitest::Test
         assert_equal "Either --base or --uncommitted must be specified", err_neither.message
         err_blank = assert_raises(Rbymtnts::ConfigError) { diff.collect(base: "   ") }
         assert_equal "base must be a non-empty string", err_blank.message
+        err_non_string = assert_raises(Rbymtnts::ConfigError) { diff.collect(base: 123) }
+        assert_equal "base must be a non-empty string", err_non_string.message
 
         # Non-git directory
         err = assert_raises(Rbymtnts::GitError) { diff.collect(uncommitted: true) }
         assert_match(/Not a git repository: .+\(.+\)/, err.message)
+        err_base_non_git = assert_raises(Rbymtnts::GitError) { diff.collect(base: "main") }
+        assert_match(/Not a git repository: .+\(.+\)/, err_base_non_git.message)
 
         # Initialized git repo with no commits yet (unborn HEAD)
         init_git_repo(dir)
