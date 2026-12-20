@@ -8440,6 +8440,18 @@ class TestMutators < Minitest::Test
     )
   end
 
+  def test_rescue_body_mutates_rescue_in_parameter_defaults
+    source = <<~RUBY
+      def load(value = (fetch rescue :default))
+        value
+      end
+    RUBY
+    assert_equal(
+      [[":default", "nil"]],
+      Rbymtnts::Generator.for_mutators(["rescue_body"]).generate("lib/load.rb", source).map { |m| [m.original, m.replacement] }
+    )
+  end
+
   def test_rescue_body_counts_every_kind_of_parameter_and_assignment_as_defining_a_local
     # Each body assigns one parameter read after it, which stays a local without the body, so each is mutated
     params = <<~RUBY
