@@ -5358,6 +5358,124 @@ class TestE2ECLI < Minitest::Test
     end
   end
 
+  def test_cli_optional_method_chain_removal_list_json_ignore_directives_and_execution
+    Dir.mktmpdir do |dir|
+      write_file(dir, "lib/normalizer.rb", <<~RUBY)
+        class Normalizer
+          def self.clean(value)
+            value.strip
+          end
+
+          def self.audited(value)
+            value.strip # rbymtnts:disable method_chain_removal -- verified via integration
+          end
+
+          def self.skipped_by_rule(value)
+            value.downcase
+          end
+
+          def self.untested_chain(items)
+            items.compact
+          end
+        end
+      RUBY
+
+      write_file(dir, "test/normalizer_test.rb", <<~RUBY)
+        require "minitest/autorun"
+        require "normalizer"
+
+        class NormalizerTest < Minitest::Test
+          def test_clean_trims_whitespace
+            assert_equal "ok", Normalizer.clean("  ok  ")
+          end
+
+          def test_untested_chain_only_passes_compact_input
+            assert_equal [1, 2], Normalizer.untested_chain([1, 2])
+          end
+        end
+      RUBY
+
+      test_cmd = "#{RbConfig.ruby} -Ilib:test test/normalizer_test.rb"
+
+      # 1. Default config without enabled_mutators omits method_chain_removal and does not count it as ignored
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        test_command: "#{test_cmd}"
+        disabled_mutators:
+          - method_body
+      YAML
+      def_list_out, def_list_err, def_list_status = run_cli(["--list"], chdir: dir)
+      assert_equal 0, def_list_status.exitstatus, "stderr: #{def_list_err}"
+      assert_equal "", def_list_err
+      refute_includes def_list_out, "[method_chain_removal]"
+      assert_includes def_list_out, "Total: 0 mutations (ignored: 4)"
+
+      # 2. Enabling method_chain_removal exposes it in --list / --format json, applies ignore method: and inline directive,
+      #    kills tested chain removal, and detects surviving untested chain removal
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        test_command: "#{test_cmd}"
+        enabled_mutators:
+          - method_chain_removal
+        disabled_mutators:
+          - method_body
+        ignore:
+          - method: Normalizer.skipped_by_rule
+            mutators:
+              - method_chain_removal
+      YAML
+
+      list_out, list_err, list_status = run_cli(["--list"], chdir: dir)
+      assert_equal 0, list_status.exitstatus, "stderr: #{list_err}"
+      assert_equal "", list_err
+      assert_includes list_out, "lib/normalizer.rb:3 [method_chain_removal] .strip -> "
+      assert_includes list_out, "lib/normalizer.rb:15 [method_chain_removal] .compact -> "
+      assert_includes list_out, "Total: 2 mutations (ignored: 6)"
+
+      json_list_out, json_list_err, json_list_status = run_cli(["--list", "--format", "json"], chdir: dir)
+      assert_equal 0, json_list_status.exitstatus, "stderr: #{json_list_err}"
+      json_list = JSON.parse(json_list_out)
+      assert_equal 2, json_list["total"]
+      assert_equal 6, json_list["ignored"]
+      assert_equal(
+        [
+          ["Normalizer.clean", "method_chain_removal", ".strip", ""],
+          ["Normalizer.untested_chain", "method_chain_removal", ".compact", ""]
+        ],
+        json_list["mutations"].map { |m| [m["method_scope"], m["mutator"], m["original"], m["replacement"]] }
+      )
+
+      json_run_out, json_run_err, json_run_status = run_cli(["--format", "json"], chdir: dir)
+      assert_equal 1, json_run_status.exitstatus, "stderr: #{json_run_err}\nstdout: #{json_run_out}"
+      json_run = JSON.parse(json_run_out)
+      assert_equal(
+        {"total" => 2, "killed" => 1, "survived" => 1, "timeout" => 0, "ignored" => 6, "score" => 50.0},
+        json_run["summary"]
+      )
+      assert_equal(
+        [["Normalizer.clean", "killed"], ["Normalizer.untested_chain", "survived"]],
+        json_run["mutations"].map { |m| [m["method_scope"], m["status"]] }
+      )
+
+      # 3. Ignoring the untested method results in 100% kill score and exit 0
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        test_command: "#{test_cmd}"
+        enabled_mutators:
+          - method_chain_removal
+        disabled_mutators:
+          - method_body
+        ignore:
+          - method: Normalizer.skipped_by_rule
+            mutators:
+              - method_chain_removal
+          - method: Normalizer.untested_chain
+            mutators:
+              - method_chain_removal
+      YAML
+      pass_out, pass_err, pass_status = run_cli([], chdir: dir)
+      assert_equal 0, pass_status.exitstatus, "stderr: #{pass_err}\nstdout: #{pass_out}"
+      assert_includes pass_out, "Summary: total=1 killed=1 survived=0 timeout=0 ignored=7 score=100.00%"
+    end
+  end
+
   private
 
   def run_cli(args, chdir:, env: {})

@@ -52,7 +52,8 @@ module Rbymtnts
       RailsAssociationDependent::NAME => RailsAssociationDependent,
       FindDetectSwap::NAME => FindDetectSwap,
       BlockBody::NAME => BlockBody,
-      DefaultArgument::NAME => DefaultArgument
+      DefaultArgument::NAME => DefaultArgument,
+      MethodChainRemoval::NAME => MethodChainRemoval
     }.freeze
 
     REGISTRY = DEFAULT_REGISTRY.merge(OPTIONAL_REGISTRY).freeze

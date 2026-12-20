@@ -1292,12 +1292,11 @@ module Rbymtnts
       def find_string_part_at: (Prism::Node root, Integer part_start) -> Prism::StringNode?
     end
 
-    class RailsArQuery
+    module ChainRemoval
       include ArgumentList
 
       type spine_step = [Integer, Integer]
 
-      NAME: String
       CALL_OPERATORS: Array[String]
       REPLACEMENT_CANDIDATES: Array[String]
 
@@ -1325,32 +1324,19 @@ module Rbymtnts
 
       @program_contexts: Hash[Prism::Node, CallContext]?
 
-      def name: () -> String
-      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
-
       private
 
-      def target_call?: (Prism::CallNode call) -> bool
-      def where_not_call?: (Prism::CallNode call) -> bool
-      def chain_removal_call?: (Prism::CallNode call) -> bool
-      def single_positional_argument?: (Prism::ArgumentsNode? arguments) -> bool
-      def positional_argument?: (Prism::Node node) -> bool
-      def record_program: (Prism::ProgramNode program) -> Hash[Prism::Node, CallContext]
+      def record_chain_program: (Prism::ProgramNode program) { (Prism::CallNode) -> bool } -> Hash[Prism::Node, CallContext]
+      def chain_context: (Prism::CallNode node) { (Prism::CallNode) -> bool } -> CallContext?
+      def record_program: (Prism::ProgramNode program) { (Prism::CallNode) -> bool } -> Hash[Prism::Node, CallContext]
       def record_following_operator: (Hash[Prism::Node, Prism::Location] following_ops, Prism::CallNode call) -> void
       def push_context_children: (
         Array[[Prism::Node, Array[spine_step]]] stack,
         Prism::Node node,
         Array[spine_step] spine
       ) -> void
-      def mutate_where_not: (Prism::CallNode node, CallContext context) -> Array[[Prism::Location, String]]
-      def where_not_removal_target: (
-        Prism::Location location,
-        Prism::Location where_msg,
-        Prism::Location not_msg
-      ) -> [Prism::Location, String]
+      def standalone_context: (Prism::CallNode node) { (Prism::CallNode) -> bool } -> CallContext?
       def mutate_chain_removal: (Prism::CallNode node, CallContext context) -> Array[[Prism::Location, String]]
-      def standalone_context: (Prism::CallNode node) -> CallContext?
-      def removable_call_arguments?: (Prism::CallNode call_node, Prism::ArgumentsNode arguments) -> bool
       def chain_removal_candidates: (
         Prism::Location loc,
         Prism::Location recv_loc,
@@ -1365,7 +1351,6 @@ module Rbymtnts
         Integer end_offset
       ) -> void
       def heredoc_crossed?: (Prism::Location del_loc, Set[Integer] heredoc_lines) -> bool
-      def valid_where_not?: (Prism::CallNode node, Prism::Location del_loc, String rep_bytes, CallContext context) -> bool
       def valid_chain_removal?: (
         Prism::Node receiver,
         Prism::Location del_loc,
@@ -1374,6 +1359,47 @@ module Rbymtnts
       ) -> bool
       def mutated_spine_target: (CallContext context, Prism::Location del_loc, String rep_bytes) -> Prism::Node?
       def node_at_spine: (Prism::Node root, Array[spine_step] spine) -> Prism::Node?
+    end
+
+    class RailsArQuery
+      include ChainRemoval
+
+      NAME: String
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+
+      private
+
+      def target_call?: (Prism::CallNode call) -> bool
+      def where_not_call?: (Prism::CallNode call) -> bool
+      def chain_removal_call?: (Prism::CallNode call) -> bool
+      def single_positional_argument?: (Prism::ArgumentsNode? arguments) -> bool
+      def positional_argument?: (Prism::Node node) -> bool
+      def mutate_where_not: (Prism::CallNode node, ChainRemoval::CallContext context) -> Array[[Prism::Location, String]]
+      def where_not_removal_target: (
+        Prism::Location location,
+        Prism::Location where_msg,
+        Prism::Location not_msg
+      ) -> [Prism::Location, String]
+      def mutate_ar_chain_removal: (Prism::CallNode node, ChainRemoval::CallContext context) -> Array[[Prism::Location, String]]
+      def removable_call_arguments?: (Prism::CallNode call_node, Prism::ArgumentsNode arguments) -> bool
+      def valid_where_not?: (Prism::CallNode node, Prism::Location del_loc, String rep_bytes, ChainRemoval::CallContext context) -> bool
+    end
+
+    class MethodChainRemoval
+      include ChainRemoval
+
+      NAME: String
+      TARGET_NAMES: Array[Symbol]
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+
+      private
+
+      def target_call?: (Prism::CallNode call) -> bool
+      def heredoc_receiver?: (Prism::Node? node) -> bool
     end
 
     module RailsOptionMutation : Object, ClassDeclaration

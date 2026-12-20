@@ -4009,7 +4009,7 @@ class TestMutators < Minitest::Test
 
   def test_visibility_removal_is_optional_and_selectable
     refute_includes Rbymtnts::Generator.default_mutators.map(&:name), "visibility_removal"
-    assert_equal %w[alias_swap cardinality_swap visibility_removal rails_persistence argument_removal argument_swap symbol_literal rails_association_dependent find_detect_swap block_body default_argument], Rbymtnts::Mutators::OPTIONAL_NAMES
+    assert_equal %w[alias_swap cardinality_swap visibility_removal rails_persistence argument_removal argument_swap symbol_literal rails_association_dependent find_detect_swap block_body default_argument method_chain_removal], Rbymtnts::Mutators::OPTIONAL_NAMES
     assert_equal %w[visibility_removal], Rbymtnts::Mutators.build(%w[visibility_removal]).map(&:name)
 
     source = "class Account\n  private\n  def pin; end\nend\n"
@@ -15469,6 +15469,404 @@ class TestMutators < Minitest::Test
     clean_def_src = "def clean(a = 1); a; end\n"
     clean_def = Prism.parse(clean_def_src, version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first
     assert_equal 1, reused.mutate(clean_def).size
+  end
+
+  def test_method_chain_removal_removes_all_17_whitelisted_methods_for_single_and_safe_navigation_calls
+    refute_includes Rbymtnts::Mutators::DEFAULT_NAMES, "method_chain_removal"
+    assert_includes Rbymtnts::Mutators::OPTIONAL_NAMES, "method_chain_removal"
+    assert_equal ["method_chain_removal"], Rbymtnts::Mutators.build(["method_chain_removal"]).map(&:name)
+
+    direct = Rbymtnts::Mutators::MethodChainRemoval.new
+    assert_equal "method_chain_removal", direct.name
+    assert_equal [], direct.mutate(Prism.parse("42\n", version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first)
+    non_target = Prism.parse("x.to_s\n", version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first
+    assert_equal [], direct.mutate(non_target)
+    standalone_call = Prism.parse("x.strip\n", version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first
+    assert_equal [[".strip", ""]], direct.mutate(standalone_call).map { |loc, rep| [loc.slice, rep] }
+    prog = Prism.parse("x.downcase\n", version: Rbymtnts::Generator::PRISM_VERSION).value
+    assert_equal [], direct.mutate(prog)
+    assert_equal [[".downcase", ""]], direct.mutate(prog.statements.body.first).map { |loc, rep| [loc.slice, rep] }
+    assert_equal [[".strip", ""]], direct.mutate(standalone_call).map { |loc, rep| [loc.slice, rep] }
+
+    methods = %w[
+      compact uniq flatten reverse sort
+      strip lstrip rstrip chomp chop downcase upcase capitalize swapcase
+      compact_blank squish presence
+    ]
+    assert_equal 17, methods.size
+
+    source_lines = ["class Normalizer", "  def self.apply(x)", "    ["]
+    methods.each { |m| source_lines << "      x.#{m}," }
+    methods.each { |m| source_lines << "      x&.#{m}," }
+    source_lines << "      x.strip(),"
+    source_lines << "      x&.presence()"
+    source_lines << "    ]"
+    source_lines << "  end"
+    source_lines << "end"
+    source = "#{source_lines.join("\n")}\n"
+
+    generator = Rbymtnts::Generator.for_mutators(["method_chain_removal"])
+    mutations = generator.generate("lib/normalizer.rb", source)
+    expected = methods.each_with_index.map { |m, idx| [idx + 4, "Normalizer.apply", ".#{m}", ""] } +
+      methods.each_with_index.map { |m, idx| [idx + 4 + methods.size, "Normalizer.apply", "&.#{m}", ""] } +
+      [
+        [4 + methods.size * 2, "Normalizer.apply", ".strip()", ""],
+        [5 + methods.size * 2, "Normalizer.apply", "&.presence()", ""]
+      ]
+
+    assert_equal expected, mutations.map { |m| [m.start_line, m.method_scope, m.original, m.replacement] }
+    mutations.each do |mutation|
+      assert_equal "method_chain_removal", mutation.mutator
+      mutated = mutation.apply(source)
+      assert Prism.parse(mutated, version: Rbymtnts::Generator::PRISM_VERSION).success?, mutation.inspect
+      assert RubyVM::InstructionSequence.compile(mutated)
+    end
+
+    eval_source = <<~RUBY
+      class SampleValue
+        def initialize(val) = @val = val
+        def compact_blank = @val.reject { |v| v.nil? || v == "" }
+        def squish = @val.strip.gsub(/\\s+/, " ")
+        def presence = (@val.nil? || @val == "") ? nil : @val
+      end
+
+      module SampleChain
+        def self.run(arr, str, blank_arr, messy_str, empty_str)
+          [
+            arr.compact,
+            arr.uniq,
+            arr.flatten,
+            arr.reverse,
+            [3, 1, 2].sort,
+            str.strip,
+            str.lstrip,
+            str.rstrip,
+            "hi\\n".chomp,
+            "hi!".chop,
+            "Ab".downcase,
+            "Ab".upcase,
+            "ab".capitalize,
+            "Ab".swapcase,
+            SampleValue.new(blank_arr).compact_blank,
+            SampleValue.new(messy_str).squish,
+            SampleValue.new(empty_str).presence
+          ]
+        end
+      end
+    RUBY
+
+    eval_muts = generator.generate("lib/sample_chain.rb", eval_source)
+    assert_equal 18, eval_muts.size # 17 in SampleChain.run + 1 .strip in SampleValue#squish
+    run_muts = eval_muts.select { |m| m.method_scope == "SampleChain.run" }
+    assert_equal 17, run_muts.size
+
+    inputs = [[1, nil, [2], 1], "  hi  ", [nil, "", "ok"], "  a   b  ", ""]
+    mod_orig = Module.new
+    mod_orig.module_eval(eval_source, __FILE__, __LINE__) # standard:disable Security/Eval
+    orig_result = mod_orig::SampleChain.run(*inputs)
+
+    run_muts.each do |mutation|
+      mod_mut = Module.new
+      mod_mut.module_eval(mutation.apply(eval_source), __FILE__, __LINE__) # standard:disable Security/Eval
+      mut_result = mod_mut::SampleChain.run(*inputs)
+      refute_equal orig_result, mut_result, "Expected behavioral change for #{mutation.original.inspect}"
+    end
+  end
+
+  def test_method_chain_removal_preserves_syntax_across_multiline_chains_comments_tokens_and_encodings
+    source = <<~RUBY
+      class ChainLayouts
+        def leading_dot(items, cond, other)
+          a = items
+            .compact # keep comment
+            # keep standalone comment
+            .uniq
+            .sort
+            .reverse
+          b = items
+            .compact
+            .uniq if cond
+          c = items
+            .compact # dropped when joining modifier
+            .uniq()if cond
+          d = wrap(
+            items
+              .compact
+              .uniq,
+            other: other
+          )
+          e = [
+            items
+              .compact,
+            other
+          ]
+          [a, b, c, d, e]
+        end
+
+        def trailing_dot(items)
+          x = items.
+            compact.
+            uniq.
+            sort
+          y = items.
+            compact
+            .uniq
+          z = items&.
+            compact.
+            uniq
+          [x, y, z]
+        end
+
+        def non_heredoc_squish_and_heredoc_non_squish(sql)
+          a = "  a   b  ".squish
+          b = sql.squish
+          c = <<~SQL.strip.squish
+            SELECT 1
+          SQL
+          d = (<<~SQL).chomp
+            SELECT 2
+          SQL
+          e = ().squish
+          f = (sql; <<~SQL).squish
+            SELECT 3
+          SQL
+          g = (<<~SQL; sql).squish
+            SELECT 4
+          SQL
+          [a, b, c, d, e, f, g]
+        end
+
+        def token_boundaries(text, other, cond)
+          x = text.strip()if cond
+          y = text!.strip== other
+          z = begin; text.strip()end
+          [x, y, z]
+        end
+      end
+    RUBY
+
+    generator = Rbymtnts::Generator.for_mutators(["method_chain_removal"])
+    mutations = generator.generate("lib/chain_layouts.rb", source)
+    assert_equal 29, mutations.size
+
+    mutations.each do |mutation|
+      assert_equal "method_chain_removal", mutation.mutator
+      refute_includes ["\n".b, "\r".b], source.b.byteslice(mutation.start_offset, 1),
+        "start_offset must not point at newline byte: #{mutation.inspect}"
+      mutated = mutation.apply(source)
+      assert Prism.parse(mutated, version: Rbymtnts::Generator::PRISM_VERSION).success?,
+        "Syntax error in Prism for #{mutation.inspect}:\n#{mutated}"
+      prev_verbose = $VERBOSE
+      begin
+        $VERBOSE = nil
+        assert RubyVM::InstructionSequence.compile(mutated)
+      ensure
+        $VERBOSE = prev_verbose
+      end
+    end
+
+    compact_comment = mutations.find { |m| m.start_line == 4 && m.end_line == 4 }
+    assert_equal [".compact", ""], [compact_comment.original, compact_comment.replacement]
+    assert_includes compact_comment.apply(source), "    a = items\n       # keep comment\n      # keep standalone comment\n      .uniq"
+
+    uniq_mid = mutations.find { |m| m.start_line == 6 && m.end_line == 6 }
+    assert_equal [".uniq", "#"], [uniq_mid.original, uniq_mid.replacement]
+    assert_includes uniq_mid.apply(source), "# keep standalone comment\n      #\n      .sort"
+
+    reverse_end = mutations.find { |m| m.start_line == 8 && m.end_line == 8 }
+    assert_equal [".reverse", ""], [reverse_end.original, reverse_end.replacement]
+
+    join_space = mutations.find { |m| m.start_line == 13 && m.end_line == 14 }
+    assert_equal ["t # dropped when joining modifier\n      .uniq()", "t "], [join_space.original, join_space.replacement]
+
+    trailing_muts = mutations.select { |m| m.method_scope == "ChainLayouts#trailing_dot" }
+    assert_equal(
+      [
+        [32, 33, ".\n      sort", ""],
+        [32, 32, "uniq.", ""],
+        [31, 31, "compact.", ""],
+        [36, 36, ".uniq", ""],
+        [34, 35, ".\n      compact", ""],
+        [38, 39, ".\n      uniq", ""],
+        [37, 38, "&.\n      compact", ""]
+      ],
+      trailing_muts.map { |m| [m.start_line, m.end_line, m.original, m.replacement] }
+    )
+
+    squish_muts = mutations.select { |m| m.method_scope == "ChainLayouts#non_heredoc_squish_and_heredoc_non_squish" }
+    assert_equal(
+      [
+        [44, ".squish", ""],
+        [45, ".squish", ""],
+        [46, ".squish", ""],
+        [46, ".strip", ""],
+        [49, ".chomp", ""],
+        [52, ".squish", ""],
+        [53, ".squish", ""],
+        [56, ".squish", ""]
+      ],
+      squish_muts.map { |m| [m.start_line, m.original, m.replacement] }
+    )
+
+    boundary_muts = mutations.select { |m| m.method_scope == "ChainLayouts#token_boundaries" }
+    assert_equal [[".strip()", " "], [".strip", " "], [".strip()", " "]],
+      boundary_muts.map { |m| [m.original, m.replacement] }
+    assert_includes boundary_muts.fetch(0).apply(source), "x = text if cond"
+    assert_includes boundary_muts.fetch(1).apply(source), "y = text! == other"
+    assert_includes boundary_muts.fetch(2).apply(source), "z = begin; text end"
+
+    directive_source = <<~RUBY
+      def clean(text)
+        text
+          .strip # rbymtnts:disable method_chain_removal -- keep strip
+          # rbymtnts:disable-next-line method_chain_removal
+          .downcase
+          .presence
+      end
+    RUBY
+    directives = Rbymtnts::CommentDirectives.parse(directive_source, file_path: "lib/clean.rb")
+    active, ignored = generator.generate_with_ignored("lib/clean.rb", directive_source) { |m| directives.ignore_match(m) }
+    assert_equal [[6, ".presence", ""]], active.map { |m| [m.start_line, m.original, m.replacement] }
+    assert_equal [[5, 4, ".downcase"], [3, 3, ".strip"]],
+      ignored.map { |ig| [ig.mutation.start_line, ig.directive_line, ig.mutation.original] }
+
+    crlf_source = "\xEF\xBB\xBFtext\r\n  .strip\r\n  .downcase\r\n".b
+    crlf_mutations = generator.generate("lib/crlf_chain.rb", crlf_source)
+    assert_equal(
+      [
+        "#{+"\xEF\xBB\xBF".b}text\r\n  .strip\r\n  \r\n".b,
+        "#{+"\xEF\xBB\xBF".b}text\r\n  #\r\n  .downcase\r\n".b
+      ],
+      crlf_mutations.map { |m| m.apply(crlf_source) }
+    )
+
+    euc_source = <<~RUBY.encode("EUC-JP")
+      # encoding: euc-jp
+      文字列.strip.downcase
+    RUBY
+    euc_mutations = []
+    assert_silent { euc_mutations = generator.generate("lib/euc_chain.rb", euc_source) }
+    assert_equal(
+      [
+        replace_once(euc_source.b, ".downcase".encode("EUC-JP").b, "".b),
+        replace_once(euc_source.b, ".strip".encode("EUC-JP").b, "".b)
+      ],
+      euc_mutations.map { |m| m.apply(euc_source.b) }
+    )
+  end
+
+  def test_method_chain_removal_excludes_non_whitelisted_calls_heredoc_squish_heredoc_spans_and_precedence_changes
+    source = <<~RUBY
+      class ExcludedChains
+        def non_whitelisted_and_arity(x, args, blk, cmp)
+          [
+            x.freeze,
+            x.dup,
+            x.clone,
+            x.deep_dup,
+            x.to_s,
+            x.to_i,
+            x.to_sym,
+            x.to_a,
+            x.to_h,
+            x.html_safe,
+            x.symbolize_keys,
+            x.stringify_keys,
+            x.camelize,
+            x.underscore,
+            x.pluralize,
+            x.singularize,
+            x.unscoped,
+            x.distinct,
+            x.limit(10),
+            x.offset(5),
+            x.where.not(a: 1),
+            strip,
+            compact,
+            presence,
+            squish,
+            strip(),
+            Foo::strip,
+            x.flatten(1),
+            x.chomp("\\n"),
+            x.strip("a"),
+            x.compact(*args),
+            x.presence(1),
+            x.uniq { |v| v },
+            x.sort { |a, b| a <=> b },
+            x.uniq(&:id),
+            x.sort(&cmp),
+            x.strip(&blk)
+          ]
+        end
+
+        def heredoc_direct_squish(col)
+          [
+            <<~SQL.squish,
+              SELECT 1
+            SQL
+            <<-SQL.squish,
+              SELECT 2
+            SQL
+            <<SQL.squish,
+              SELECT 3
+      SQL
+            <<~'SQL'.squish,
+              SELECT 4
+            SQL
+            <<~"SQL".squish,
+              SELECT \#{col}
+            SQL
+            <<~`CMD`.squish,
+              echo hi
+            CMD
+            <<~`CMD`.squish,
+              echo \#{col}
+            CMD
+            (<<~SQL).squish,
+              SELECT 5
+            SQL
+            (<<-SQL).squish,
+              SELECT 6
+            SQL
+            ((<<~SQL)).squish,
+              SELECT 7
+            SQL
+            <<~SQL&.squish,
+              SELECT 8
+            SQL
+            (<<~SQL)&.squish
+              SELECT 9
+            SQL
+          ]
+        end
+
+        def heredoc_spans_and_precedence(x)
+          crossed = [<<~TXT, x.
+            body
+          TXT
+            strip]
+          crossed_empty = [<<"", x.
+          keep
+
+            strip]
+          crossed_self = <<~TXT.
+            body
+          TXT
+            strip
+          bare_sub = rel_method.strip -1
+          chained_sub = obj.bar.strip -1
+          [crossed, crossed_empty, crossed_self, bare_sub, chained_sub]
+        end
+      end
+    RUBY
+
+    generator = Rbymtnts::Generator.for_mutators(["method_chain_removal"])
+    assert_equal [], generator.generate("lib/excluded_chains.rb", source)
+
+    standalone_crossed = Prism.parse("[<<~TXT, x.\n  body\nTXT\n  strip]\n", version: Rbymtnts::Generator::PRISM_VERSION)
+      .value.statements.body.first.elements.last
+    assert_equal [], Rbymtnts::Mutators::MethodChainRemoval.new.mutate(standalone_crossed)
   end
 
   private

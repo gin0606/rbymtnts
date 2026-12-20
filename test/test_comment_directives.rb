@@ -161,6 +161,13 @@ class TestCommentDirectives < Minitest::Test
       def c(x = 1); x; end
       # rbymtnts:enable default_argument
       def d(x = 1); x; end
+      s.strip # rbymtnts:disable method_chain_removal -- normalized intentionally
+      # rbymtnts:disable-next-line method_chain_removal
+      s.downcase
+      # rbymtnts:disable method_chain_removal
+      xs.compact
+      # rbymtnts:enable method_chain_removal
+      xs.uniq
     RUBY
 
     directives = Rbymtnts::CommentDirectives.parse(source, file_path: "lib/alias.rb")
@@ -171,6 +178,7 @@ class TestCommentDirectives < Minitest::Test
     refute directives.disabled?(1, "find_detect_swap")
     refute directives.disabled?(1, "block_body")
     refute directives.disabled?(1, "default_argument")
+    refute directives.disabled?(1, "method_chain_removal")
     assert directives.disabled?(3, "alias_swap")
     assert directives.disabled?(5, "alias_swap")
     refute directives.disabled?(7, "alias_swap")
@@ -194,6 +202,11 @@ class TestCommentDirectives < Minitest::Test
     assert directives.disabled?(31, "default_argument")
     assert directives.disabled?(33, "default_argument")
     refute directives.disabled?(35, "default_argument")
+    assert directives.disabled?(36, "method_chain_removal")
+    refute directives.disabled?(36, "default_argument")
+    assert directives.disabled?(38, "method_chain_removal")
+    assert directives.disabled?(40, "method_chain_removal")
+    refute directives.disabled?(42, "method_chain_removal")
   end
 
   def test_directives_accept_numeric_and_string_literal_mutator_names
