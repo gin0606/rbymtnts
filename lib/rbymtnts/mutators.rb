@@ -8,10 +8,13 @@ module Rbymtnts
       CaseBranch::NAME => CaseBranch,
       RescueBody::NAME => RescueBody,
       Logical::NAME => Logical,
+      LogicalSideRemoval::NAME => LogicalSideRemoval,
       Comparison::NAME => Comparison,
       Arithmetic::NAME => Arithmetic,
+      RangeBoundary::NAME => RangeBoundary,
       MethodBody::NAME => MethodBody,
       MethodCall::NAME => MethodCall,
+      TimeDirection::NAME => TimeDirection,
       SafeNavigation::NAME => SafeNavigation,
       NumericLiteral::NAME => NumericLiteral,
       NumericBoundary::NAME => NumericBoundary,
@@ -28,8 +31,14 @@ module Rbymtnts
       AttrAccessor::NAME => AttrAccessor,
       StatementRemoval::NAME => StatementRemoval,
       RailsValidationRemoval::NAME => RailsValidationRemoval,
+      RailsValidationOption::NAME => RailsValidationOption,
       RailsCallbackRemoval::NAME => RailsCallbackRemoval,
-      RailsScopeRemoval::NAME => RailsScopeRemoval
+      RailsCallbackOption::NAME => RailsCallbackOption,
+      RailsScopeRemoval::NAME => RailsScopeRemoval,
+      RailsNormalizesRemoval::NAME => RailsNormalizesRemoval,
+      RailsArOrder::NAME => RailsArOrder,
+      RailsArQuery::NAME => RailsArQuery,
+      RailsHttpStatus::NAME => RailsHttpStatus
     }.freeze
 
     OPTIONAL_REGISTRY = {
@@ -40,16 +49,7 @@ module Rbymtnts
       ArgumentRemoval::NAME => ArgumentRemoval,
       ArgumentSwap::NAME => ArgumentSwap,
       SymbolLiteral::NAME => SymbolLiteral,
-      RailsAssociationDependent::NAME => RailsAssociationDependent,
-      RailsNormalizesRemoval::NAME => RailsNormalizesRemoval,
-      LogicalSideRemoval::NAME => LogicalSideRemoval,
-      RangeBoundary::NAME => RangeBoundary,
-      RailsArOrder::NAME => RailsArOrder,
-      RailsArQuery::NAME => RailsArQuery,
-      RailsValidationOption::NAME => RailsValidationOption,
-      RailsCallbackOption::NAME => RailsCallbackOption,
-      TimeDirection::NAME => TimeDirection,
-      RailsHttpStatus::NAME => RailsHttpStatus
+      RailsAssociationDependent::NAME => RailsAssociationDependent
     }.freeze
 
     REGISTRY = DEFAULT_REGISTRY.merge(OPTIONAL_REGISTRY).freeze

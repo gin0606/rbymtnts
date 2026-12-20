@@ -4732,6 +4732,72 @@ class TestE2ECLI < Minitest::Test
     end
   end
 
+  def test_promoted_default_mutators_and_optional_rails_association_dependent_via_cli_subprocess
+    Dir.mktmpdir do |dir|
+      write_file(dir, "app/models/account.rb", <<~RUBY)
+        class Account < ApplicationRecord
+          has_many :tokens, dependent: :destroy
+          normalizes :handle, with: ->(h) { h.strip }
+          validates :handle, uniqueness: { scope: :domain }, on: :create
+          before_validation :prepare_handle, on: :create
+
+          def self.recent_active(rel, ready, allowed)
+            return [] unless ready && allowed && (1..5).cover?(2)
+
+            rel.unscoped.where.not(revoked: true).order(id: :desc).limit(3)
+          end
+        end
+      RUBY
+
+      write_file(dir, "app/controllers/api/tokens_controller.rb", <<~RUBY)
+        class Api::TokensController < Api::BaseController
+          before_action :require_scope!, only: :create
+
+          def create
+            render json: { expires_at: 3.days.from_now }, status: :created
+          end
+        end
+      RUBY
+
+      out_list, err_list, status_list = run_cli(["--list", "--format", "json"], chdir: dir)
+      assert_equal 0, status_list.exitstatus, "stderr: #{err_list}\nstdout: #{out_list}"
+      assert_equal "", err_list
+      default_json = JSON.parse(out_list)
+      assert_equal 0, default_json["ignored"]
+      default_mutator_set = default_json.fetch("mutations").map { |m| m["mutator"] }.uniq
+
+      promoted_nine = %w[
+        logical_side_removal
+        range_boundary
+        time_direction
+        rails_normalizes_removal
+        rails_ar_order
+        rails_ar_query
+        rails_validation_option
+        rails_callback_option
+        rails_http_status
+      ]
+      promoted_nine.each do |name|
+        assert_includes default_mutator_set, name
+      end
+      refute_includes default_mutator_set, "rails_association_dependent"
+
+      disabled_unrelated = (Rbymtnts::Mutators::DEFAULT_NAMES - promoted_nine).map { |name| "  - #{name}\n" }.join
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        enabled_mutators:
+          - rails_association_dependent
+        disabled_mutators:
+        #{disabled_unrelated.chomp}
+      YAML
+
+      out_opt, err_opt, status_opt = run_cli(["--list", "--format", "json"], chdir: dir)
+      assert_equal 0, status_opt.exitstatus, "stderr: #{err_opt}\nstdout: #{out_opt}"
+      opt_json = JSON.parse(out_opt)
+      opt_mutator_set = opt_json.fetch("mutations").map { |m| m["mutator"] }.uniq
+      assert_equal (promoted_nine + ["rails_association_dependent"]).sort, opt_mutator_set.sort
+    end
+  end
+
   private
 
   def run_cli(args, chdir:, env: {})

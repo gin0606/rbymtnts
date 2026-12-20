@@ -1763,7 +1763,7 @@ class TestCLI < Minitest::Test
     end
   end
 
-  def test_enabled_mutators_lists_and_runs_rails_association_dependent_and_rails_normalizes_removal
+  def test_cli_lists_and_runs_optional_rails_association_dependent_and_default_rails_normalizes_removal
     Dir.mktmpdir do |dir|
       write_file(dir, "support/ar_standin.rb", <<~RUBY)
         class ApplicationRecord
@@ -1814,18 +1814,17 @@ class TestCLI < Minitest::Test
       default_err = StringIO.new
       assert_equal 0, Rbymtnts::CLI.run(["--list"], stdout: default_out, stderr: default_err, root: dir)
       refute_includes default_out.string, "[rails_association_dependent]"
-      refute_includes default_out.string, "[rails_normalizes_removal]"
+      assert_includes default_out.string, "[rails_normalizes_removal]"
 
-      disabled_defaults = Rbymtnts::Mutators::DEFAULT_NAMES.map { |name| "  - #{name}\n" }.join
+      disabled_others = (Rbymtnts::Mutators::DEFAULT_NAMES - ["rails_normalizes_removal"]).map { |name| "  - #{name}\n" }.join
       write_file(dir, ".rbymtnts.yml", <<~YAML)
         test_command: #{RbConfig.ruby} --disable-gems check_account.rb
         paths:
           - app/**/*.rb
         enabled_mutators:
           - rails_association_dependent
-          - rails_normalizes_removal
         disabled_mutators:
-        #{disabled_defaults.chomp}
+        #{disabled_others.chomp}
       YAML
 
       list_out = StringIO.new
@@ -1837,10 +1836,10 @@ class TestCLI < Minitest::Test
       assert_equal 5, parsed_list["ignored"]
       assert_equal(
         [
+          ["app/models/account.rb", "rails_normalizes_removal", "normalizes :username, with: ->(u) { u.strip.downcase }", ""],
           ["app/models/account.rb", "rails_association_dependent", "dependent: :destroy, ", ""],
           ["app/models/account.rb", "rails_association_dependent", ":destroy", ":delete_all"],
-          ["app/models/account.rb", "rails_association_dependent", ":destroy", ":nullify"],
-          ["app/models/account.rb", "rails_normalizes_removal", "normalizes :username, with: ->(u) { u.strip.downcase }", ""]
+          ["app/models/account.rb", "rails_association_dependent", ":destroy", ":nullify"]
         ],
         parsed_list.fetch("mutations").map { |m| [m["file_path"], m["mutator"], m["original"], m["replacement"]] }
       )
@@ -1864,7 +1863,7 @@ class TestCLI < Minitest::Test
     end
   end
 
-  def test_enabled_mutators_lists_and_runs_logical_side_removal_and_range_boundary
+  def test_default_mutators_lists_and_runs_logical_side_removal_and_range_boundary
     Dir.mktmpdir do |dir|
       write_file(dir, "lib/access_window.rb", <<~RUBY)
         class AccessWindow
@@ -1893,19 +1892,16 @@ class TestCLI < Minitest::Test
       default_out = StringIO.new
       default_err = StringIO.new
       assert_equal 0, Rbymtnts::CLI.run(["--list"], stdout: default_out, stderr: default_err, root: dir)
-      refute_includes default_out.string, "[logical_side_removal]"
-      refute_includes default_out.string, "[range_boundary]"
+      assert_includes default_out.string, "[logical_side_removal]"
+      assert_includes default_out.string, "[range_boundary]"
 
-      disabled_defaults = Rbymtnts::Mutators::DEFAULT_NAMES.map { |name| "  - #{name}\n" }.join
+      disabled_others = (Rbymtnts::Mutators::DEFAULT_NAMES - %w[logical_side_removal range_boundary]).map { |name| "  - #{name}\n" }.join
       write_file(dir, ".rbymtnts.yml", <<~YAML)
         test_command: #{RbConfig.ruby} --disable-gems check_window.rb
         paths:
           - lib/**/*.rb
-        enabled_mutators:
-          - logical_side_removal
-          - range_boundary
         disabled_mutators:
-        #{disabled_defaults.chomp}
+        #{disabled_others.chomp}
       YAML
 
       list_out = StringIO.new
@@ -1949,7 +1945,7 @@ class TestCLI < Minitest::Test
     end
   end
 
-  def test_enabled_mutators_lists_and_runs_rails_ar_order_and_rails_ar_query
+  def test_default_mutators_lists_and_runs_rails_ar_order_and_rails_ar_query
     Dir.mktmpdir do |dir|
       write_file(dir, "support/relation_standin.rb", <<~RUBY)
         class RelationStandin
@@ -2069,19 +2065,16 @@ class TestCLI < Minitest::Test
       default_out = StringIO.new
       default_err = StringIO.new
       assert_equal 0, Rbymtnts::CLI.run(["--list"], stdout: default_out, stderr: default_err, root: dir)
-      refute_includes default_out.string, "[rails_ar_order]"
-      refute_includes default_out.string, "[rails_ar_query]"
+      assert_includes default_out.string, "[rails_ar_order]"
+      assert_includes default_out.string, "[rails_ar_query]"
 
-      disabled_defaults = Rbymtnts::Mutators::DEFAULT_NAMES.map { |name| "  - #{name}\n" }.join
+      disabled_others = (Rbymtnts::Mutators::DEFAULT_NAMES - %w[rails_ar_order rails_ar_query]).map { |name| "  - #{name}\n" }.join
       write_file(dir, ".rbymtnts.yml", <<~YAML)
         test_command: #{RbConfig.ruby} --disable-gems check_timeline.rb
         paths:
           - app/**/*.rb
-        enabled_mutators:
-          - rails_ar_order
-          - rails_ar_query
         disabled_mutators:
-        #{disabled_defaults.chomp}
+        #{disabled_others.chomp}
       YAML
 
       list_out = StringIO.new
@@ -2139,7 +2132,7 @@ class TestCLI < Minitest::Test
     end
   end
 
-  def test_enabled_mutators_lists_and_runs_rails_validation_option_and_rails_callback_option
+  def test_default_mutators_lists_and_runs_rails_validation_option_and_rails_callback_option
     Dir.mktmpdir do |dir|
       write_file(dir, "support/rails_standin.rb", <<~RUBY)
         class ApplicationRecord
@@ -2212,19 +2205,16 @@ class TestCLI < Minitest::Test
       default_out = StringIO.new
       default_err = StringIO.new
       assert_equal 0, Rbymtnts::CLI.run(["--list"], stdout: default_out, stderr: default_err, root: dir)
-      refute_includes default_out.string, "[rails_validation_option]"
-      refute_includes default_out.string, "[rails_callback_option]"
+      assert_includes default_out.string, "[rails_validation_option]"
+      assert_includes default_out.string, "[rails_callback_option]"
 
-      disabled_defaults = Rbymtnts::Mutators::DEFAULT_NAMES.map { |name| "  - #{name}\n" }.join
+      disabled_others = (Rbymtnts::Mutators::DEFAULT_NAMES - %w[rails_validation_option rails_callback_option]).map { |name| "  - #{name}\n" }.join
       write_file(dir, ".rbymtnts.yml", <<~YAML)
         test_command: #{RbConfig.ruby} --disable-gems check_declarations.rb
         paths:
           - app/**/*.rb
-        enabled_mutators:
-          - rails_validation_option
-          - rails_callback_option
         disabled_mutators:
-        #{disabled_defaults.chomp}
+        #{disabled_others.chomp}
       YAML
 
       list_out = StringIO.new
@@ -2282,7 +2272,7 @@ class TestCLI < Minitest::Test
     end
   end
 
-  def test_enabled_mutators_lists_and_runs_time_direction_and_rails_http_status
+  def test_default_mutators_lists_and_runs_time_direction_and_rails_http_status
     Dir.mktmpdir do |dir|
       write_file(dir, "support/standin.rb", <<~RUBY)
         require "date"
@@ -2423,19 +2413,16 @@ class TestCLI < Minitest::Test
       default_out = StringIO.new
       default_err = StringIO.new
       assert_equal 0, Rbymtnts::CLI.run(["--list"], stdout: default_out, stderr: default_err, root: dir)
-      refute_includes default_out.string, "[time_direction]"
-      refute_includes default_out.string, "[rails_http_status]"
+      assert_includes default_out.string, "[time_direction]"
+      assert_includes default_out.string, "[rails_http_status]"
 
-      disabled_defaults = Rbymtnts::Mutators::DEFAULT_NAMES.map { |name| "  - #{name}\n" }.join
+      disabled_others = (Rbymtnts::Mutators::DEFAULT_NAMES - %w[time_direction rails_http_status]).map { |name| "  - #{name}\n" }.join
       write_file(dir, ".rbymtnts.yml", <<~YAML)
         test_command: #{RbConfig.ruby} --disable-gems check_tokens.rb
         paths:
           - app/**/*.rb
-        enabled_mutators:
-          - time_direction
-          - rails_http_status
         disabled_mutators:
-        #{disabled_defaults.chomp}
+        #{disabled_others.chomp}
       YAML
 
       list_out = StringIO.new

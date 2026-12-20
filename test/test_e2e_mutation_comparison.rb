@@ -1546,7 +1546,7 @@ class TestE2EMutationComparison < Minitest::Test
       cmp_lte = mut.call("comparison", "x < 10", "x <= 10", "cmp < -> <=")
       cmp_gt = mut.call("comparison", "x < 10", "x > 10", "cmp < -> >")
 
-      base_disabled = "disabled_mutators:\n  - method_body\n  - arithmetic\n  - collection_empty\n"
+      base_disabled = "disabled_mutators:\n  - method_body\n  - arithmetic\n  - range_boundary\n  - collection_empty\n"
       both_expected = [
         bnd_start_neg, bnd_start_pos,
         lit_step_zero, bnd_step_two,

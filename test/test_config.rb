@@ -614,8 +614,8 @@ class TestConfig < Minitest::Test
   end
 
   def test_loads_disabled_mutators_and_ignore_rules_and_matches_and_conditions
-    expected_default_mutators = %w[boolean conditional case_branch rescue_body logical comparison arithmetic method_body method_call safe_navigation numeric_literal numeric_boundary string_literal string_interpolation heredoc regexp array_element_removal hash_element_removal collection_empty superclass_removal mixin_removal declaration_removal attr_accessor statement_removal rails_validation_removal rails_callback_removal rails_scope_removal]
-    expected_optional_mutators = %w[alias_swap cardinality_swap visibility_removal rails_persistence argument_removal argument_swap symbol_literal rails_association_dependent rails_normalizes_removal logical_side_removal range_boundary rails_ar_order rails_ar_query rails_validation_option rails_callback_option time_direction rails_http_status]
+    expected_default_mutators = %w[boolean conditional case_branch rescue_body logical logical_side_removal comparison arithmetic range_boundary method_body method_call time_direction safe_navigation numeric_literal numeric_boundary string_literal string_interpolation heredoc regexp array_element_removal hash_element_removal collection_empty superclass_removal mixin_removal declaration_removal attr_accessor statement_removal rails_validation_removal rails_validation_option rails_callback_removal rails_callback_option rails_scope_removal rails_normalizes_removal rails_ar_order rails_ar_query rails_http_status]
+    expected_optional_mutators = %w[alias_swap cardinality_swap visibility_removal rails_persistence argument_removal argument_swap symbol_literal rails_association_dependent]
     expected_known_mutators = expected_default_mutators + expected_optional_mutators
     assert_equal expected_default_mutators, Rbymtnts::Mutators::DEFAULT_NAMES
     assert_equal expected_optional_mutators, Rbymtnts::Mutators::OPTIONAL_NAMES
@@ -2288,11 +2288,11 @@ class TestConfig < Minitest::Test
     assert_match(/\AInvalid constant path in rails_controller_superclasses: /, err_bin.message)
   end
 
-  def test_rails_model_declaration_optional_mutators_config_enable_disable_ignore_and_conflict
+  def test_rails_model_declaration_mutators_config_default_optional_disable_ignore_and_conflict
     Dir.mktmpdir do |dir|
       default_config = Rbymtnts::Config.load(root: dir, list: true)
       refute_includes default_config.generator_mutators, "rails_association_dependent"
-      refute_includes default_config.generator_mutators, "rails_normalizes_removal"
+      assert_includes default_config.generator_mutators, "rails_normalizes_removal"
 
       File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
         test_command: ruby -e true
@@ -2307,13 +2307,21 @@ class TestConfig < Minitest::Test
       YAML
       enabled_config = Rbymtnts::Config.load(root: dir)
       assert_equal(
-        Rbymtnts::Mutators::DEFAULT_NAMES + %w[rails_association_dependent rails_normalizes_removal],
+        Rbymtnts::Mutators::DEFAULT_NAMES + %w[rails_association_dependent],
         enabled_config.generator_mutators
       )
       %w[rails_association_dependent rails_normalizes_removal].each do |mutator_name|
         assert enabled_config.ignored?(build_mutation(file_path: "app/models/legacy/user.rb", mutator: mutator_name, method_scope: nil))
         refute enabled_config.ignored?(build_mutation(file_path: "app/models/user.rb", mutator: mutator_name, method_scope: nil))
       end
+
+      File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+        test_command: ruby -e true
+        disabled_mutators:
+          - rails_normalizes_removal
+      YAML
+      disabled_config = Rbymtnts::Config.load(root: dir)
+      assert disabled_config.ignored?(build_mutation(file_path: "app/models/user.rb", mutator: "rails_normalizes_removal", method_scope: nil))
 
       %w[rails_association_dependent rails_normalizes_removal].each do |mutator_name|
         File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
@@ -2329,11 +2337,11 @@ class TestConfig < Minitest::Test
     end
   end
 
-  def test_logical_side_removal_and_range_boundary_optional_mutators_config_enable_disable_ignore_and_conflict
+  def test_logical_side_removal_and_range_boundary_default_mutators_config_disable_enable_ignore_and_conflict
     Dir.mktmpdir do |dir|
       default_config = Rbymtnts::Config.load(root: dir, list: true)
-      refute_includes default_config.generator_mutators, "logical_side_removal"
-      refute_includes default_config.generator_mutators, "range_boundary"
+      assert_includes default_config.generator_mutators, "logical_side_removal"
+      assert_includes default_config.generator_mutators, "range_boundary"
 
       File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
         test_command: ruby -e true
@@ -2347,13 +2355,21 @@ class TestConfig < Minitest::Test
               - range_boundary
       YAML
       enabled_config = Rbymtnts::Config.load(root: dir)
-      assert_equal(
-        Rbymtnts::Mutators::DEFAULT_NAMES + %w[logical_side_removal range_boundary],
-        enabled_config.generator_mutators
-      )
+      assert_equal Rbymtnts::Mutators::DEFAULT_NAMES, enabled_config.generator_mutators
       %w[logical_side_removal range_boundary].each do |mutator_name|
         assert enabled_config.ignored?(build_mutation(file_path: "lib/legacy/filter.rb", mutator: mutator_name, method_scope: nil))
         refute enabled_config.ignored?(build_mutation(file_path: "lib/filter.rb", mutator: mutator_name, method_scope: nil))
+      end
+
+      File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+        test_command: ruby -e true
+        disabled_mutators:
+          - logical_side_removal
+          - range_boundary
+      YAML
+      disabled_config = Rbymtnts::Config.load(root: dir)
+      %w[logical_side_removal range_boundary].each do |mutator_name|
+        assert disabled_config.ignored?(build_mutation(file_path: "lib/filter.rb", mutator: mutator_name, method_scope: nil))
       end
 
       %w[logical_side_removal range_boundary].each do |mutator_name|
@@ -2370,11 +2386,11 @@ class TestConfig < Minitest::Test
     end
   end
 
-  def test_rails_ar_order_and_rails_ar_query_optional_mutators_config_enable_disable_ignore_and_conflict
+  def test_rails_ar_order_and_rails_ar_query_default_mutators_config_disable_enable_ignore_and_conflict
     Dir.mktmpdir do |dir|
       default_config = Rbymtnts::Config.load(root: dir, list: true)
-      refute_includes default_config.generator_mutators, "rails_ar_order"
-      refute_includes default_config.generator_mutators, "rails_ar_query"
+      assert_includes default_config.generator_mutators, "rails_ar_order"
+      assert_includes default_config.generator_mutators, "rails_ar_query"
 
       File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
         test_command: ruby -e true
@@ -2388,13 +2404,21 @@ class TestConfig < Minitest::Test
               - rails_ar_query
       YAML
       enabled_config = Rbymtnts::Config.load(root: dir)
-      assert_equal(
-        Rbymtnts::Mutators::DEFAULT_NAMES + %w[rails_ar_order rails_ar_query],
-        enabled_config.generator_mutators
-      )
+      assert_equal Rbymtnts::Mutators::DEFAULT_NAMES, enabled_config.generator_mutators
       %w[rails_ar_order rails_ar_query].each do |mutator_name|
         assert enabled_config.ignored?(build_mutation(file_path: "app/queries/legacy/feed.rb", mutator: mutator_name, method_scope: nil))
         refute enabled_config.ignored?(build_mutation(file_path: "app/queries/feed.rb", mutator: mutator_name, method_scope: nil))
+      end
+
+      File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+        test_command: ruby -e true
+        disabled_mutators:
+          - rails_ar_order
+          - rails_ar_query
+      YAML
+      disabled_config = Rbymtnts::Config.load(root: dir)
+      %w[rails_ar_order rails_ar_query].each do |mutator_name|
+        assert disabled_config.ignored?(build_mutation(file_path: "app/queries/feed.rb", mutator: mutator_name, method_scope: nil))
       end
 
       %w[rails_ar_order rails_ar_query].each do |mutator_name|
@@ -2411,11 +2435,11 @@ class TestConfig < Minitest::Test
     end
   end
 
-  def test_rails_validation_option_and_rails_callback_option_optional_mutators_config_enable_disable_ignore_and_conflict
+  def test_rails_validation_option_and_rails_callback_option_default_mutators_config_disable_enable_ignore_and_conflict
     Dir.mktmpdir do |dir|
       default_config = Rbymtnts::Config.load(root: dir, list: true)
-      refute_includes default_config.generator_mutators, "rails_validation_option"
-      refute_includes default_config.generator_mutators, "rails_callback_option"
+      assert_includes default_config.generator_mutators, "rails_validation_option"
+      assert_includes default_config.generator_mutators, "rails_callback_option"
 
       File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
         test_command: ruby -e true
@@ -2429,13 +2453,21 @@ class TestConfig < Minitest::Test
               - rails_callback_option
       YAML
       enabled_config = Rbymtnts::Config.load(root: dir)
-      assert_equal(
-        Rbymtnts::Mutators::DEFAULT_NAMES + %w[rails_validation_option rails_callback_option],
-        enabled_config.generator_mutators
-      )
+      assert_equal Rbymtnts::Mutators::DEFAULT_NAMES, enabled_config.generator_mutators
       %w[rails_validation_option rails_callback_option].each do |mutator_name|
         assert enabled_config.ignored?(build_mutation(file_path: "app/legacy/user.rb", mutator: mutator_name, method_scope: nil))
         refute enabled_config.ignored?(build_mutation(file_path: "app/models/user.rb", mutator: mutator_name, method_scope: nil))
+      end
+
+      File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+        test_command: ruby -e true
+        disabled_mutators:
+          - rails_validation_option
+          - rails_callback_option
+      YAML
+      disabled_config = Rbymtnts::Config.load(root: dir)
+      %w[rails_validation_option rails_callback_option].each do |mutator_name|
+        assert disabled_config.ignored?(build_mutation(file_path: "app/models/user.rb", mutator: mutator_name, method_scope: nil))
       end
 
       %w[rails_validation_option rails_callback_option].each do |mutator_name|
@@ -2452,11 +2484,11 @@ class TestConfig < Minitest::Test
     end
   end
 
-  def test_time_direction_and_rails_http_status_optional_mutators_config_enable_disable_ignore_and_conflict
+  def test_time_direction_and_rails_http_status_default_mutators_config_disable_enable_ignore_and_conflict
     Dir.mktmpdir do |dir|
       default_config = Rbymtnts::Config.load(root: dir, list: true)
-      refute_includes default_config.generator_mutators, "time_direction"
-      refute_includes default_config.generator_mutators, "rails_http_status"
+      assert_includes default_config.generator_mutators, "time_direction"
+      assert_includes default_config.generator_mutators, "rails_http_status"
 
       File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
         test_command: ruby -e true
@@ -2473,16 +2505,24 @@ class TestConfig < Minitest::Test
               - rails_http_status
       YAML
       enabled_config = Rbymtnts::Config.load(root: dir)
-      assert_equal(
-        Rbymtnts::Mutators::DEFAULT_NAMES + %w[time_direction rails_http_status],
-        enabled_config.generator_mutators
-      )
+      assert_equal Rbymtnts::Mutators::DEFAULT_NAMES, enabled_config.generator_mutators
       %w[time_direction rails_http_status].each do |mutator_name|
         assert enabled_config.ignored?(build_mutation(file_path: "app/legacy/tokens_controller.rb", mutator: mutator_name, method_scope: nil))
         refute enabled_config.ignored?(build_mutation(file_path: "app/controllers/tokens_controller.rb", mutator: mutator_name, method_scope: nil))
       end
       assert enabled_config.ignored?(build_mutation(file_path: "app/controllers/api/tokens_controller.rb", mutator: "rails_http_status", method_scope: "Api::TokensController#revoke"))
       refute enabled_config.ignored?(build_mutation(file_path: "app/controllers/api/tokens_controller.rb", mutator: "rails_http_status", method_scope: "Api::TokensController#create"))
+
+      File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+        test_command: ruby -e true
+        disabled_mutators:
+          - time_direction
+          - rails_http_status
+      YAML
+      disabled_config = Rbymtnts::Config.load(root: dir)
+      %w[time_direction rails_http_status].each do |mutator_name|
+        assert disabled_config.ignored?(build_mutation(file_path: "app/controllers/tokens_controller.rb", mutator: mutator_name, method_scope: nil))
+      end
 
       %w[time_direction rails_http_status].each do |mutator_name|
         File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)

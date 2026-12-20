@@ -427,15 +427,12 @@ class TestMutators < Minitest::Test
 
   def test_default_mutators_include_all_default_categories
     assert_equal(
-      %w[boolean conditional case_branch rescue_body logical comparison arithmetic method_body method_call safe_navigation numeric_literal numeric_boundary string_literal string_interpolation heredoc regexp array_element_removal hash_element_removal collection_empty superclass_removal mixin_removal declaration_removal attr_accessor statement_removal rails_validation_removal rails_callback_removal rails_scope_removal],
+      %w[boolean conditional case_branch rescue_body logical logical_side_removal comparison arithmetic range_boundary method_body method_call time_direction safe_navigation numeric_literal numeric_boundary string_literal string_interpolation heredoc regexp array_element_removal hash_element_removal collection_empty superclass_removal mixin_removal declaration_removal attr_accessor statement_removal rails_validation_removal rails_validation_option rails_callback_removal rails_callback_option rails_scope_removal rails_normalizes_removal rails_ar_order rails_ar_query rails_http_status],
       Rbymtnts::Generator.default_mutators.map(&:name)
     )
-    refute_includes Rbymtnts::Generator.default_mutators.map(&:name), "alias_swap"
-    refute_includes Rbymtnts::Generator.default_mutators.map(&:name), "cardinality_swap"
-    assert_equal %w[boolean alias_swap cardinality_swap],
-      Rbymtnts::Mutators.build(%w[boolean alias_swap cardinality_swap]).map(&:name)
-    error = assert_raises(ArgumentError) { Rbymtnts::Mutators.build(["unknown_mutator"]) }
-    assert_equal 'Unknown mutator: "unknown_mutator"', error.message
+    %w[alias_swap cardinality_swap visibility_removal rails_persistence argument_removal argument_swap symbol_literal rails_association_dependent].each do |optional_name|
+      refute_includes Rbymtnts::Generator.default_mutators.map(&:name), optional_name
+    end
   end
 
   def test_generator_for_mutators_and_mutators_build_reject_unknown_mutator_names
@@ -3974,7 +3971,7 @@ class TestMutators < Minitest::Test
 
   def test_visibility_removal_is_optional_and_selectable
     refute_includes Rbymtnts::Generator.default_mutators.map(&:name), "visibility_removal"
-    assert_equal %w[alias_swap cardinality_swap visibility_removal rails_persistence argument_removal argument_swap symbol_literal rails_association_dependent rails_normalizes_removal logical_side_removal range_boundary rails_ar_order rails_ar_query rails_validation_option rails_callback_option time_direction rails_http_status], Rbymtnts::Mutators::OPTIONAL_NAMES
+    assert_equal %w[alias_swap cardinality_swap visibility_removal rails_persistence argument_removal argument_swap symbol_literal rails_association_dependent], Rbymtnts::Mutators::OPTIONAL_NAMES
     assert_equal %w[visibility_removal], Rbymtnts::Mutators.build(%w[visibility_removal]).map(&:name)
 
     source = "class Account\n  private\n  def pin; end\nend\n"
@@ -9553,10 +9550,10 @@ class TestMutators < Minitest::Test
     end
   end
 
-  def test_rails_association_dependent_and_rails_normalizes_removal_are_optional_and_selectable
+  def test_rails_association_dependent_is_optional_and_rails_normalizes_removal_is_default
     default_names = Rbymtnts::Generator.default_mutators.map(&:name)
     refute_includes default_names, "rails_association_dependent"
-    refute_includes default_names, "rails_normalizes_removal"
+    assert_includes default_names, "rails_normalizes_removal"
     assert_equal(
       %w[rails_association_dependent rails_normalizes_removal],
       Rbymtnts::Mutators.build(%w[rails_association_dependent rails_normalizes_removal]).map(&:name)
@@ -9571,7 +9568,7 @@ class TestMutators < Minitest::Test
 
     default_mutators_hit = Rbymtnts::Generator.new.generate("app/models/account.rb", source).map(&:mutator)
     refute_includes default_mutators_hit, "rails_association_dependent"
-    refute_includes default_mutators_hit, "rails_normalizes_removal"
+    assert_includes default_mutators_hit, "rails_normalizes_removal"
 
     selected = Rbymtnts::Generator.for_mutators(%w[rails_association_dependent rails_normalizes_removal])
       .generate("app/models/account.rb", source)
@@ -10185,7 +10182,7 @@ class TestMutators < Minitest::Test
   end
 
   def test_logical_side_removal_removes_left_and_right_sides_for_all_logical_operators
-    refute_includes Rbymtnts::Generator.default_mutators.map(&:name), "logical_side_removal"
+    assert_includes Rbymtnts::Generator.default_mutators.map(&:name), "logical_side_removal"
     assert_equal ["logical_side_removal"], Rbymtnts::Mutators.build(["logical_side_removal"]).map(&:name)
 
     standalone_prog = Prism.parse("alpha && beta\n").value
@@ -11018,7 +11015,7 @@ class TestMutators < Minitest::Test
   end
 
   def test_range_boundary_swaps_inclusive_and_exclusive_operators_for_bounded_and_beginless_ranges
-    refute_includes Rbymtnts::Generator.default_mutators.map(&:name), "range_boundary"
+    assert_includes Rbymtnts::Generator.default_mutators.map(&:name), "range_boundary"
     assert_equal ["range_boundary"], Rbymtnts::Mutators.build(["range_boundary"]).map(&:name)
 
     direct_mutator = Rbymtnts::Mutators::RangeBoundary.new
@@ -11179,7 +11176,7 @@ class TestMutators < Minitest::Test
   end
 
   def test_rails_ar_order_reverses_symbol_and_string_directions_in_keyword_and_hash_arguments
-    refute_includes Rbymtnts::Generator.default_mutators.map(&:name), "rails_ar_order"
+    assert_includes Rbymtnts::Generator.default_mutators.map(&:name), "rails_ar_order"
     assert_equal ["rails_ar_order"], Rbymtnts::Mutators.build(["rails_ar_order"]).map(&:name)
 
     direct_mutator = Rbymtnts::Mutators::RailsArOrder.new
@@ -11501,7 +11498,7 @@ class TestMutators < Minitest::Test
   end
 
   def test_rails_ar_query_rewrites_where_not_and_removes_chained_distinct_unscoped_limit_and_offset
-    refute_includes Rbymtnts::Generator.default_mutators.map(&:name), "rails_ar_query"
+    assert_includes Rbymtnts::Generator.default_mutators.map(&:name), "rails_ar_query"
     assert_equal ["rails_ar_query"], Rbymtnts::Mutators.build(["rails_ar_query"]).map(&:name)
 
     direct_mutator = Rbymtnts::Mutators::RailsArQuery.new
@@ -12019,10 +12016,10 @@ class TestMutators < Minitest::Test
     end
   end
 
-  def test_rails_validation_option_and_rails_callback_option_are_optional_and_selectable
+  def test_rails_validation_option_and_rails_callback_option_are_default_and_deduplicate_with_collection_empty
     default_names = Rbymtnts::Generator.default_mutators.map(&:name)
-    refute_includes default_names, "rails_validation_option"
-    refute_includes default_names, "rails_callback_option"
+    assert_includes default_names, "rails_validation_option"
+    assert_includes default_names, "rails_callback_option"
     assert_equal(
       %w[rails_validation_option rails_callback_option],
       Rbymtnts::Mutators.build(%w[rails_validation_option rails_callback_option]).map(&:name)
@@ -12035,9 +12032,11 @@ class TestMutators < Minitest::Test
       end
     RUBY
 
-    default_hit = Rbymtnts::Generator.new.generate("app/models/follow.rb", source).map(&:mutator)
-    refute_includes default_hit, "rails_validation_option"
-    refute_includes default_hit, "rails_callback_option"
+    default_generated = Rbymtnts::Generator.new.generate("app/models/follow.rb", source)
+    default_hit = default_generated.map(&:mutator)
+    assert_includes default_hit, "rails_validation_option"
+    assert_includes default_hit, "rails_callback_option"
+    assert_equal 1, default_generated.count { |m| m.replacement == "{}" }
 
     selected = Rbymtnts::Generator.for_mutators(%w[rails_validation_option rails_callback_option])
       .generate("app/models/follow.rb", source)
@@ -12051,12 +12050,6 @@ class TestMutators < Minitest::Test
       selected.map { |m| [m.mutator, m.original, m.replacement] }
     )
     selected.each { |m| assert_nil m.method_scope }
-
-    combined = Rbymtnts::Generator.for_mutators(
-      Rbymtnts::Mutators::DEFAULT_NAMES + %w[rails_validation_option rails_callback_option]
-    ).generate("app/models/follow.rb", source)
-    emptied = combined.select { |m| m.replacement == "{}" }
-    assert_equal 1, emptied.size
   end
 
   def test_rails_validation_option_mutates_conditions_contexts_and_uniqueness_scope_preserving_syntax
@@ -12922,10 +12915,10 @@ class TestMutators < Minitest::Test
     )
   end
 
-  def test_time_direction_and_rails_http_status_are_optional_and_selectable
+  def test_time_direction_and_rails_http_status_are_default_and_selectable
     default_names = Rbymtnts::Generator.default_mutators.map(&:name)
-    refute_includes default_names, "time_direction"
-    refute_includes default_names, "rails_http_status"
+    assert_includes default_names, "time_direction"
+    assert_includes default_names, "rails_http_status"
     assert_equal(
       %w[time_direction rails_http_status],
       Rbymtnts::Mutators.build(%w[time_direction rails_http_status]).map(&:name)
@@ -12943,8 +12936,8 @@ class TestMutators < Minitest::Test
     RUBY
 
     default_hit = Rbymtnts::Generator.new.generate("app/controllers/api/tokens_controller.rb", source).map(&:mutator)
-    refute_includes default_hit, "time_direction"
-    refute_includes default_hit, "rails_http_status"
+    assert_includes default_hit, "time_direction"
+    assert_includes default_hit, "rails_http_status"
 
     selected = Rbymtnts::Generator.for_mutators(%w[time_direction rails_http_status])
       .generate("app/controllers/api/tokens_controller.rb", source)
