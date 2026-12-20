@@ -12096,6 +12096,7 @@ class TestMutators < Minitest::Test
         def scope_heredoc_and_precedence_guards(relation, limits)
           where = [10] if false
           local_shadow_where = where().not [0]
+          local_shadow_where_symbol = where().not :a
           empty_proc = proc {}
           assigned = relation.limit(n = 10)
           sole_numbered = -> { relation.limit(_1) }
@@ -12132,11 +12133,12 @@ class TestMutators < Minitest::Test
           TXT
             limit(10)]
           subtraction = rel_method.limit(10) -1
+          chained_subtraction = obj.bar.limit(10) -1
           shared_numbered = limits.map { relation.where(id: _1).limit(_1) }
           sibling_numbered = limits.map { tmp = _1; [tmp, relation.limit(_1)] }
           shared_lambda = -> { relation.where(id: _1).limit(_1) }
           shared_it = limits.map { relation.where(id: it).offset(it) }
-          [where, local_shadow_where, empty_proc, assigned, n, sole_numbered, max_numbered_lambda, mixed_numbered_block, sole_it, in_arg_heredoc, crossed_empty_delim, crossed_empty_chain, crossed_where_parens, crossed_where_not, crossed_limit_parens, crossed_trailing_chain, subtraction, shared_numbered, sibling_numbered, shared_lambda, shared_it]
+          [where, local_shadow_where, local_shadow_where_symbol, empty_proc, assigned, n, sole_numbered, max_numbered_lambda, mixed_numbered_block, sole_it, in_arg_heredoc, crossed_empty_delim, crossed_empty_chain, crossed_where_parens, crossed_where_not, crossed_limit_parens, crossed_trailing_chain, subtraction, chained_subtraction, shared_numbered, sibling_numbered, shared_lambda, shared_it]
         end
       end
     RUBY
