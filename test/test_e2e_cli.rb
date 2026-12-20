@@ -1063,15 +1063,27 @@ class TestE2ECLI < Minitest::Test
         overlap = false
 
         if mutated
-          File.write(File.join(#{barrier_dir.inspect}, "started-\#{worker}"), Process.pid.to_s)
-          deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 3.0
-          while Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
-            if File.file?(File.join(#{barrier_dir.inspect}, "started-1")) &&
-               File.file?(File.join(#{barrier_dir.inspect}, "started-2"))
-              overlap = true
-              break
+          overlapped_marker = File.join(#{barrier_dir.inspect}, "overlapped")
+          active_file = File.join(#{barrier_dir.inspect}, "active-\#{worker}")
+          begin
+            File.write(active_file, Process.pid.to_s)
+            deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 3.0
+            while Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
+              if File.file?(File.join(#{barrier_dir.inspect}, "active-1")) &&
+                 File.file?(File.join(#{barrier_dir.inspect}, "active-2"))
+                overlap = true
+                File.write(overlapped_marker, "1")
+                break
+              end
+              break if File.file?(overlapped_marker)
+              sleep 0.01
             end
-            sleep 0.01
+          ensure
+            begin
+              File.delete(active_file)
+            rescue Errno::ENOENT
+              nil
+            end
           end
         end
 
