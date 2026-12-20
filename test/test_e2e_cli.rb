@@ -5109,6 +5109,131 @@ class TestE2ECLI < Minitest::Test
     end
   end
 
+  def test_cli_optional_block_body_list_json_ignore_directives_and_execution
+    Dir.mktmpdir do |dir|
+      write_file(dir, "lib/notifier.rb", <<~RUBY)
+        class Notifier
+          def self.broadcast(items, log)
+            items.each { |item| log << item }
+          end
+
+          def self.audited(items, log)
+            items.each { |item| log << item } # rbymtnts:disable block_body -- covered elsewhere
+          end
+
+          def self.skipped_by_rule(items, log)
+            items.each { |item| log << item }
+          end
+
+          def self.untested_side_effect(items, log)
+            items.each { |item| log << item }
+            items.size
+          end
+        end
+      RUBY
+
+      write_file(dir, "test/notifier_test.rb", <<~RUBY)
+        require "minitest/autorun"
+        require "notifier"
+
+        class NotifierTest < Minitest::Test
+          def test_broadcast_records_items
+            log = []
+            Notifier.broadcast([:a, :b], log)
+            assert_equal [:a, :b], log
+          end
+
+          def test_untested_side_effect_checks_only_return_value
+            log = []
+            assert_equal 2, Notifier.untested_side_effect([:a, :b], log)
+          end
+        end
+      RUBY
+
+      test_cmd = "#{RbConfig.ruby} -Ilib:test test/notifier_test.rb"
+
+      # 1. Default config without enabled_mutators omits block_body and does not count it as ignored
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        test_command: "#{test_cmd}"
+        disabled_mutators:
+          - method_body
+          - statement_removal
+      YAML
+      def_list_out, def_list_err, def_list_status = run_cli(["--list"], chdir: dir)
+      assert_equal 0, def_list_status.exitstatus, "stderr: #{def_list_err}"
+      assert_equal "", def_list_err
+      refute_includes def_list_out, "[block_body]"
+      assert_includes def_list_out, "Total: 0 mutations (ignored: 5)"
+
+      # 2. Enabling block_body exposes it in --list / --format json, applies ignore method: and inline directive,
+      #    kills tested side-effect block, and detects surviving untested side-effect block
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        test_command: "#{test_cmd}"
+        enabled_mutators:
+          - block_body
+        disabled_mutators:
+          - method_body
+          - statement_removal
+        ignore:
+          - method: Notifier.skipped_by_rule
+            mutators:
+              - block_body
+      YAML
+
+      list_out, list_err, list_status = run_cli(["--list"], chdir: dir)
+      assert_equal 0, list_status.exitstatus, "stderr: #{list_err}"
+      assert_equal "", list_err
+      assert_includes list_out, "lib/notifier.rb:3 [block_body] log << item -> nil"
+      assert_includes list_out, "lib/notifier.rb:15 [block_body] log << item -> nil"
+      assert_includes list_out, "Total: 2 mutations (ignored: 7)"
+
+      json_list_out, json_list_err, json_list_status = run_cli(["--list", "--format", "json"], chdir: dir)
+      assert_equal 0, json_list_status.exitstatus, "stderr: #{json_list_err}"
+      json_list = JSON.parse(json_list_out)
+      assert_equal 2, json_list["total"]
+      assert_equal 7, json_list["ignored"]
+      assert_equal(
+        [
+          ["Notifier.broadcast", "block_body", "log << item", "nil"],
+          ["Notifier.untested_side_effect", "block_body", "log << item", "nil"]
+        ],
+        json_list["mutations"].map { |m| [m["method_scope"], m["mutator"], m["original"], m["replacement"]] }
+      )
+
+      json_run_out, json_run_err, json_run_status = run_cli(["--format", "json"], chdir: dir)
+      assert_equal 1, json_run_status.exitstatus, "stderr: #{json_run_err}\nstdout: #{json_run_out}"
+      json_run = JSON.parse(json_run_out)
+      assert_equal(
+        {"total" => 2, "killed" => 1, "survived" => 1, "timeout" => 0, "ignored" => 7, "score" => 50.0},
+        json_run["summary"]
+      )
+      assert_equal(
+        [["Notifier.broadcast", "killed"], ["Notifier.untested_side_effect", "survived"]],
+        json_run["mutations"].map { |m| [m["method_scope"], m["status"]] }
+      )
+
+      # 3. Ignoring the untested method results in 100% kill score and exit 0
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        test_command: "#{test_cmd}"
+        enabled_mutators:
+          - block_body
+        disabled_mutators:
+          - method_body
+          - statement_removal
+        ignore:
+          - method: Notifier.skipped_by_rule
+            mutators:
+              - block_body
+          - method: Notifier.untested_side_effect
+            mutators:
+              - block_body
+      YAML
+      pass_out, pass_err, pass_status = run_cli([], chdir: dir)
+      assert_equal 0, pass_status.exitstatus, "stderr: #{pass_err}\nstdout: #{pass_out}"
+      assert_includes pass_out, "Summary: total=1 killed=1 survived=0 timeout=0 ignored=8 score=100.00%"
+    end
+  end
+
   private
 
   def run_cli(args, chdir:, env: {})

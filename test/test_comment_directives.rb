@@ -147,6 +147,13 @@ class TestCommentDirectives < Minitest::Test
       xs.find(&:nil?)
       # rbymtnts:enable find_detect_swap
       xs.detect(&:nil?)
+      xs.each { |x| log(x) } # rbymtnts:disable block_body -- intentional side effect
+      # rbymtnts:disable-next-line block_body
+      xs.each { |x| notify(x) }
+      # rbymtnts:disable block_body
+      xs.each { |x| audit(x) }
+      # rbymtnts:enable block_body
+      xs.each { |x| keep(x) }
     RUBY
 
     directives = Rbymtnts::CommentDirectives.parse(source, file_path: "lib/alias.rb")
@@ -155,6 +162,7 @@ class TestCommentDirectives < Minitest::Test
     refute directives.disabled?(1, "method_call")
     refute directives.disabled?(1, "cardinality_swap")
     refute directives.disabled?(1, "find_detect_swap")
+    refute directives.disabled?(1, "block_body")
     assert directives.disabled?(3, "alias_swap")
     assert directives.disabled?(5, "alias_swap")
     refute directives.disabled?(7, "alias_swap")
@@ -168,6 +176,11 @@ class TestCommentDirectives < Minitest::Test
     assert directives.disabled?(17, "find_detect_swap")
     assert directives.disabled?(19, "find_detect_swap")
     refute directives.disabled?(21, "find_detect_swap")
+    assert directives.disabled?(22, "block_body")
+    refute directives.disabled?(22, "find_detect_swap")
+    assert directives.disabled?(24, "block_body")
+    assert directives.disabled?(26, "block_body")
+    refute directives.disabled?(28, "block_body")
   end
 
   def test_directives_accept_numeric_and_string_literal_mutator_names

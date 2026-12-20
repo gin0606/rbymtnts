@@ -344,23 +344,51 @@ module Rbymtnts
       def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
     end
 
-    class MethodBody
-      NAME: String
+    module NilBody
       TRAILING_SEPARATOR: Regexp
 
+      private
+
+      def nil_only_body?: (Prism::Node root, allow_return: bool) -> bool
+      def push_exit_nil_target: ((Prism::ReturnNode | Prism::NextNode) exit_node, Array[Prism::Node] stack) -> bool
+      def push_begin_nil_targets: (Prism::BeginNode begin_node, Array[Prism::Node] stack) -> void
+      def body_nil_span: (Prism::Node owner_node, Prism::Node body, Prism::Location? closing_loc) -> Prism::Location?
+      def statements_nil_span: (Prism::Node owner_node, Prism::StatementsNode body, Prism::Location? closing_loc) -> Prism::Location?
+      def implicit_begin_span: (Prism::BeginNode body) -> Prism::Location?
+      def max_heredoc_closing_offset: (Prism::Node root) -> (Integer | :unclosed | nil)
+      def heredoc_locations: (Prism::Node node) -> ([Prism::Location, Prism::Location] | :unclosed | nil)
+      def trim_trailing_line_break: (Prism::Node owner_node, Integer end_offset) -> Integer
+    end
+
+    class MethodBody
+      include NilBody
+
+      NAME: String
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+    end
+
+    class BlockBody
+      include NilBody
+
+      NAME: String
+
+      @heredocs: Array[[Integer, Integer, Integer]]
+      @program_defs: Set[Prism::DefNode]?
+
+      def initialize: () -> void
       def name: () -> String
       def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
 
       private
 
-      def mutate_statements: (Prism::DefNode def_node, Prism::StatementsNode body) -> Array[[Prism::Location, String]]
-      def mutate_implicit_begin: (Prism::BeginNode body) -> Array[[Prism::Location, String]]
-      def nil_only_body?: (Prism::Node root) -> bool
-      def push_return_nil_target: (Prism::ReturnNode return_node, Array[Prism::Node] stack) -> bool
-      def push_begin_nil_targets: (Prism::BeginNode begin_node, Array[Prism::Node] stack) -> void
-      def max_heredoc_closing_offset: (Prism::Node root) -> (Integer | :unclosed | nil)
-      def heredoc_closing_end: (Prism::Node node) -> (Integer | :unclosed | nil)
-      def trim_trailing_line_break: (Prism::DefNode def_node, Integer end_offset) -> Integer
+      def record_program: (Prism::ProgramNode program) -> void
+      def mutate_block: ((Prism::BlockNode | Prism::LambdaNode) node, Array[[Integer, Integer, Integer]] heredocs) -> [Prism::Location, String]?
+      def implicit_parameters?: ((Prism::BlockNode | Prism::LambdaNode) node) -> bool
+      def format_replacement: ((Prism::BlockNode | Prism::LambdaNode) node, Prism::Location location) -> String
+      def collect_heredocs: (Prism::Node root, ?defs: Set[Prism::DefNode]?) -> Array[[Integer, Integer, Integer]]
+      def crosses_outer_heredoc?: (Prism::Location location, Array[[Integer, Integer, Integer]] heredocs) -> bool
     end
 
     class MethodCall

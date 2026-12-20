@@ -4009,7 +4009,7 @@ class TestMutators < Minitest::Test
 
   def test_visibility_removal_is_optional_and_selectable
     refute_includes Rbymtnts::Generator.default_mutators.map(&:name), "visibility_removal"
-    assert_equal %w[alias_swap cardinality_swap visibility_removal rails_persistence argument_removal argument_swap symbol_literal rails_association_dependent find_detect_swap], Rbymtnts::Mutators::OPTIONAL_NAMES
+    assert_equal %w[alias_swap cardinality_swap visibility_removal rails_persistence argument_removal argument_swap symbol_literal rails_association_dependent find_detect_swap block_body], Rbymtnts::Mutators::OPTIONAL_NAMES
     assert_equal %w[visibility_removal], Rbymtnts::Mutators.build(%w[visibility_removal]).map(&:name)
 
     source = "class Account\n  private\n  def pin; end\nend\n"
@@ -14737,6 +14737,358 @@ class TestMutators < Minitest::Test
 
     sole_rescue_block = Prism.parse("items.map { work rescue _1 }\n", version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first.block
     assert_equal [], Rbymtnts::Mutators::RescueBody.new.mutate(sole_rescue_block)
+  end
+
+  def test_block_body_is_optional_and_selectable
+    refute_includes Rbymtnts::Generator.default_mutators.map(&:name), "block_body"
+    assert_includes Rbymtnts::Mutators::OPTIONAL_NAMES, "block_body"
+    assert_equal %w[block_body], Rbymtnts::Mutators.build(%w[block_body]).map(&:name)
+
+    source = "class Worker\n  def run(items)\n    items.each { |x| log(x) }\n  end\nend\n"
+    assert_empty Rbymtnts::Generator.new.generate("lib/worker.rb", source).select { |m| m.mutator == "block_body" }
+    mutations = Rbymtnts::Generator.for_mutators(["block_body"]).generate("lib/worker.rb", source)
+    assert_equal ["block_body"], mutations.map(&:mutator)
+    assert_equal ["Worker#run"], mutations.map(&:method_scope)
+    assert_equal source.sub("log(x)", "nil"), mutations.first.apply(source)
+  end
+
+  def test_block_body_mutates_def_body_and_param_default_blocks_and_lambdas
+    source = <<~RUBY
+      class Sample
+        def work(xs = items.map { |i| i + 1 }, cb: -> { default_val })
+          xs.each { |x| log(x) }
+          xs.tap do |x|
+            record(x)
+            flush(x)
+          end
+          -> { compute }
+          -> do
+            step_one
+            step_two
+          end
+          ->(a, b) { a + b }
+          -> a { a * 2 }
+          xs.each do |x|
+            ys.each { |y| pair(x, y) }
+          end
+          f do |x = -> { fallback }|
+            use(x)
+          end
+          xs.each { |x| return if x }
+          xs.each { |x| return nil }
+          xs.each { |x| return (nil) }
+          xs.each { |x| next 1 }
+          xs.each { |x| next nil, nil }
+          xs.each { |x| next *[] }
+          xs.each { |x| break }
+          -> { return 1 }
+          -> { return nil, nil }
+          -> { return *[] }
+          -> { next 1 }
+          xs.each { |x| 1; next nil }
+          -> { 1; return nil }
+          xs.each { |x| begin; 1; end }
+          def (xs.find { |x| x }).nested_singleton
+            ys.each { |y| inner_work(y) }
+          end
+          class << (xs.find { |x| x < 0 })
+            define_method(:dyn) { dynamic_body }
+            class Sub < (xs.find { |x| x > 0 })
+              has_many :items, -> { active }
+              def sub_method
+                zs.each { |z| sub_work(z) }
+              end
+            end
+            module NestedMod
+              included { dsl_call }
+              def mod_method
+                zs.each { |z| mod_work(z) }
+              end
+            end
+            def sing_method
+              zs.each { |z| sing_work(z) }
+            end
+          end
+        end
+
+        def empty_with_default(xs = items.map { |i| i + 2 }, cb: -> { empty_default })
+        end
+
+        def empty_without_default
+        end
+      end
+    RUBY
+
+    generator = Rbymtnts::Generator.for_mutators(["block_body"])
+    mutations = generator.generate("lib/sample.rb", source)
+    assert mutations.all? { |m| m.mutator == "block_body" }
+
+    applied = mutations.map { |m| [m.method_scope, m.apply(source)] }
+    expected_replacements = [
+      ["Sample#work", replace_once(source, "{ |i| i + 1 }", "{ |i| nil }")],
+      ["Sample#work", replace_once(source, "-> { default_val }", "-> { nil }")],
+      ["Sample#work", replace_once(source, "xs.each { |x| log(x) }", "xs.each { |x| nil }")],
+      ["Sample#work", replace_once(source, "      record(x)\n      flush(x)", "      nil")],
+      ["Sample#work", replace_once(source, "-> { compute }", "-> { nil }")],
+      ["Sample#work", replace_once(source, "      step_one\n      step_two", "      nil")],
+      ["Sample#work", replace_once(source, "->(a, b) { a + b }", "->(a, b) { nil }")],
+      ["Sample#work", replace_once(source, "-> a { a * 2 }", "-> a { nil }")],
+      ["Sample#work", replace_once(source, "      ys.each { |y| pair(x, y) }", "      nil")],
+      ["Sample#work", replace_once(source, "ys.each { |y| pair(x, y) }", "ys.each { |y| nil }")],
+      ["Sample#work", replace_once(source, "      use(x)", "      nil")],
+      ["Sample#work", replace_once(source, "-> { fallback }", "-> { nil }")],
+      ["Sample#work", replace_once(source, "xs.each { |x| return if x }", "xs.each { |x| nil }")],
+      ["Sample#work", replace_once(source, "xs.each { |x| return nil }", "xs.each { |x| nil }")],
+      ["Sample#work", replace_once(source, "xs.each { |x| return (nil) }", "xs.each { |x| nil }")],
+      ["Sample#work", replace_once(source, "xs.each { |x| next 1 }", "xs.each { |x| nil }")],
+      ["Sample#work", replace_once(source, "xs.each { |x| next nil, nil }", "xs.each { |x| nil }")],
+      ["Sample#work", replace_once(source, "xs.each { |x| next *[] }", "xs.each { |x| nil }")],
+      ["Sample#work", replace_once(source, "xs.each { |x| break }", "xs.each { |x| nil }")],
+      ["Sample#work", replace_once(source, "-> { return 1 }", "-> { nil }")],
+      ["Sample#work", replace_once(source, "-> { return nil, nil }", "-> { nil }")],
+      ["Sample#work", replace_once(source, "-> { return *[] }", "-> { nil }")],
+      ["Sample#work", replace_once(source, "-> { next 1 }", "-> { nil }")],
+      ["Sample#work", replace_once(source, "xs.each { |x| 1; next nil }", "xs.each { |x| nil }")],
+      ["Sample#work", replace_once(source, "-> { 1; return nil }", "-> { nil }")],
+      ["Sample#work", replace_once(source, "xs.each { |x| begin; 1; end }", "xs.each { |x| nil }")],
+      ["Sample#work", replace_once(source, "xs.find { |x| x }", "xs.find { |x| nil }")],
+      ["Sample#work", replace_once(source, "xs.find { |x| x < 0 }", "xs.find { |x| nil }")],
+      [nil, replace_once(source, "ys.each { |y| inner_work(y) }", "ys.each { |y| nil }")],
+      [nil, replace_once(source, "zs.each { |z| sub_work(z) }", "zs.each { |z| nil }")],
+      [nil, replace_once(source, "zs.each { |z| mod_work(z) }", "zs.each { |z| nil }")],
+      [nil, replace_once(source, "zs.each { |z| sing_work(z) }", "zs.each { |z| nil }")],
+      ["Sample#empty_with_default", replace_once(source, "{ |i| i + 2 }", "{ |i| nil }")],
+      ["Sample#empty_with_default", replace_once(source, "-> { empty_default }", "-> { nil }")]
+    ]
+
+    assert_equal expected_replacements.size, applied.size
+    assert_equal expected_replacements, applied
+    applied.each do |_, code|
+      assert Prism.parse(code, version: Rbymtnts::Generator::PRISM_VERSION).success?, "Expected valid Ruby:\n#{code}"
+    end
+  end
+
+  def test_block_body_excludes_outside_def_equivalent_bodies_and_implicit_params
+    source = <<~RUBY
+      top_level { |x| work(x) }
+      TOP_LAMBDA = -> { work }
+      def (top_items.find { |x| x }).top_singleton
+        1
+      end
+
+      class Model
+        has_many :items, -> { active }
+        scope :recent, ->(n) { limit(n) }
+        before_action { authenticate }
+
+        class << self
+          define_method(:dyn) { compute }
+        end
+
+        def only_exclusions(xs)
+          xs.each {}
+          xs.each do
+          end
+          xs.each do |x|
+            # comment only
+          end
+          -> {}
+          -> do
+          end
+          xs.each { nil }
+          xs.each { (nil) }
+          xs.each { ((nil)) }
+          xs.each { () }
+          xs.each { (()) }
+          xs.each { nil; nil; () }
+          xs.each { |x| next }
+          xs.each { |x| next nil }
+          xs.each { |x| next (nil) }
+          xs.each { |x| next () }
+          xs.each { |x| nil; next nil }
+          -> { nil }
+          -> { () }
+          -> { next }
+          -> { next nil }
+          -> { return }
+          -> { return nil }
+          -> { return (nil) }
+          -> { return () }
+          -> { nil; return nil }
+          xs.each do |x|
+            rescue
+            2
+          end
+          xs.each do |x|
+            nil
+          rescue
+            2
+          end
+          xs.each do |x|
+            nil
+          ensure
+            nil
+          end
+          xs.each do |x|
+            next
+          rescue
+            2
+          end
+          -> do
+            return nil
+          ensure
+            nil
+          end
+          xs.each { puts _1 }
+          xs.each { _1 + _2 }
+          xs.each { puts it }
+          -> { _1 * 2 }
+          -> { it * 2 }
+        end
+      end
+
+      module Mixin
+        included { setup_hooks }
+      end
+    RUBY
+
+    generator = Rbymtnts::Generator.for_mutators(["block_body"])
+    assert_equal [], generator.generate("lib/exclusions.rb", source)
+
+    # Implicit-param outer block is skipped, while nested explicit-param block is mutated (and vice versa)
+    nested_implicit = <<~RUBY
+      def mixed(xs)
+        xs.each { _1; bar { |y| inner_a(y) } }
+        xs.each { it; bar { |y| inner_b(y) } }
+        xs.each { |x| bar { puts _1 } }
+        xs.each { |x| bar { puts it } }
+      end
+    RUBY
+    nested_mutations = generator.generate("lib/nested_implicit.rb", nested_implicit)
+    assert_equal(
+      [
+        replace_once(nested_implicit, "{ |y| inner_a(y) }", "{ |y| nil }"),
+        replace_once(nested_implicit, "{ |y| inner_b(y) }", "{ |y| nil }"),
+        replace_once(nested_implicit, "{ |x| bar { puts _1 } }", "{ |x| nil }"),
+        replace_once(nested_implicit, "{ |x| bar { puts it } }", "{ |x| nil }")
+      ],
+      nested_mutations.map { |m| m.apply(nested_implicit) }
+    )
+  end
+
+  def test_block_body_handles_implicit_begin_and_adjacent_token_fusion
+    cases = {
+      "def f; a do(1)end; end\n" => "def f; a do nil; end; end\n",
+      "def f; a do(1) end; end\n" => "def f; a do nil end; end\n",
+      "def f; a do (1)end; end\n" => "def f; a do nil; end; end\n",
+      "def f; a do|x|(1)end; end\n" => "def f; a do|x|nil; end; end\n",
+      "def f; a do\n(1)end; end\n" => "def f; a do\nnil; end; end\n",
+      "def f; a {(1)}; end\n" => "def f; a {nil}; end\n",
+      "def f; ->do(1)end; end\n" => "def f; ->do nil; end; end\n",
+      "def f; -> do(1)end; end\n" => "def f; -> do nil; end; end\n",
+      "def f; ->() do(1)end; end\n" => "def f; ->() do nil; end; end\n",
+      "def f; -> x do(1)end; end\n" => "def f; -> x do nil; end; end\n",
+      "def f; a do |x| 1; rescue; 2; end; end\n" => "def f; a do |x| nil; end; end\n",
+      "def f; a do |x| 1; rescue; 2;end; end\n" => "def f; a do |x| nil;end; end\n",
+      "def f; a do |x| 1; rescue; 2 end; end\n" => "def f; a do |x| nil end; end\n",
+      "def f; a do(1); rescue; (2)end; end\n" => "def f; a do nil; end; end\n",
+      "def f; a do(1); rescue; (2) end; end\n" => "def f; a do nil end; end\n",
+      "def f; a do (1); rescue; (2)end; end\n" => "def f; a do nil; end; end\n",
+      "def f; a do |x| ensure; cleanup; end; end\n" => "def f; a do |x| nil; end; end\n",
+      "def f; a do |x| 1; rescue; 2; else; 3; ensure; 4; end; end\n" => "def f; a do |x| nil; end; end\n",
+      "def f; ->(x) do x; rescue; 2; end; end\n" => "def f; ->(x) do nil; end; end\n",
+      "def f\n  a do |x|\n    1\n  rescue => e\n    e\n  else\n    3\n  ensure\n    4\n  end\nend\n" =>
+        "def f\n  a do |x|\n    nil\n  end\nend\n",
+      "def f\r\n  a do |x|\r\n    1\r\n  rescue\r\n    2\r\n  end\r\nend\r\n" =>
+        "def f\r\n  a do |x|\r\n    nil\r\n  end\r\nend\r\n"
+    }
+
+    generator = Rbymtnts::Generator.for_mutators(["block_body"])
+    cases.each do |src, expected|
+      mutations = generator.generate("lib/layout.rb", src)
+      assert_equal 1, mutations.size, "Expected 1 mutation for #{src.inspect}"
+      mutated = mutations.first.apply(src)
+      assert_equal expected, mutated, "Mismatch for #{src.inspect}"
+      assert Prism.parse(mutated, version: Rbymtnts::Generator::PRISM_VERSION).success?, "Expected valid Ruby for #{mutated.inspect}"
+    end
+  end
+
+  def test_block_body_handles_heredoc_boundaries_safely
+    generator = Rbymtnts::Generator.for_mutators(["block_body"])
+
+    safe_cases = {
+      "def f\n  a do |x|\n    <<~TXT\n      hello\n    TXT\n  end\nend\n" =>
+        "def f\n  a do |x|\n    nil\n  end\nend\n",
+      "def f\r\n  a do |x|\r\n    <<~TXT\r\n      hello\r\n    TXT\r\n  end\r\nend\r\n" =>
+        "def f\r\n  a do |x|\r\n    nil\r\n  end\r\nend\r\n",
+      "def f\n  a { <<~TXT\n    hello\n  TXT\n  }\nend\n" =>
+        "def f\n  a { nil\n  }\nend\n",
+      "def f(x)\n  a do\n    <<~TXT\n      hello \#{x}\n    TXT\n  end\nend\n" =>
+        "def f(x)\n  a do\n    nil\n  end\nend\n",
+      "def f\n  a do\n    <<~`CMD`\n      echo hi\n    CMD\n  end\nend\n" =>
+        "def f\n  a do\n    nil\n  end\nend\n",
+      "def f(x)\n  a do\n    <<~`CMD`\n      echo \#{x}\n    CMD\n  end\nend\n" =>
+        "def f(x)\n  a do\n    nil\n  end\nend\n",
+      "def f\n  a do\n    <<~FIRST if <<~SECOND\n      first\n    FIRST\n      second\n    SECOND\n  end\nend\n" =>
+        "def f\n  a do\n    nil\n  end\nend\n",
+      "def f\n  a do |x|\n    1\n  rescue\n    <<~TXT\n      hello\n    TXT\n  end\nend\n" =>
+        "def f\n  a do |x|\n    nil\n  end\nend\n",
+      "def f(items)\n  <<~TXT\n    \#{items.map do |x|\n      x + 1\n    end}\n  TXT\nend\n" =>
+        "def f(items)\n  <<~TXT\n    \#{items.map do |x|\n      nil\n    end}\n  TXT\nend\n",
+      "def f(items)\n  bar(<<~TXT, items.map { |x| x + 1 })\n    heredoc body\n  TXT\nend\n" =>
+        "def f(items)\n  bar(<<~TXT, items.map { |x| nil })\n    heredoc body\n  TXT\nend\n",
+      "def f(items)\n  bar(<<~TXT, items.map do |x|\n    heredoc body\n  TXT\nx + 1\n  end)\nend\n" =>
+        "def f(items)\n  bar(<<~TXT, items.map do |x|\n    heredoc body\n  TXT\nnil\n  end)\nend\n",
+      "def f(items)\n  bar(<<~A, items.map do |x|\n    body A\n  A\n    <<~B\n      body B\n    B\n  end)\nend\n" =>
+        "def f(items)\n  bar(<<~A, items.map do |x|\n    body A\n  A\n    nil\n  end)\nend\n"
+    }
+
+    safe_cases.each do |src, expected|
+      mutations = generator.generate("lib/safe_hd.rb", src)
+      assert_equal 1, mutations.size, "Expected 1 mutation for #{src.inspect}"
+      mutated = mutations.first.apply(src)
+      assert_equal expected, mutated, "Mismatch for #{src.inspect}"
+      assert Prism.parse(mutated, version: Rbymtnts::Generator::PRISM_VERSION).success?, "Expected valid Ruby for #{mutated.inspect}"
+    end
+
+    skipped = [
+      # Inner heredoc protruding past closing `}` / `end`
+      "def f; a { <<~TXT }; end\nhello\nTXT\n",
+      "def f; a do <<~TXT end; end\nhello\nTXT\n",
+      "def f; a do 1; rescue; <<~TXT; end; end\nhello\nTXT\n",
+      "def f; a { <<~TXT }; b {\nhello\nTXT\n\n}; end\n",
+      # Outer heredoc spanned by multiline block body (StatementsNode and BeginNode)
+      "def f(items)\n  bar(<<~TXT, items.map { |x| a;\n    heredoc body\n  TXT\n    b\n  })\nend\n",
+      "def f(items)\n  bar(<<~TXT, items.map do |x| a;\n    heredoc body\n  TXT\n  rescue\n    b\n  end)\nend\n",
+      # Inner heredoc extending span across an outer heredoc opened on the same line
+      "def f(items)\n  bar(<<~A, items.map { |x| <<~B\n    body A\n  A\n    body B\n  B\n  })\nend\n",
+      # Outer heredoc opened before DefNode itself (with a following matching delimiter so unguarded removal still parses)
+      "bar(<<~TXT, def f(items); items.map { |x| a;\n  heredoc body\nTXT\n  b }; end)\nbar(<<~TXT)\n  second\nTXT\n",
+      # Heredoc opened in the block's own parameter default
+      "def f(items)\n  items.map { |x = <<~A| a;\n    body A\n  A\n    b\n  }\nend\n",
+      # Empty-delimiter outer heredoc with implicit BeginNode where location.end_offset == close_start
+      "def f(items)\n  bar(<<~\"\", items.map do |x| 1; rescue;\n    heredoc body\n\n  end)\n  <<~END_STR\n\n  end)\nEND_STR\nend\n"
+    ]
+
+    skipped.each do |src|
+      assert_equal [], generator.generate("lib/skip_hd.rb", src), "Expected skip for #{src.inspect}"
+    end
+
+    # Calling mutate directly on a DefNode without ProgramNode, or reusing an instance across ASTs,
+    # still guards against outer heredocs inside the def without applying stale offsets from another AST
+    direct_src = "def f(items)\n  bar(<<~TXT, items.map { |x| a;\n    heredoc body\n  TXT\n    b\n  })\nend\n"
+    def_node = Prism.parse(direct_src, version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first
+    assert_equal [], Rbymtnts::Mutators::BlockBody.new.mutate(def_node)
+
+    reused = Rbymtnts::Mutators::BlockBody.new
+    reused.mutate(Prism.parse("def other; end\n", version: Rbymtnts::Generator::PRISM_VERSION).value)
+    assert_equal [], reused.mutate(def_node)
+
+    heredoc_program = Prism.parse("foo(<<~TXT)\n#{"x" * 120}\nTXT\n", version: Rbymtnts::Generator::PRISM_VERSION).value
+    reused.mutate(heredoc_program)
+    clean_def_src = "def clean(items)\n  items.each do |x|\n    step_one(x)\n    step_two(x)\n  end\nend\n"
+    clean_def = Prism.parse(clean_def_src, version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first
+    assert_equal 1, reused.mutate(clean_def).size
   end
 
   private
