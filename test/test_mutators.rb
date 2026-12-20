@@ -3443,7 +3443,7 @@ class TestMutators < Minitest::Test
     mutations = generator.generate("lib/scope_safety.rb", source)
 
     # Before Ruby 3.4, `it` in a block without parameters is a method call rather than a block parameter,
-    # so the statements reading it are removed too
+    # so statements holding its only read in the enclosing block are removed too
     before_it_param = RUBY_VERSION < "3.4"
     assert_equal(
       [
@@ -3454,15 +3454,21 @@ class TestMutators < Minitest::Test
         "log.push(block_local)",
         "pairs.each do\n      log.push(:numbered_safe)\n      log.push(_2)\n      _1.touch\n      log.push(class << _2; end)\n      items.each { log.push(it); :inner_done }\n      use(_1)\n    end",
         "log.push(:numbered_safe)",
+        "log.push(_2)",
+        "_1.touch",
+        "log.push(class << _2; end)",
         "items.each { log.push(it); :inner_done }",
         *(["log.push(it)"] if before_it_param),
         "define_method(:hook) do\n      log.push(:it_safe)\n      log.push(it)\n      it.touch\n      log.push(def (it).m; end)\n      :done\n    end",
         "log.push(:it_safe)",
-        *(["log.push(it)", "it.touch", "log.push(def (it).m; end)"] if before_it_param),
+        "log.push(it)",
+        "it.touch",
+        "log.push(def (it).m; end)",
         "log.push(x)",
         "log.push(:lambda_num_safe)",
         "log.push(:lambda_it_safe)",
-        *(["log.push(it)", "it.touch"] if before_it_param)
+        "log.push(it)",
+        "it.touch"
       ],
       mutations.map(&:original)
     )
@@ -6966,8 +6972,8 @@ class TestMutators < Minitest::Test
       [
         # The heredoc keeps its body; only the argument after it is removed
         ["heredoc(<<~TEXT, a)", "heredoc(<<~TEXT)"],
-        # `x = a` and the named capture define locals read later; `_1`, `_2` and `it` that no other
-        # argument reads are the block's parameters
+        # `x = a` and the named capture define locals read later; `_1`, `_2` and `it` with no other
+        # read in the enclosing block are the block's parameters
         ["local(x = a, b)", "local(x = a)"],
         ["capture(/(?<word>\\w+)/ =~ s, word)", "capture(/(?<word>\\w+)/ =~ s)"],
         # Before Ruby 3.4, `it` is a method call rather than a block parameter, so it is removed too
@@ -6984,7 +6990,7 @@ class TestMutators < Minitest::Test
         ["notify(it.email, it.name)", "notify(it.email)"],
         ["triple(_1, _2.upcase, _2)", "triple(_1, _2)"],
         ["triple(_1, _2.upcase, _2)", "triple(_1, _2.upcase)"],
-        # An argument reading `_2` that no other argument reads stays, though another reads its `_1`
+        # An argument holding the only read of `_2` in the enclosing block stays, though another reads `_1`
         ["mixed(_1 + _2, _1)", "mixed(_1 + _2)"],
         # A method or class definition in the same argument does not hide a local or `_1`
         ["defined_after((y = a; def helper; end), b)", "defined_after((y = a; def helper; end))"],
@@ -7526,7 +7532,7 @@ class TestMutators < Minitest::Test
         # not removed with the last element. The literal holds no heredoc, so it is still emptied
         [13, "array_element_removal", "a,"],
         [13, "collection_empty", "[a,\n    \"<<b\"\n  ]"],
-        # An implicit block parameter no other element reads stays, since the block's parameters would change
+        # An element holding the only read of an implicit parameter in the enclosing block stays, since the block's parameters would change
         [16, "array_element_removal", ", a"],
         # Before Ruby 3.4, `it` is a method call rather than a block parameter
         *([[18, "collection_empty", "[it]"]] if RUBY_VERSION < "3.4"),
@@ -7539,7 +7545,7 @@ class TestMutators < Minitest::Test
         [20, "collection_empty", "[items.map { _1 }, a]"],
         # Reading a parameter twice does not make the element share it
         [21, "array_element_removal", ", a"],
-        # The first element reads `_2`, which no other element reads; `_1` is read by both
+        # The first element holds the only read of `_2` in the enclosing block; `_1` is read by both
         [22, "array_element_removal", ", _1"],
         [23, "array_element_removal", "_1 * _1, "],
         [23, "array_element_removal", ", _1"]
@@ -12458,6 +12464,9 @@ class TestMutators < Minitest::Test
         [42, ", if: local_pred", ""],
         [45, "{ scope: [scope_col, scope_col2] }", "{}"],
         [62, ":create", ":update"],
+        [123, ", if: _1.nil?", ""],
+        [124, "scope: _1, ", ""],
+        [125, "{ scope: _1 }", "{}"],
         [129, ", if: _1.nil?", ""],
         [130, "scope: _1, ", ""]
       ],
@@ -12898,6 +12907,7 @@ class TestMutators < Minitest::Test
         [51, ", on: :create", ""],
         [51, ":create", ":update"],
         [56, ", if: :create", ""],
+        [95, ", if: _1.nil?", ""],
         [96, ", if: _1.nil?", ""]
       ],
       mutations.map { |m| [m.start_line, m.original, m.replacement] }
@@ -14211,6 +14221,397 @@ class TestMutators < Minitest::Test
     assert_equal ["it = 1, items.map { it }"], by_line[60]
 
     assert_lexical_invariants(source, swaps)
+  end
+
+  def test_enclosing_block_implicit_parameter_rules_across_all_eleven_mutators
+    before_it_param = RUBY_VERSION < "3.4"
+
+    # 1. Shared implicit parameter reads elsewhere in the enclosing BlockNode or LambdaNode
+    shared_source = <<~RUBY
+      def shared_cases(items, pairs, scope, log)
+        items.map { log(_1); [_1, :a] }
+        items.map { log(it); [it, :a] }
+        -> { log(_1); [_1, :a] }
+        -> { log(it); [it, :a] }
+
+        pairs.map { log(_1); { a: _1, b: _2 } }
+        items.map { log(it); { id: it.id, ok: true } }
+        -> { log(_1); { a: _1, b: _2 } }
+        -> { log(it); { id: it.id } }
+        items.map { log(it); { id: it.id } }
+
+        items.map { log(_1); work(_1) }
+        items.map { log(it); work(it) }
+        -> { log(_1); work(_1) }
+        -> { log(it); work(it) }
+
+        items.map { log(_1); case :k when 1 then _1 when 2 then :b end }
+        items.map { log(it); case :k when 1 then it end }
+        -> { log(_1); case :k when 1, _1 then :a end }
+        -> { log(it); case :k when 1 then it when 2 then :b end }
+
+        items.map { log(_1); :a; use(_1) }
+        items.map { log(it); :a; use(it) }
+        -> { log(_1); :a; use(_1) }
+        -> { log(it); :a; use(it) }
+
+        items.map { log(_1); work rescue _1 }
+        items.map { log(it); begin; work; rescue; it; end }
+        -> { log(_1); work rescue _1 }
+        -> { log(it); work rescue it }
+
+        items.map { log(_1); scope.limit(_1) }
+        items.map { log(it); scope.limit(it) }
+        -> { log(_1); scope.limit(_1) }
+        -> { log(it); scope.limit(it) }
+
+        items.map { log(_1); _1 && :ok }
+        items.map { log(it); it && :ok }
+        -> { log(_1); _1 && :ok }
+        -> { log(it); it && :ok }
+      end
+    RUBY
+
+    muts_by_line = lambda do |mutator_name, src, path: "lib/shared.rb"|
+      grouped = Hash.new { [] }
+      Rbymtnts::Generator.for_mutators([mutator_name]).generate(path, src)
+        .group_by(&:start_line)
+        .each { |line, ms| grouped[line] = ms.map { |m| [m.original, m.replacement] } }
+      grouped
+    end
+
+    arr = muts_by_line.call("array_element_removal", shared_source)
+    assert_equal [["_1, ", ""], [", :a", ""]], arr[2]
+    assert_equal [["it, ", ""], [", :a", ""]], arr[3]
+    assert_equal [["_1, ", ""], [", :a", ""]], arr[4]
+    assert_equal [["it, ", ""], [", :a", ""]], arr[5]
+
+    hash = muts_by_line.call("hash_element_removal", shared_source)
+    # `_1` is shared with `log(_1)` so `a: _1` is removed; `_2` is sole in the block so `b: _2` stays
+    assert_equal [["a: _1, ", ""]], hash[7]
+    assert_equal [["id: it.id, ", ""], [", ok: true", ""]], hash[8]
+    assert_equal [["a: _1, ", ""]], hash[9]
+
+    empty = muts_by_line.call("collection_empty", shared_source)
+    assert_equal [["[_1, :a]", "[]"]], empty[2]
+    assert_equal [["[it, :a]", "[]"]], empty[3]
+    assert_equal [["[_1, :a]", "[]"]], empty[4]
+    assert_equal [["[it, :a]", "[]"]], empty[5]
+    assert_empty empty[7] # `{ a: _1, b: _2 }` still holds sole `_2`
+    assert_equal [["{ id: it.id, ok: true }", "{}"]], empty[8]
+    assert_empty empty[9] # lambda `{ a: _1, b: _2 }` holds sole `_2`
+    assert_equal [["{ id: it.id }", "{}"]], empty[10]
+    assert_equal [["{ id: it.id }", "{}"]], empty[11]
+
+    arg = muts_by_line.call("argument_removal", shared_source)
+    assert_equal [["_1", ""], ["_1", ""]], arg[13]
+    assert_equal [["it", ""], ["it", ""]], arg[14]
+    assert_equal [["_1", ""], ["_1", ""]], arg[15]
+    assert_equal [["it", ""], ["it", ""]], arg[16]
+
+    cbr = muts_by_line.call("case_branch", shared_source)
+    assert_equal [["when 1 then _1", ""], ["when 2 then :b", ""]], cbr[18]
+    assert_equal [["it", "nil"]], cbr[19]
+    assert_equal [["1, ", ""], [", _1", ""], [":a", "nil"]], cbr[20]
+    assert_equal [["when 1 then it", ""], ["when 2 then :b", ""]], cbr[21]
+
+    stmt = muts_by_line.call("statement_removal", shared_source)
+    assert_equal [["items.map { log(_1); :a; use(_1) }", ""], ["log(_1)", ""]], stmt[23]
+    assert_equal [["items.map { log(it); :a; use(it) }", ""], ["log(it)", ""]], stmt[24]
+    assert_equal [["log(_1)", ""]], stmt[25]
+    assert_equal [["log(it)", ""]], stmt[26]
+
+    rsc = muts_by_line.call("rescue_body", shared_source)
+    assert_equal [["_1", "nil"]], rsc[28]
+    assert_equal [["it", "nil"]], rsc[29]
+    assert_equal [["_1", "nil"]], rsc[30]
+    assert_equal [["it", "nil"]], rsc[31]
+
+    arq = muts_by_line.call("rails_ar_query", shared_source)
+    assert_equal [[".limit(_1)", ""]], arq[33]
+    assert_equal [[".limit(it)", ""]], arq[34]
+    assert_equal [[".limit(_1)", ""]], arq[35]
+    assert_equal [[".limit(it)", ""]], arq[36]
+
+    lsr = muts_by_line.call("logical_side_removal", shared_source)
+    assert_equal [["_1 && :ok", "_1"], ["_1 && :ok", ":ok"]], lsr[38]
+    assert_equal [["it && :ok", "it"], ["it && :ok", ":ok"]], lsr[39]
+    assert_equal [["_1 && :ok", "_1"], ["_1 && :ok", ":ok"]], lsr[40]
+    assert_equal [["it && :ok", "it"], ["it && :ok", ":ok"]], lsr[41]
+
+    # 2. Sole implicit parameter reads & nested/sibling block isolation across 9 non-Rails-option mutators
+    sole_and_nested_source = <<~RUBY
+      def sole_and_nested(items, inner, scope, log)
+        items.map { [_1, :a] }
+        items.map { [it, :a]; inner.each { it } }
+        -> { [it, :a]; inner.each { it } }
+
+        items.map { { a: _1, b: _2 } }
+        items.map { { id: it.id }; inner.each { it } }
+        -> { { id: it.id }; inner.each { it } }
+
+        items.map { work(_1) }
+        items.map { work(it); inner.each { it } }
+        -> { work(it); inner.each { it } }
+
+        items.map { case :k when 1 then _1 when 2 then :b end }
+        items.map { case :k when 1 then it end; inner.each { it } }
+        -> { case :k when 1, _1 then :a end }
+
+        items.map { log(_1); :a }
+        items.map { log(it); inner.each { use(it) }; :a }
+        -> { log(it); inner.each { use(it) }; :a }
+        items.map { log(it); :s1 }
+        items.map { log(it); :s2 }
+
+        items.map { work rescue _1 }
+        items.map { (work rescue it); inner.each { it } }
+
+        items.map { scope.limit(_1) }
+        items.map { scope.limit(it); inner.each { it } }
+
+        items.map { _1 && :ok }
+        items.map { (it && :ok); inner.each { it } }
+        -> { (it && :ok); inner.each { it } }
+        items.map { work(_1); def helper; [1].each { _1 }; end }
+        items.map { { id: it.id, ok: true }; inner.each { it } }
+        -> { { id: it.id, ok: true }; inner.each { it } }
+      end
+    RUBY
+
+    sole_arr = muts_by_line.call("array_element_removal", sole_and_nested_source)
+    assert_equal [[", :a", ""]], sole_arr[2]
+    assert_equal(before_it_param ? [["it, ", ""], [", :a", ""]] : [[", :a", ""]], sole_arr[3])
+    assert_equal(before_it_param ? [["it, ", ""], [", :a", ""]] : [[", :a", ""]], sole_arr[4])
+
+    sole_hash = muts_by_line.call("hash_element_removal", sole_and_nested_source)
+    assert_empty sole_hash[6]
+    assert_equal(before_it_param ? [["id: it.id, ", ""], [", ok: true", ""]] : [[", ok: true", ""]], sole_hash[34])
+    assert_equal(before_it_param ? [["id: it.id, ", ""], [", ok: true", ""]] : [[", ok: true", ""]], sole_hash[35])
+
+    sole_empty = muts_by_line.call("collection_empty", sole_and_nested_source)
+    assert_empty sole_empty[2]
+    assert_equal(before_it_param ? [["[it, :a]", "[]"]] : [], sole_empty[3])
+    assert_equal(before_it_param ? [["[it, :a]", "[]"]] : [], sole_empty[4])
+    assert_empty sole_empty[6]
+    assert_equal(before_it_param ? [["{ id: it.id }", "{}"]] : [], sole_empty[7])
+    assert_equal(before_it_param ? [["{ id: it.id }", "{}"]] : [], sole_empty[8])
+
+    sole_arg = muts_by_line.call("argument_removal", sole_and_nested_source)
+    assert_empty sole_arg[10]
+    assert_equal(before_it_param ? [["it", ""]] : [], sole_arg[11])
+    assert_equal(before_it_param ? [["it", ""]] : [], sole_arg[12])
+    assert_empty sole_arg[33] # inner `def`'s `_1` does not inflate outer block's `_1` count
+
+    sole_cbr = muts_by_line.call("case_branch", sole_and_nested_source)
+    assert_equal [["when 2 then :b", ""]], sole_cbr[14]
+    assert_equal(before_it_param ? [["it", "nil"]] : [], sole_cbr[15])
+    assert_equal [["1, ", ""], [":a", "nil"]], sole_cbr[16]
+
+    sole_stmt = muts_by_line.call("statement_removal", sole_and_nested_source)
+    assert_equal [["items.map { log(_1); :a }", ""]], sole_stmt[18]
+    assert_equal(
+      before_it_param ? [["items.map { log(it); inner.each { use(it) }; :a }", ""], ["log(it)", ""], ["inner.each { use(it) }", ""]] : [["items.map { log(it); inner.each { use(it) }; :a }", ""], ["inner.each { use(it) }", ""]],
+      sole_stmt[19]
+    )
+    assert_equal(
+      before_it_param ? [["log(it)", ""], ["inner.each { use(it) }", ""]] : [["inner.each { use(it) }", ""]],
+      sole_stmt[20]
+    )
+    # Sibling blocks do not share `it` counts
+    assert_equal(
+      before_it_param ? [["items.map { log(it); :s1 }", ""], ["log(it)", ""]] : [["items.map { log(it); :s1 }", ""]],
+      sole_stmt[21]
+    )
+    assert_equal(
+      before_it_param ? [["items.map { log(it); :s2 }", ""], ["log(it)", ""]] : [["items.map { log(it); :s2 }", ""]],
+      sole_stmt[22]
+    )
+
+    sole_rsc = muts_by_line.call("rescue_body", sole_and_nested_source)
+    assert_empty sole_rsc[24]
+    assert_equal(before_it_param ? [["it", "nil"]] : [], sole_rsc[25])
+
+    sole_arq = muts_by_line.call("rails_ar_query", sole_and_nested_source)
+    assert_empty sole_arq[27]
+    assert_equal(before_it_param ? [[".limit(it)", ""]] : [], sole_arq[28])
+
+    sole_lsr = muts_by_line.call("logical_side_removal", sole_and_nested_source)
+    assert_equal [["_1 && :ok", "_1"]], sole_lsr[30]
+    assert_equal(
+      before_it_param ? [["it && :ok", "it"], ["it && :ok", ":ok"]] : [["it && :ok", "it"]],
+      sole_lsr[31]
+    )
+    assert_equal(
+      before_it_param ? [["it && :ok", "it"], ["it && :ok", ":ok"]] : [["it && :ok", "it"]],
+      sole_lsr[32]
+    )
+
+    # 3. RailsValidationOption and RailsCallbackOption inside concern `included` blocks
+    rails_concern_source = <<~RUBY
+      module SharedAndSoleConcern
+        extend ActiveSupport::Concern
+
+        included do
+          log(_1)
+          validates :email, uniqueness: { scope: _1 }, if: _1
+          validates :code, uniqueness: { scope: _1, if: _2 }
+          before_action :guard_num, if: _1
+          before_save :sync_num, if: _2
+        end
+
+        included do
+          log(it)
+          validates :name, uniqueness: { scope: it }, if: it
+          before_action :guard_it, if: it
+          before_save :sync_it, if: it
+        end
+
+        included do
+          validates :sole_num_opt, presence: true, if: _1
+          before_action :sole_num_cb, if: _2
+        end
+
+        included do
+          validates :sole_num_sub, uniqueness: { scope: _1 }
+        end
+
+        included do
+          validates :sole_it_opt, uniqueness: { scope: it }
+          inner.each { use(it) }
+        end
+
+        included do
+          before_action :sole_it_cb, if: it
+          inner.each { use(it) }
+        end
+
+        included do
+          before_save :sole_it_model_cb, if: it
+          inner.each { use(it) }
+        end
+      end
+    RUBY
+
+    val_muts = muts_by_line.call("rails_validation_option", rails_concern_source, path: "app/models/concerns/shared.rb")
+    assert_equal [[", if: _1", ""], ["{ scope: _1 }", "{}"]], val_muts[6]
+    # `_1` is shared with `log(_1)` / line 6; `_2` is shared with `before_save :sync_num, if: _2` on line 9
+    assert_equal [["scope: _1, ", ""], [", if: _2", ""]], val_muts[7]
+    assert_equal [[", if: it", ""], ["{ scope: it }", "{}"]], val_muts[14]
+    assert_empty val_muts[20] # sole `_1` in its `included` block
+    assert_empty val_muts[25] # sole `_1` single-entry sub-hash in its `included` block
+    assert_equal(before_it_param ? [["{ scope: it }", "{}"]] : [], val_muts[29])
+
+    cb_muts = muts_by_line.call("rails_callback_option", rails_concern_source, path: "app/controllers/concerns/shared.rb")
+    assert_equal [[", if: _1", ""]], cb_muts[8]
+    assert_equal [[", if: _2", ""]], cb_muts[9]
+    assert_equal [[", if: it", ""]], cb_muts[15]
+    assert_equal [[", if: it", ""]], cb_muts[16]
+    assert_empty cb_muts[21] # sole `_2` in its `included` block
+    assert_equal(before_it_param ? [[", if: it", ""]] : [], cb_muts[34])
+    assert_equal(before_it_param ? [[", if: it", ""]] : [], cb_muts[39])
+  end
+
+  def test_lexical_scope_implicit_parameter_half_open_range_and_subtree_fallback
+    before_it_param = RUBY_VERSION < "3.4"
+
+    # Half-open range API (e.g. RescueNode without its subsequent clause) enforces enclosing-block implicit read counts
+    range_prog = Prism.parse(<<~RUBY, version: Rbymtnts::Generator::PRISM_VERSION).value
+      def f(items)
+        items.map do
+          begin
+            work
+          rescue A
+            handle_a(_1)
+          rescue B
+            handle_b(_1)
+          end
+        end
+
+        items.map do
+          begin
+            work
+          rescue A
+            handle_a(_1, _2)
+          rescue B
+            handle_b(_1)
+          end
+        end
+
+        -> do
+          begin
+            work
+          rescue A
+            handle_a(it)
+          rescue B
+            handle_b(it)
+          end
+        end
+
+        -> do
+          begin
+            work
+          rescue A
+            handle_a(it)
+          rescue B
+            inner.each { use(it) }
+          end
+        end
+      end
+    RUBY
+
+    idx = Rbymtnts::Mutators::LexicalScope::Index.build(range_prog)
+    stmts = range_prog.statements.body.first.body.body
+
+    b1_r1 = stmts[0].block.body.body.first.rescue_clause
+    b1_r2 = b1_r1.subsequent
+    assert idx.safe_to_remove_range?(b1_r1, idx.lex_enter(b1_r1), idx.lex_enter(b1_r2))
+    assert idx.safe_to_remove_range?(b1_r2, idx.lex_enter(b1_r2), idx.lex_exit(b1_r2))
+
+    b2_r1 = stmts[1].block.body.body.first.rescue_clause
+    b2_r2 = b2_r1.subsequent
+    refute idx.safe_to_remove_range?(b2_r1, idx.lex_enter(b2_r1), idx.lex_enter(b2_r2))
+    assert idx.safe_to_remove_range?(b2_r2, idx.lex_enter(b2_r2), idx.lex_exit(b2_r2))
+
+    l1_r1 = stmts[2].body.body.first.rescue_clause
+    l1_r2 = l1_r1.subsequent
+    assert idx.safe_to_remove_range?(l1_r1, idx.lex_enter(l1_r1), idx.lex_enter(l1_r2))
+
+    l2_r1 = stmts[3].body.body.first.rescue_clause
+    l2_r2 = l2_r1.subsequent
+    if before_it_param
+      assert idx.safe_to_remove_range?(l2_r1, idx.lex_enter(l2_r1), idx.lex_enter(l2_r2))
+    else
+      refute idx.safe_to_remove_range?(l2_r1, idx.lex_enter(l2_r1), idx.lex_enter(l2_r2))
+    end
+
+    # Non-numbered locals whose names contain `_1`..`_9` or `_0` are not treated as implicit block parameters
+    non_num_prog = Prism.parse("def f; prefix_1 = 1; _10_suffix = 2; _0 = 3; [prefix_1, _10_suffix, _0]; end\n", version: Rbymtnts::Generator::PRISM_VERSION).value
+    non_num_arr = non_num_prog.statements.body.first.body.body.last
+    non_num_idx = Rbymtnts::Mutators::LexicalScope::Index.build(non_num_prog)
+    assert_empty non_num_idx.scope_stack(non_num_arr).fetch(-1).implicit_reads
+    assert non_num_idx.safe_to_remove?(non_num_arr)
+
+    # Direct subtree mutate fallback: uses enclosing block inside subtree or subtree itself as scope
+    sole_arr_node = Prism.parse("items.map { [_1, 2] }\n", version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first.block.body.body.first
+    assert_equal [", 2"], Rbymtnts::Mutators::ArrayElementRemoval.new.mutate(sole_arr_node).map { |loc, _| loc.slice }
+    assert_equal [], Rbymtnts::Mutators::CollectionEmpty.new.mutate(sole_arr_node)
+
+    shared_arr_node = Prism.parse("items.map { [_1, _1] }\n", version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first.block.body.body.first
+    assert_equal ["_1, ", ", _1"], Rbymtnts::Mutators::ArrayElementRemoval.new.mutate(shared_arr_node).map { |loc, _| loc.slice }
+    assert_equal [], Rbymtnts::Mutators::CollectionEmpty.new.mutate(shared_arr_node)
+
+    shared_query_node = Prism.parse("items.map { User.where(a: _1).limit(_1) }\n", version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first.block.body.body.first
+    assert_equal [[".limit(_1)", ""]], Rbymtnts::Mutators::RailsArQuery.new.mutate(shared_query_node).map { |loc, rep| [loc.slice, rep] }
+
+    sole_stmt_def = Prism.parse("def f(items); items.map { log(_1); :ok }; items.map { log(_1); use(_1) }; end\n", version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first
+    assert_equal ["items.map { log(_1); :ok }", "log(_1)"], Rbymtnts::Mutators::StatementRemoval.new.mutate(sole_stmt_def).map { |loc, _| loc.slice }
+
+    rescue_block = Prism.parse("items.map { log(_1); work rescue _1 }\n", version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first.block
+    assert_equal [["_1", "nil"]], Rbymtnts::Mutators::RescueBody.new.mutate(rescue_block).map { |loc, rep| [loc.slice, rep] }
+
+    sole_rescue_block = Prism.parse("items.map { work rescue _1 }\n", version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first.block
+    assert_equal [], Rbymtnts::Mutators::RescueBody.new.mutate(sole_rescue_block)
   end
 
   private

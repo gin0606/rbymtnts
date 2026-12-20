@@ -40,9 +40,8 @@ module Rbymtnts
 
         location = node.location
         words = opening.slice.start_with?("%")
-        shared = implicit_reads_shared(elements.map { |element| implicit_parameter_reads(element) })
         elements.each_index.filter_map do |index|
-          next unless removable?(elements.fetch(index), node) && shared.fetch(index)
+          next unless removable?(elements.fetch(index), node)
 
           if words
             word_removal(location, elements, index)
@@ -61,7 +60,7 @@ module Rbymtnts
         return [] if parts.nil?
 
         elements, opening, closing = parts
-        return [] if elements.empty? || !removable?(node, context_node) || !implicit_parameter_reads(node).empty?
+        return [] if elements.empty? || !removable?(node, context_node)
 
         location = node.location
         ends = [opening.end_offset] + elements.map { |element| element.location.end_offset }

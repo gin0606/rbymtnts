@@ -32,8 +32,8 @@ module Rbymtnts
       def mutate_keyword_options(call, peers, removable_keys, key_replacements, replace_on, context_node)
         list = call_argument_list(call)
         items = list.fetch(0)
-        mutate_option_list(items, peers, removable_keys, key_replacements, replace_on) do |mutations, item, shared, index|
-          next unless option_removable?(item, context_node) && shared.fetch(index)
+        mutate_option_list(items, peers, removable_keys, key_replacements, replace_on) do |mutations, item, index|
+          next unless option_removable?(item, context_node)
 
           removal = remove_argument(call, list, index)
           mutations << removal if removal
@@ -42,30 +42,29 @@ module Rbymtnts
 
       def mutate_hash_options(hash_node, removable_keys, key_replacements, replace_on, context_node: hash_node)
         elements = hash_node.elements
-        mutate_option_list(elements, elements, removable_keys, key_replacements, replace_on) do |mutations, _item, shared, index|
-          append_hash_removal(mutations, hash_node, elements, shared, index, context_node)
+        mutate_option_list(elements, elements, removable_keys, key_replacements, replace_on) do |mutations, _item, index|
+          append_hash_removal(mutations, hash_node, elements, index, context_node)
         end
       end
 
       def mutate_option_list(items, peers, removable_keys, key_replacements, replace_on)
-        shared = implicit_reads_shared(items.map { |item| implicit_parameter_reads(item) })
         mutations = [] #: Array[[Prism::Location, String]]
         items.each_with_index do |item, index|
           next unless item.is_a?(Prism::AssocNode)
 
           append_option_mutations(mutations, item, peers, removable_keys, key_replacements, replace_on) do
-            yield(mutations, item, shared, index)
+            yield(mutations, item, index)
           end
         end
         mutations
       end
 
-      def append_hash_removal(mutations, hash_node, elements, shared, index, context_node)
+      def append_hash_removal(mutations, hash_node, elements, index, context_node)
         return unless option_removable?(elements.fetch(index), context_node)
 
         if elements.size == 1
           mutations.concat(emptying(hash_node, context_node: context_node))
-        elsif shared.fetch(index)
+        else
           removal = comma_removal(hash_node.location, elements, index, hash_node.closing_loc)
           mutations << removal if removal
         end

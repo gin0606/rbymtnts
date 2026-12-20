@@ -19,10 +19,9 @@ module Rbymtnts
         return [] unless list
 
         items = list.fetch(0)
-        shared = implicit_reads_shared(items.map { |item| implicit_parameter_reads(item) })
         mutations = [] #: Array[[Prism::Location, String]]
         items.each_index do |index|
-          next unless removable?(items.fetch(index), node) && shared.fetch(index)
+          next unless removable?(items.fetch(index), node)
 
           mutation = remove_argument(node, list, index)
           mutations << mutation if mutation

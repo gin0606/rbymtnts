@@ -15,7 +15,6 @@ module Rbymtnts
       # (`a.b = c`) end with `=` otherwise. Bytes are compared so that multibyte names in any
       # source encoding start with a byte of 0x80 or above.
       NAME_START = /\A[A-Za-z_\x80-\xFF]/n
-      NUMBERED_PARAMETER = /\A_[1-9]\z/
       # Blanks, line breaks, line continuations and comments around the comma between two arguments.
       SEPARATOR_GAP = /\A(?:\\\r?\n|[ \t\f\v\r\n]|#[^\n]*)*/n
       SPACES = /\A[ \t]*/n
@@ -191,42 +190,6 @@ module Rbymtnts
       def heredoc_opened_before?(location, offset)
         line_start = offset - span(location, offset, offset).start_column
         HEREDOC_OPENER.match?(slice(location, line_start, offset).b)
-      end
-
-      # The implicit parameters (`_1`..`_9`, `it`) of the enclosing block that the argument reads.
-      def implicit_parameter_reads(argument)
-        scope_nodes(argument).filter_map do |node|
-          case node
-          when Prism::ItLocalVariableReadNode
-            :it
-          when Prism::LocalVariableReadNode
-            node.name if NUMBERED_PARAMETER.match?(node.name.to_s)
-          end
-        end
-      end
-
-      # For each item, given the implicit_parameter_reads of each, whether another item also reads every
-      # implicit parameter it reads. Otherwise removing the item would change the enclosing block's
-      # parameters. Counting the readers once keeps this linear in the number of items.
-      def implicit_reads_shared(reads)
-        readers = reads.flat_map(&:uniq).tally
-        reads.map { |own| own.all? { |read| readers.fetch(read) > 1 } }
-      end
-
-      # The nodes of root evaluated in the call's scope. Blocks and lambdas are skipped: `it`, `_1` and
-      # the locals they define are their own, and an assignment in them reaches the call's scope only
-      # for a local defined before. The bodies of methods, classes and modules are scopes of their own
-      # too, but their receivers, names and superclasses are evaluated in the call's scope.
-      def scope_nodes(root)
-        nodes = [] #: Array[Prism::Node]
-        stack = [root] #: Array[Prism::Node]
-        while (current = stack.pop)
-          next if current.is_a?(Prism::BlockNode) || current.is_a?(Prism::LambdaNode)
-
-          nodes << current
-          LexicalScope::Index.each_same_scope_child(current) { |child| stack << child }
-        end
-        nodes
       end
 
       def slice(location, start_offset, end_offset)

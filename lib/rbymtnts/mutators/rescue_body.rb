@@ -22,13 +22,12 @@ module Rbymtnts
 
         index = lexical_index_for(node)
         nodes = roots.flat_map { |root| scope_nodes(root) }
-        implicit_reads = roots.flat_map { |root| implicit_parameter_reads(root) }.tally
         mutations = nodes.filter_map do |current|
           case current
           when Prism::RescueNode
-            clause_to_nil(current, index, implicit_reads)
+            clause_to_nil(current, index)
           when Prism::RescueModifierNode
-            fallback_to_nil(current, index, implicit_reads)
+            fallback_to_nil(current, index)
           end
         end
         mutations.sort_by { |location, _| location.start_offset }
@@ -49,16 +48,28 @@ module Rbymtnts
         end
       end
 
-      def clause_to_nil(clause, index, implicit_reads)
+      def scope_nodes(root)
+        nodes = [] #: Array[Prism::Node]
+        stack = [root] #: Array[Prism::Node]
+        while (current = stack.pop)
+          next if current.is_a?(Prism::BlockNode) || current.is_a?(Prism::LambdaNode)
+
+          nodes << current
+          LexicalScope::Index.each_same_scope_child(current) { |child| stack << child }
+        end
+        nodes
+      end
+
+      def clause_to_nil(clause, index)
         statements = clause.statements
-        return nil if statements.nil? || nil_only?(statements.body) || !removable?(statements, index, implicit_reads)
+        return nil if statements.nil? || nil_only?(statements.body) || !removable?(statements, index)
 
         keep_layout(statements.location, statements.body.map(&:location), "nil")
       end
 
-      def fallback_to_nil(modifier, index, implicit_reads)
+      def fallback_to_nil(modifier, index)
         fallback = modifier.rescue_expression
-        return nil if nil_only?([fallback]) || !removable?(fallback, index, implicit_reads)
+        return nil if nil_only?([fallback]) || !removable?(fallback, index)
 
         location = fallback.location
         [location, source_text(location, line_breaks(location) + "nil")]
@@ -68,10 +79,8 @@ module Rbymtnts
         statements.all? { |statement| statement.is_a?(Prism::NilNode) }
       end
 
-      def removable?(node, index, implicit_reads)
-        return false unless heredoc_free?(node) && index.safe_to_remove?(node)
-
-        implicit_parameter_reads(node).tally.all? { |parameter, count| implicit_reads.fetch(parameter) > count }
+      def removable?(node, index)
+        heredoc_free?(node) && index.safe_to_remove?(node)
       end
     end
   end

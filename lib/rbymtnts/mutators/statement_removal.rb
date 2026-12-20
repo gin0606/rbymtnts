@@ -8,7 +8,6 @@ module Rbymtnts
       include LexicalScope
 
       NAME = "statement_removal"
-      NUMBERED_PARAM_NAME = /\A_[1-9]\z/
 
       def name
         NAME
@@ -22,96 +21,91 @@ module Rbymtnts
         heredocs = collect_heredocs(node)
         outer_line = outer_heredoc_line(node)
         mutations = [] #: Array[[Prism::Location, String]]
-        stack = [] #: Array[[Prism::Node, bool, bool, Symbol?]]
-        push_body(stack, node.body, value_used: true, implicit_params: nil)
-        push_expr(stack, node.parameters, implicit_params: nil)
+        stack = [] #: Array[[Prism::Node, bool, bool]]
+        push_body(stack, node.body, value_used: true)
+        push_expr(stack, node.parameters)
 
         while (entry = stack.pop)
-          current, value_used, allow_direct_removal, implicit_params = entry
+          current, value_used, allow_direct_removal = entry
           case current
           when Prism::StatementsNode
             push_statements(
               stack,
               current,
               value_used: value_used,
-              allow_direct_removal: allow_direct_removal,
-              implicit_params: implicit_params
+              allow_direct_removal: allow_direct_removal
             )
           when Prism::DefNode
-            push_expr(stack, current.receiver, implicit_params: implicit_params)
+            push_expr(stack, current.receiver)
           when Prism::SingletonClassNode
-            push_expr(stack, current.expression, implicit_params: implicit_params)
+            push_expr(stack, current.expression)
           when Prism::DefinedNode
             next
           when Prism::IfNode
-            push_expr(stack, current.subsequent, value_used, implicit_params: implicit_params)
+            push_expr(stack, current.subsequent, value_used)
             push_body(
               stack,
               current.statements,
               value_used: value_used,
-              allow_removal: !current.end_keyword_loc.nil?,
-              implicit_params: implicit_params
+              allow_removal: !current.end_keyword_loc.nil?
             )
-            push_expr(stack, current.predicate, implicit_params: implicit_params)
+            push_expr(stack, current.predicate)
           when Prism::UnlessNode
-            push_expr(stack, current.else_clause, value_used, implicit_params: implicit_params)
+            push_expr(stack, current.else_clause, value_used)
             push_body(
               stack,
               current.statements,
               value_used: value_used,
-              allow_removal: !current.end_keyword_loc.nil?,
-              implicit_params: implicit_params
+              allow_removal: !current.end_keyword_loc.nil?
             )
-            push_expr(stack, current.predicate, implicit_params: implicit_params)
+            push_expr(stack, current.predicate)
           when Prism::ElseNode
             push_body(
               stack,
               current.statements,
               value_used: value_used,
-              allow_removal: !current.end_keyword_loc.nil?,
-              implicit_params: implicit_params
+              allow_removal: !current.end_keyword_loc.nil?
             )
           when Prism::CaseNode, Prism::CaseMatchNode
-            push_expr(stack, current.else_clause, value_used, implicit_params: implicit_params)
-            current.conditions.reverse_each { |cond| push_expr(stack, cond, value_used, implicit_params: implicit_params) }
-            push_expr(stack, current.predicate, implicit_params: implicit_params)
+            push_expr(stack, current.else_clause, value_used)
+            current.conditions.reverse_each { |cond| push_expr(stack, cond, value_used) }
+            push_expr(stack, current.predicate)
           when Prism::WhenNode
-            push_body(stack, current.statements, value_used: value_used, implicit_params: implicit_params)
-            current.conditions.reverse_each { |cond| push_expr(stack, cond, implicit_params: implicit_params) }
+            push_body(stack, current.statements, value_used: value_used)
+            current.conditions.reverse_each { |cond| push_expr(stack, cond) }
           when Prism::InNode
-            push_body(stack, current.statements, value_used: value_used, implicit_params: implicit_params)
-            push_expr(stack, current.pattern, implicit_params: implicit_params)
+            push_body(stack, current.statements, value_used: value_used)
+            push_expr(stack, current.pattern)
           when Prism::WhileNode, Prism::UntilNode
-            push_loop(stack, current, implicit_params: implicit_params)
+            push_loop(stack, current)
           when Prism::ForNode
-            push_body(stack, current.statements, value_used: false, implicit_params: implicit_params)
-            push_expr(stack, current.collection, implicit_params: implicit_params)
-            push_expr(stack, current.index, implicit_params: implicit_params)
+            push_body(stack, current.statements, value_used: false)
+            push_expr(stack, current.collection)
+            push_expr(stack, current.index)
           when Prism::BeginNode
-            push_begin(stack, current, value_used: value_used, implicit_params: implicit_params)
+            push_begin(stack, current, value_used: value_used)
           when Prism::ParenthesesNode
-            push_body(stack, current.body, value_used: value_used, implicit_params: implicit_params)
+            push_body(stack, current.body, value_used: value_used)
           when Prism::AndNode, Prism::OrNode
-            push_expr(stack, current.right, value_used, implicit_params: implicit_params)
-            push_expr(stack, current.left, implicit_params: implicit_params)
+            push_expr(stack, current.right, value_used)
+            push_expr(stack, current.left)
           when Prism::RescueModifierNode
-            push_expr(stack, current.rescue_expression, value_used, implicit_params: implicit_params)
-            push_expr(stack, current.expression, value_used, implicit_params: implicit_params)
+            push_expr(stack, current.rescue_expression, value_used)
+            push_expr(stack, current.expression, value_used)
           when Prism::BlockNode, Prism::LambdaNode
-            push_body(stack, current.body, value_used: true, implicit_params: implicit_param_kind(current.parameters))
-            push_expr(stack, current.parameters, implicit_params: implicit_params)
+            push_body(stack, current.body, value_used: true)
+            push_expr(stack, current.parameters)
           when Prism::EmbeddedStatementsNode
-            push_body(stack, current.statements, value_used: true, implicit_params: implicit_params)
+            push_body(stack, current.statements, value_used: true)
           when Prism::PostExecutionNode
-            push_body(stack, current.statements, value_used: false, implicit_params: implicit_params)
+            push_body(stack, current.statements, value_used: false)
           else
             if allow_direct_removal && !value_used && removable_statement?(current) &&
                 heredoc_safe?(current.location, heredocs, outer_line) &&
-                !reads_implicit_param?(current, implicit_params) &&
                 index.safe_to_remove?(current)
               mutations << [current.location, ""]
             end
-            current.compact_child_nodes.reverse_each { |child| push_expr(stack, child, implicit_params: implicit_params) }
+            current.compact_child_nodes.reverse_each { |child| push_expr(stack, child) }
           end
         end
 
@@ -120,39 +114,39 @@ module Rbymtnts
 
       private
 
-      def push_expr(stack, node, value_used = true, implicit_params:)
+      def push_expr(stack, node, value_used = true)
         return if node.nil?
 
-        stack << [node, value_used, false, implicit_params]
+        stack << [node, value_used, false]
       end
 
-      def push_body(stack, node, value_used:, implicit_params:, allow_removal: true)
+      def push_body(stack, node, value_used:, allow_removal: true)
         return if node.nil?
 
-        stack << [node, value_used, allow_removal, implicit_params]
+        stack << [node, value_used, allow_removal]
       end
 
-      def push_statements(stack, statements_node, value_used:, allow_direct_removal:, implicit_params:)
+      def push_statements(stack, statements_node, value_used:, allow_direct_removal:)
         statements_node.body.reverse_each.with_index do |stmt, rev_index|
           stmt_value_used = rev_index.zero? ? value_used : false
-          stack << [stmt, stmt_value_used, allow_direct_removal, implicit_params]
+          stack << [stmt, stmt_value_used, allow_direct_removal]
         end
       end
 
-      def push_loop(stack, node, implicit_params:)
+      def push_loop(stack, node)
         if node.begin_modifier?
-          push_expr(stack, node.predicate, implicit_params: implicit_params)
-          push_body(stack, node.statements, value_used: false, implicit_params: implicit_params)
+          push_expr(stack, node.predicate)
+          push_body(stack, node.statements, value_used: false)
         else
-          push_body(stack, node.statements, value_used: false, allow_removal: !node.closing_loc.nil?, implicit_params: implicit_params)
-          push_expr(stack, node.predicate, implicit_params: implicit_params)
+          push_body(stack, node.statements, value_used: false, allow_removal: !node.closing_loc.nil?)
+          push_expr(stack, node.predicate)
         end
       end
 
-      def push_begin(stack, node, value_used:, implicit_params:)
+      def push_begin(stack, node, value_used:)
         else_clause = node.else_clause
-        push_body(stack, node.ensure_clause&.statements, value_used: false, implicit_params: implicit_params)
-        push_body(stack, else_clause&.statements, value_used: value_used, implicit_params: implicit_params)
+        push_body(stack, node.ensure_clause&.statements, value_used: false)
+        push_body(stack, else_clause&.statements, value_used: value_used)
 
         rescue_clauses = [] #: Array[Prism::RescueNode]
         rescue_clause = node.rescue_clause
@@ -161,17 +155,13 @@ module Rbymtnts
           rescue_clause = rescue_clause.subsequent
         end
         rescue_clauses.reverse_each do |clause|
-          push_body(stack, clause.statements, value_used: value_used, implicit_params: implicit_params)
-          push_expr(stack, clause.reference, implicit_params: implicit_params)
-          clause.exceptions.reverse_each { |ex| push_expr(stack, ex, implicit_params: implicit_params) }
+          push_body(stack, clause.statements, value_used: value_used)
+          push_expr(stack, clause.reference)
+          clause.exceptions.reverse_each { |ex| push_expr(stack, ex) }
         end
 
         statements_value_used = else_clause ? false : value_used
-        push_body(stack, node.statements, value_used: statements_value_used, implicit_params: implicit_params)
-      end
-
-      def implicit_param_kind(parameters)
-        parameters.is_a?(Prism::NumberedParametersNode) ? :numbered : nil
+        push_body(stack, node.statements, value_used: statements_value_used)
       end
 
       def removable_statement?(node)
@@ -183,29 +173,6 @@ module Rbymtnts
         else
           false
         end
-      end
-
-      def reads_implicit_param?(root, implicit_params)
-        stack = root.compact_child_nodes
-        while (current = stack.pop)
-          case current
-          when Prism::BlockNode, Prism::LambdaNode
-            next
-          when Prism::DefNode
-            receiver = current.receiver
-            stack << receiver if receiver
-            next
-          when Prism::SingletonClassNode
-            stack << current.expression
-            next
-          when Prism::ItLocalVariableReadNode
-            return true
-          when Prism::LocalVariableReadNode
-            return true if implicit_params == :numbered && NUMBERED_PARAM_NAME.match?(current.name.to_s)
-          end
-          stack.concat(current.compact_child_nodes)
-        end
-        false
       end
 
       def outer_heredoc_line(def_node)

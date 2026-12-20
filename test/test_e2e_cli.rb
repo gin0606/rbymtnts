@@ -4981,6 +4981,106 @@ class TestE2ECLI < Minitest::Test
     end
   end
 
+  def test_enclosing_block_implicit_parameter_unification_via_cli
+    Dir.mktmpdir do |dir|
+      if RUBY_VERSION >= "3.4"
+        write_file(dir, "lib/mapper.rb", <<~RUBY)
+          class Mapper
+            def self.build(items, pairs, log)
+              a = items.map { log.push(it); { id: it } }
+              b = items.map { { id: it } }
+              c = pairs.map { log.push(_1); { a: _1, b: _2 } }
+              d = items.map { log.push(it); [1].each { log.push(it) }; :ok }
+              [a, b, c, d]
+            end
+          end
+        RUBY
+
+        write_file(dir, "test/mapper_test.rb", <<~RUBY)
+          require "minitest/autorun"
+          require "mapper"
+
+          class MapperTest < Minitest::Test
+            def test_build
+              log = []
+              result = Mapper.build([10], [[1, 2]], log)
+              assert_equal [[{ id: 10 }], [{ id: 10 }], [{ a: 1, b: 2 }], [:ok]], result
+              assert_equal [10, 1, 10, 1], log
+            end
+          end
+        RUBY
+      else
+        write_file(dir, "lib/mapper.rb", <<~RUBY)
+          class Mapper
+            def self.build(items, pairs, log)
+              a = items.map { log.push(_1); { id: _1 } }
+              b = items.map { { id: _1 } }
+              c = pairs.map { log.push(_1); { a: _1, b: _2 } }
+              [a, b, c]
+            end
+          end
+        RUBY
+
+        write_file(dir, "test/mapper_test.rb", <<~RUBY)
+          require "minitest/autorun"
+          require "mapper"
+
+          class MapperTest < Minitest::Test
+            def test_build
+              log = []
+              result = Mapper.build([10], [[1, 2]], log)
+              assert_equal [[{ id: 10 }], [{ id: 10 }], [{ a: 1, b: 2 }]], result
+              assert_equal [10, 1], log
+            end
+          end
+        RUBY
+      end
+
+      disabled = (Rbymtnts::Mutators::DEFAULT_NAMES - %w[hash_element_removal collection_empty statement_removal]).map { |name| "  - #{name}\n" }.join
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        test_command: "#{RbConfig.ruby} -Ilib:test test/mapper_test.rb"
+        disabled_mutators:
+        #{disabled.chomp}
+      YAML
+
+      list_out, list_err, list_status = run_cli(["--list", "--format", "json"], chdir: dir)
+      assert_equal 0, list_status.exitstatus, "stderr: #{list_err}\nstdout: #{list_out}"
+      muts = JSON.parse(list_out).fetch("mutations")
+
+      if RUBY_VERSION >= "3.4"
+        assert_equal(
+          [
+            ["statement_removal", "log.push(it)"],
+            ["statement_removal", "log.push(_1)"],
+            ["statement_removal", "[1].each { log.push(it) }"],
+            ["collection_empty", "{ id: it }"],
+            ["hash_element_removal", "a: _1, "],
+            ["collection_empty", "[1]"],
+            ["collection_empty", "[a, b, c, d]"]
+          ],
+          muts.map { |m| [m["mutator"], m["original"]] }
+        )
+        expected_total = 7
+      else
+        assert_equal(
+          [
+            ["statement_removal", "log.push(_1)"],
+            ["statement_removal", "log.push(_1)"],
+            ["collection_empty", "{ id: _1 }"],
+            ["hash_element_removal", "a: _1, "],
+            ["collection_empty", "[a, b, c]"]
+          ],
+          muts.map { |m| [m["mutator"], m["original"]] }
+        )
+        expected_total = 5
+      end
+
+      run_out, run_err, run_status = run_cli([], chdir: dir)
+      assert_equal 0, run_status.exitstatus, "stderr: #{run_err}\nstdout: #{run_out}"
+      assert_match(/Summary: total=#{expected_total} killed=#{expected_total} survived=0 timeout=0 ignored=\d+ score=100\.00%/, run_out)
+    end
+  end
+
   private
 
   def run_cli(args, chdir:, env: {})

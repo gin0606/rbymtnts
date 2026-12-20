@@ -8,7 +8,6 @@ module Rbymtnts
       include HeredocGuard
 
       NAME = "logical_side_removal"
-      NUMBERED_PARAMETER = /\A_[1-9]\z/
 
       class NodeContext
         attr_reader :source_bytes, :spine, :index, :heredoc_lines
@@ -88,7 +87,7 @@ module Rbymtnts
       def side_mutation(target_loc, kept, removed, context, protect_all_writes:)
         return nil if contains_heredoc?(removed)
         return nil if heredoc_crossed?(target_loc, kept.location, context.heredoc_lines)
-        return nil unless scope_safe?(removed, context.index, protect_all_writes: protect_all_writes)
+        return nil unless context.index.safe_to_remove?(removed, protect_all_writes: protect_all_writes)
 
         replacement = format_replacement(target_loc, kept, context)
         replacement ? [target_loc, replacement] : nil
@@ -101,26 +100,6 @@ module Rbymtnts
 
       def line_in_range?(lines, from_line, to_line)
         (from_line...to_line).any? { |line| lines.include?(line) }
-      end
-
-      def scope_safe?(removed, index, protect_all_writes:)
-        return false unless index.safe_to_remove?(removed, protect_all_writes: protect_all_writes)
-
-        numbered_param_safe?(removed, index.scope_stack(removed).fetch(-1))
-      end
-
-      def numbered_param_safe?(removed, base_scope)
-        numbered_counts = Hash.new(0) #: Hash[Symbol, Integer]
-        stack = [removed] #: Array[Prism::Node]
-        while (current = stack.pop)
-          if current.is_a?(Prism::LocalVariableReadNode) && NUMBERED_PARAMETER.match?(current.name.to_s)
-            numbered_counts[current.name] += 1
-          end
-          LexicalScope::Index.push_same_scope_children(stack, current)
-        end
-
-        enclosing_reads = base_scope.reads
-        numbered_counts.all? { |param, count| enclosing_reads.fetch(param).size > count }
       end
 
       def format_replacement(target_loc, kept, context)

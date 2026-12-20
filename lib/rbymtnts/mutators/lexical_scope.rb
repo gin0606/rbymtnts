@@ -5,13 +5,16 @@ require "prism"
 module Rbymtnts
   module Mutators
     module LexicalScope
+      NUMBERED_PARAMETER = /\A_[1-9]\z/
+
       class Scope
-        attr_reader :defs, :reads, :bare_calls
+        attr_reader :defs, :reads, :bare_calls, :implicit_reads
 
         def initialize(forwarded_params = [])
           @defs = {} #: Hash[Symbol, Array[Integer]]
           @reads = {} #: Hash[Symbol, Array[Integer]]
           @bare_calls = {} #: Hash[Symbol, Array[Integer]]
+          @implicit_reads = {} #: Hash[Symbol, Array[Integer]]
           @forwarded_params = forwarded_params
         end
 
@@ -25,6 +28,10 @@ module Rbymtnts
 
         def add_bare_call(name, seq)
           (@bare_calls[name] ||= []) << seq
+        end
+
+        def add_implicit_read(name, seq)
+          (@implicit_reads[name] ||= []) << seq
         end
 
         def record_forwarded_reads(seq)
@@ -164,14 +171,23 @@ module Rbymtnts
             scope_stack.fetch(-1).add_def(node.name, seq) if node.depth == 0
             resolve_scope(scope_stack, node.depth)&.add_read(node.name, seq)
           when Prism::LocalVariableReadNode
-            resolve_scope(scope_stack, node.depth)&.add_read(node.name, seq)
+            record_local_read(node, scope_stack, seq)
           when Prism::ForwardingSuperNode
             scope_stack.fetch(0).record_forwarded_reads(seq)
           when Prism::CallNode
             scope_stack.each { |scope| scope.add_bare_call(node.name, seq) } if bare_call?(node)
           when Prism::ItLocalVariableReadNode
             scope_stack.each { |scope| scope.add_bare_call(:it, seq) }
+            scope_stack.fetch(-1).add_implicit_read(:it, seq)
           end
+        end
+
+        def self.record_local_read(node, scope_stack, seq)
+          scope = resolve_scope(scope_stack, node.depth)
+          return unless scope
+
+          scope.add_read(node.name, seq)
+          scope.add_implicit_read(node.name, seq) if NUMBERED_PARAMETER.match?(node.name.to_s)
         end
 
         def self.bare_call?(node)
@@ -180,7 +196,7 @@ module Rbymtnts
 
         private_class_method :push_lexical_children, :lexical_children, :compute_exits,
           :child_scope_map, :forwarded_param_names, :forwarded_param_name,
-          :assign_scope, :record_usage, :bare_call?
+          :assign_scope, :record_usage, :record_local_read, :bare_call?
 
         def initialize(scope_map:, lex_enters:, lex_exits:)
           @scope_map = scope_map
@@ -213,10 +229,13 @@ module Rbymtnts
           return true if root_list.empty?
 
           base_scope_stack = @scope_map.fetch(root_list.fetch(0))
+          base_scope = base_scope_stack.fetch(-1)
+          return false unless implicit_reads_safe?(base_scope, start_seq, end_seq)
+
           if protect_all_writes
             all_writes_safe?(root_list, base_scope_stack, start_seq, end_seq)
           else
-            own_definitions_safe?(root_list, base_scope_stack.fetch(-1), start_seq, end_seq)
+            own_definitions_safe?(root_list, base_scope, start_seq, end_seq)
           end
         end
 
@@ -235,6 +254,10 @@ module Rbymtnts
         end
 
         private
+
+        def implicit_reads_safe?(scope, start_seq, end_seq)
+          scope.implicit_reads.each_value.all? { |reads| reads_outside?(reads, start_seq, end_seq) }
+        end
 
         def all_writes_safe?(root_list, base_scope_stack, start_seq, end_seq)
           stack = root_list.map { |node| [node, 0] } #: Array[[Prism::Node, Integer]]

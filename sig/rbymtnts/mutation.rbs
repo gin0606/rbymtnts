@@ -91,6 +91,8 @@ module Rbymtnts
     end
 
     module LexicalScope
+      NUMBERED_PARAMETER: Regexp
+
       type write_node = Prism::LocalVariableWriteNode
                       | Prism::LocalVariableOperatorWriteNode
                       | Prism::LocalVariableAndWriteNode
@@ -101,16 +103,19 @@ module Rbymtnts
         @defs: Hash[Symbol, Array[Integer]]
         @reads: Hash[Symbol, Array[Integer]]
         @bare_calls: Hash[Symbol, Array[Integer]]
+        @implicit_reads: Hash[Symbol, Array[Integer]]
         @forwarded_params: Array[Symbol]
 
         attr_reader defs: Hash[Symbol, Array[Integer]]
         attr_reader reads: Hash[Symbol, Array[Integer]]
         attr_reader bare_calls: Hash[Symbol, Array[Integer]]
+        attr_reader implicit_reads: Hash[Symbol, Array[Integer]]
 
         def initialize: (?Array[Symbol] forwarded_params) -> void
         def add_def: (Symbol name, Integer seq) -> void
         def add_read: (Symbol name, Integer seq) -> void
         def add_bare_call: (Symbol name, Integer seq) -> void
+        def add_implicit_read: (Symbol name, Integer seq) -> void
         def record_forwarded_reads: (Integer seq) -> void
       end
 
@@ -147,6 +152,7 @@ module Rbymtnts
           Array[Scope] scopes
         ) -> void
         private def self.record_usage: (Prism::Node node, Array[Scope] scope_stack, Integer seq) -> void
+        private def self.record_local_read: (Prism::LocalVariableReadNode node, Array[Scope] scope_stack, Integer seq) -> void
         private def self.bare_call?: (Prism::CallNode node) -> bool
 
         def initialize: (
@@ -169,6 +175,7 @@ module Rbymtnts
 
         private
 
+        def implicit_reads_safe?: (Scope scope, Integer start_seq, Integer end_seq) -> bool
         def all_writes_safe?: (
           Array[Prism::Node] root_list,
           Array[Scope] base_scope_stack,
@@ -600,7 +607,6 @@ module Rbymtnts
       include LexicalScope
 
       NAME: String
-      NUMBERED_PARAM_NAME: Regexp
 
       def name: () -> String
       def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
@@ -608,39 +614,32 @@ module Rbymtnts
       private
 
       def push_expr: (
-        Array[[Prism::Node, bool, bool, Symbol?]] stack,
+        Array[[Prism::Node, bool, bool]] stack,
         Prism::Node? node,
-        ?bool value_used,
-        implicit_params: Symbol?
+        ?bool value_used
       ) -> void
       def push_body: (
-        Array[[Prism::Node, bool, bool, Symbol?]] stack,
+        Array[[Prism::Node, bool, bool]] stack,
         Prism::Node? node,
         value_used: bool,
-        implicit_params: Symbol?,
         ?allow_removal: bool
       ) -> void
       def push_statements: (
-        Array[[Prism::Node, bool, bool, Symbol?]] stack,
+        Array[[Prism::Node, bool, bool]] stack,
         Prism::StatementsNode statements_node,
         value_used: bool,
-        allow_direct_removal: bool,
-        implicit_params: Symbol?
+        allow_direct_removal: bool
       ) -> void
       def push_loop: (
-        Array[[Prism::Node, bool, bool, Symbol?]] stack,
-        (Prism::WhileNode | Prism::UntilNode) node,
-        implicit_params: Symbol?
+        Array[[Prism::Node, bool, bool]] stack,
+        (Prism::WhileNode | Prism::UntilNode) node
       ) -> void
       def push_begin: (
-        Array[[Prism::Node, bool, bool, Symbol?]] stack,
+        Array[[Prism::Node, bool, bool]] stack,
         Prism::BeginNode node,
-        value_used: bool,
-        implicit_params: Symbol?
+        value_used: bool
       ) -> void
-      def implicit_param_kind: (Prism::Node? parameters) -> Symbol?
       def removable_statement?: (Prism::Node node) -> bool
-      def reads_implicit_param?: (Prism::Node root, Symbol? implicit_params) -> bool
       def outer_heredoc_line: (Prism::DefNode def_node) -> Integer?
       def collect_heredocs: (Prism::Node root) -> Array[[Integer, Integer?, Integer?]]
       def heredoc_safe?: (Prism::Location location, Array[[Integer, Integer?, Integer?]] heredocs, Integer? outer_line) -> bool
@@ -792,7 +791,6 @@ module Rbymtnts
       type list = [Array[Prism::Node], Integer?, Prism::Location?]
 
       NAME_START: Regexp
-      NUMBERED_PARAMETER: Regexp
       SEPARATOR_GAP: Regexp
       SPACES: Regexp
       HEREDOC_OPENER: Regexp
@@ -844,9 +842,6 @@ module Rbymtnts
       def separator_comma: (Prism::Location location, Integer from, Integer to) -> Integer?
       def heredoc_free?: (Prism::Node argument) -> bool
       def heredoc_opened_before?: (Prism::Location location, Integer offset) -> bool
-      def implicit_parameter_reads: (Prism::Node argument) -> Array[Symbol]
-      def implicit_reads_shared: (Array[Array[Symbol]] reads) -> Array[bool]
-      def scope_nodes: (Prism::Node root) -> Array[Prism::Node]
       def slice: (Prism::Location location, Integer start_offset, Integer end_offset) -> String
       def span: (Prism::Location location, Integer start_offset, Integer end_offset) -> Prism::Location
     end
@@ -954,14 +949,14 @@ module Rbymtnts
 
       private
 
-      def clause_removal: (Prism::Node context_node, Prism::WhenNode clause, Hash[Symbol, Integer] reads) -> [Prism::Location, String]?
-      def body_to_nil: (Prism::Node context_node, Prism::WhenNode clause, Hash[Symbol, Integer] reads) -> [Prism::Location, String]?
-      def condition_removals: (Prism::Node context_node, Prism::WhenNode clause, Hash[Symbol, Integer] reads) -> Array[[Prism::Location, String]]
+      def clause_removal: (Prism::Node context_node, Prism::WhenNode clause) -> [Prism::Location, String]?
+      def body_to_nil: (Prism::Node context_node, Prism::WhenNode clause) -> [Prism::Location, String]?
+      def condition_removals: (Prism::Node context_node, Prism::WhenNode clause) -> Array[[Prism::Location, String]]
       def last_condition_removal: (Prism::Location location, Prism::Location previous, Prism::Location item) -> [Prism::Location, String]?
       def nil_body?: (Prism::StatementsNode? statements) -> bool
       def undetectable?: (Prism::WhenNode clause) -> bool
       def literal?: (Prism::Node node) -> bool
-      def removable?: (Prism::Node node, Prism::Node context_node, Hash[Symbol, Integer] reads) -> bool
+      def removable?: (Prism::Node node, Prism::Node context_node) -> bool
     end
 
     class RescueBody
@@ -975,10 +970,11 @@ module Rbymtnts
       private
 
       def scope_roots: (Prism::Node node) -> Array[Prism::Node]
-      def clause_to_nil: (Prism::RescueNode clause, LexicalScope::Index index, Hash[Symbol, Integer] implicit_reads) -> [Prism::Location, String]?
-      def fallback_to_nil: (Prism::RescueModifierNode modifier, LexicalScope::Index index, Hash[Symbol, Integer] implicit_reads) -> [Prism::Location, String]?
+      def scope_nodes: (Prism::Node root) -> Array[Prism::Node]
+      def clause_to_nil: (Prism::RescueNode clause, LexicalScope::Index index) -> [Prism::Location, String]?
+      def fallback_to_nil: (Prism::RescueModifierNode modifier, LexicalScope::Index index) -> [Prism::Location, String]?
       def nil_only?: (Array[Prism::Node] statements) -> bool
-      def removable?: (Prism::Node node, LexicalScope::Index index, Hash[Symbol, Integer] implicit_reads) -> bool
+      def removable?: (Prism::Node node, LexicalScope::Index index) -> bool
     end
 
     class SymbolLiteral
@@ -1071,7 +1067,6 @@ module Rbymtnts
       type node_entry = [Prism::Node, Prism::Node, NodeContext]
 
       NAME: String
-      NUMBERED_PARAMETER: Regexp
 
       class NodeContext
         @source_bytes: String
@@ -1121,8 +1116,6 @@ module Rbymtnts
       ) -> [Prism::Location, String]?
       def heredoc_crossed?: (Prism::Location target_loc, Prism::Location kept_loc, Set[Integer] heredoc_lines) -> bool
       def line_in_range?: (Set[Integer] lines, Integer from_line, Integer to_line) -> bool
-      def scope_safe?: (Prism::Node removed, LexicalScope::Index index, protect_all_writes: bool) -> bool
-      def numbered_param_safe?: (Prism::Node removed, LexicalScope::Scope base_scope) -> bool
       def format_replacement: (Prism::Location target_loc, Prism::Node kept, NodeContext context) -> String?
       def valid_replacement?: (
         Prism::Location target_loc,
@@ -1223,14 +1216,12 @@ module Rbymtnts
       class CallContext
         @source_bytes: String
         @spine: Array[spine_step]
-        @enclosing_implicit_reads: Hash[Symbol, Integer]
         @heredoc_lines: Set[Integer]
         @following_op: Prism::Location?
         @base_offset: Integer
 
         attr_reader source_bytes: String
         attr_reader spine: Array[spine_step]
-        attr_reader enclosing_implicit_reads: Hash[Symbol, Integer]
         attr_reader heredoc_lines: Set[Integer]
         attr_reader following_op: Prism::Location?
         attr_reader base_offset: Integer
@@ -1238,7 +1229,6 @@ module Rbymtnts
         def initialize: (
           source_bytes: String,
           spine: Array[spine_step],
-          enclosing_implicit_reads: Hash[Symbol, Integer],
           heredoc_lines: Set[Integer],
           following_op: Prism::Location?,
           ?base_offset: Integer
@@ -1261,13 +1251,9 @@ module Rbymtnts
       def record_following_operator: (Hash[Prism::Node, Prism::Location] following_ops, Prism::CallNode call) -> void
       def push_context_children: (
         Array[[Prism::Node, Array[spine_step]]] stack,
-        Hash[Prism::Node, Hash[Symbol, Integer]] reads_map,
         Prism::Node node,
-        Array[spine_step] spine,
-        Hash[Symbol, Integer] implicit_reads
+        Array[spine_step] spine
       ) -> void
-      def block_or_lambda?: (Prism::Node node) -> bool
-      def tally_implicit_reads: (Prism::Node node) -> Hash[Symbol, Integer]
       def mutate_where_not: (Prism::CallNode node, CallContext context) -> Array[[Prism::Location, String]]
       def where_not_removal_target: (
         Prism::Location location,
@@ -1276,8 +1262,7 @@ module Rbymtnts
       ) -> [Prism::Location, String]
       def mutate_chain_removal: (Prism::CallNode node, CallContext context) -> Array[[Prism::Location, String]]
       def standalone_context: (Prism::CallNode node) -> CallContext?
-      def removable_call_arguments?: (Prism::CallNode call_node, Prism::ArgumentsNode arguments, CallContext context) -> bool
-      def implicit_params_safe?: (Prism::ArgumentsNode arguments, CallContext context) -> bool
+      def removable_call_arguments?: (Prism::CallNode call_node, Prism::ArgumentsNode arguments) -> bool
       def chain_removal_candidates: (
         Prism::Location loc,
         Prism::Location recv_loc,
@@ -1348,12 +1333,11 @@ module Rbymtnts
         Array[String] removable_keys,
         Hash[String, String]? key_replacements,
         bool replace_on
-      ) { (Array[[Prism::Location, String]], Prism::AssocNode, Array[bool], Integer) -> void } -> Array[[Prism::Location, String]]
+      ) { (Array[[Prism::Location, String]], Prism::AssocNode, Integer) -> void } -> Array[[Prism::Location, String]]
       def append_hash_removal: (
         Array[[Prism::Location, String]] mutations,
         Prism::HashNode hash_node,
         assoc_elements elements,
-        Array[bool] shared,
         Integer index,
         Prism::Node context_node
       ) -> void

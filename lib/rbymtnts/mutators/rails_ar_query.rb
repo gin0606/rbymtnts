@@ -12,12 +12,11 @@ module Rbymtnts
       REPLACEMENT_CANDIDATES = ["".b, " ".b].freeze
 
       class CallContext
-        attr_reader :source_bytes, :spine, :enclosing_implicit_reads, :heredoc_lines, :following_op, :base_offset
+        attr_reader :source_bytes, :spine, :heredoc_lines, :following_op, :base_offset
 
-        def initialize(source_bytes:, spine:, enclosing_implicit_reads:, heredoc_lines:, following_op:, base_offset: 0)
+        def initialize(source_bytes:, spine:, heredoc_lines:, following_op:, base_offset: 0)
           @source_bytes = source_bytes
           @spine = spine
-          @enclosing_implicit_reads = enclosing_implicit_reads
           @heredoc_lines = heredoc_lines
           @following_op = following_op
           @base_offset = base_offset
@@ -92,13 +91,11 @@ module Rbymtnts
         contexts = {} #: Hash[Prism::Node, CallContext]
         heredoc_lines = Set.new #: Set[Integer]
         source_bytes = program.location.source_lines.join.b
-        reads_map = {} #: Hash[Prism::Node, Hash[Symbol, Integer]]
         following_ops = {} #: Hash[Prism::Node, Prism::Location]
         stack = [[program, []]] #: Array[[Prism::Node, Array[spine_step]]]
 
         while (entry = stack.pop)
           current, spine = entry
-          implicit_reads = reads_map[current] || {} #: Hash[Symbol, Integer]
           heredoc_lines << current.location.start_line if heredoc_node?(current)
           if current.is_a?(Prism::CallNode)
             record_following_operator(following_ops, current)
@@ -106,13 +103,12 @@ module Rbymtnts
               contexts[current] = CallContext.new(
                 source_bytes: source_bytes,
                 spine: spine,
-                enclosing_implicit_reads: implicit_reads,
                 heredoc_lines: heredoc_lines,
                 following_op: following_ops[current]
               )
             end
           end
-          push_context_children(stack, reads_map, current, spine, implicit_reads)
+          push_context_children(stack, current, spine)
         end
 
         contexts
@@ -126,24 +122,14 @@ module Rbymtnts
         following_ops[receiver] = op_loc if op_loc.slice == receiver.call_operator_loc&.slice
       end
 
-      def push_context_children(stack, reads_map, node, spine, implicit_reads)
-        next_reads = block_or_lambda?(node) ? tally_implicit_reads(node) : implicit_reads
+      def push_context_children(stack, node, spine)
         children = node.compact_child_nodes
         count = children.size
         children.reverse_each.with_index do |child, rev_idx|
           idx = count - 1 - rev_idx
           step = [idx, count] #: spine_step
-          reads_map[child] = next_reads
           stack << [child, spine + [step]]
         end
-      end
-
-      def block_or_lambda?(node)
-        node.is_a?(Prism::BlockNode) || node.is_a?(Prism::LambdaNode)
-      end
-
-      def tally_implicit_reads(node)
-        node.compact_child_nodes.flat_map { |child| implicit_parameter_reads(child) }.tally
       end
 
       def mutate_where_not(node, context)
@@ -176,7 +162,7 @@ module Rbymtnts
         return [] unless receiver && op_loc && msg_loc # rbymtnts:disable conditional, logical -- Steep type narrowing (guaranteed by target_call?)
 
         arguments = node.arguments
-        return [] if arguments && !removable_call_arguments?(node, arguments, context)
+        return [] if arguments && !removable_call_arguments?(node, arguments)
 
         chain_removal_candidates(node.location, receiver.location, op_loc, msg_loc, context.following_op).each do |del_loc, rep_bytes|
           next if heredoc_crossed?(del_loc, context.heredoc_lines)
@@ -201,25 +187,14 @@ module Rbymtnts
         CallContext.new(
           source_bytes: node.slice.b,
           spine: [[0, 1], [0, 1]],
-          enclosing_implicit_reads: {},
           heredoc_lines: heredoc_lines,
           following_op: nil,
           base_offset: loc.start_offset
         )
       end
 
-      def removable_call_arguments?(call_node, arguments, context)
-        !contains_heredoc?(arguments) &&
-          lexical_safe_to_remove?(arguments, context_node: call_node) &&
-          implicit_params_safe?(arguments, context)
-      end
-
-      def implicit_params_safe?(arguments, context)
-        enclosing = context.enclosing_implicit_reads
-        implicit_parameter_reads(arguments).tally.all? do |param, count|
-          total = enclosing[param]
-          !total.nil? && total > count
-        end
+      def removable_call_arguments?(call_node, arguments)
+        !contains_heredoc?(arguments) && lexical_safe_to_remove?(arguments, context_node: call_node)
       end
 
       def chain_removal_candidates(loc, recv_loc, op_loc, msg_loc, following_op)
