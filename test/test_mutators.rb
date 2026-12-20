@@ -13580,6 +13580,58 @@ class TestMutators < Minitest::Test
     assert_empty generator.generate("lib/reuse_controller.rb", reuse_source)
   end
 
+  def test_characterize_scope_and_guard_invariants_for_lexical_unification
+    assert_empty Rbymtnts::Generator.for_mutators(%w[argument_swap]).generate("lib/splats.rb", "foo(**h1, **h2)\n")
+
+    comment_heredoc_query = <<~RUBY
+      def run(relation)
+        relation.limit(<<~"#".to_i)
+      # heredoc body
+      #
+      end
+    RUBY
+    assert_empty Rbymtnts::Generator.for_mutators(%w[rails_ar_query]).generate("lib/comment_heredoc_query.rb", comment_heredoc_query)
+
+    nil_fallback_prog = Prism.parse("x rescue nil\n", version: Rbymtnts::Generator::PRISM_VERSION).value
+    assert_equal [], Rbymtnts::Mutators::RescueBody.new.mutate(nil_fallback_prog)
+
+    outer_rescue_source = <<~RUBY
+      def run(items)
+        outer = 0
+        items.each do
+          work rescue outer = 1
+          outer
+        end
+      end
+    RUBY
+    assert_equal(
+      ["outer = 1"],
+      Rbymtnts::Generator.for_mutators(%w[rescue_body]).generate("lib/outer_rescue.rb", outer_rescue_source).map(&:original)
+    )
+
+    const_path_source = "items.map { foo(class (_1)::Sub; end, a) }\n"
+    assert_equal(
+      [", a"],
+      Rbymtnts::Generator.for_mutators(%w[argument_removal]).generate("lib/const_path.rb", const_path_source).map(&:original)
+    )
+
+    stmt_scope_source = <<~RUBY
+      def run(log, obj)
+        log.push(x = 1, def helper; tmp = 1; tmp; end)
+        log.push(def helper2; tmp = 1; tmp; end)
+        log.push(class << obj; inner = 1; inner; end)
+        x
+      end
+    RUBY
+    assert_equal(
+      [
+        "log.push(def helper2; tmp = 1; tmp; end)",
+        "log.push(class << obj; inner = 1; inner; end)"
+      ],
+      Rbymtnts::Generator.for_mutators(%w[statement_removal]).generate("lib/stmt_scope.rb", stmt_scope_source).map(&:original)
+    )
+  end
+
   private
 
   def regexp_results(code)
