@@ -168,6 +168,20 @@ class TestCommentDirectives < Minitest::Test
       xs.compact
       # rbymtnts:enable method_chain_removal
       xs.uniq
+      begin; a; rescue KeyError, IndexError; end # rbymtnts:disable rescue_exception_removal -- covered elsewhere
+      # rbymtnts:disable-next-line rescue_exception_removal
+      begin; a; rescue KeyError, IndexError; end
+      # rbymtnts:disable rescue_exception_removal
+      begin; a; rescue KeyError, IndexError; end
+      # rbymtnts:enable rescue_exception_removal
+      begin; a; rescue KeyError, IndexError; end
+      begin; a; rescue KeyError; b; end # rbymtnts:disable rescue_clause_removal -- covered elsewhere
+      # rbymtnts:disable-next-line rescue_clause_removal
+      begin; a; rescue KeyError; b; end
+      # rbymtnts:disable rescue_clause_removal
+      begin; a; rescue KeyError; b; end
+      # rbymtnts:enable rescue_clause_removal
+      begin; a; rescue KeyError; b; end
     RUBY
 
     directives = Rbymtnts::CommentDirectives.parse(source, file_path: "lib/alias.rb")
@@ -179,6 +193,8 @@ class TestCommentDirectives < Minitest::Test
     refute directives.disabled?(1, "block_body")
     refute directives.disabled?(1, "default_argument")
     refute directives.disabled?(1, "method_chain_removal")
+    refute directives.disabled?(1, "rescue_exception_removal")
+    refute directives.disabled?(1, "rescue_clause_removal")
     assert directives.disabled?(3, "alias_swap")
     assert directives.disabled?(5, "alias_swap")
     refute directives.disabled?(7, "alias_swap")
@@ -207,6 +223,16 @@ class TestCommentDirectives < Minitest::Test
     assert directives.disabled?(38, "method_chain_removal")
     assert directives.disabled?(40, "method_chain_removal")
     refute directives.disabled?(42, "method_chain_removal")
+    assert directives.disabled?(43, "rescue_exception_removal")
+    refute directives.disabled?(43, "rescue_clause_removal")
+    assert directives.disabled?(45, "rescue_exception_removal")
+    assert directives.disabled?(47, "rescue_exception_removal")
+    refute directives.disabled?(49, "rescue_exception_removal")
+    assert directives.disabled?(50, "rescue_clause_removal")
+    refute directives.disabled?(50, "rescue_exception_removal")
+    assert directives.disabled?(52, "rescue_clause_removal")
+    assert directives.disabled?(54, "rescue_clause_removal")
+    refute directives.disabled?(56, "rescue_clause_removal")
   end
 
   def test_directives_accept_numeric_and_string_literal_mutator_names

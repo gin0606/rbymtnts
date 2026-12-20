@@ -53,7 +53,9 @@ module Rbymtnts
       FindDetectSwap::NAME => FindDetectSwap,
       BlockBody::NAME => BlockBody,
       DefaultArgument::NAME => DefaultArgument,
-      MethodChainRemoval::NAME => MethodChainRemoval
+      MethodChainRemoval::NAME => MethodChainRemoval,
+      RescueExceptionRemoval::NAME => RescueExceptionRemoval,
+      RescueClauseRemoval::NAME => RescueClauseRemoval
     }.freeze
 
     REGISTRY = DEFAULT_REGISTRY.merge(OPTIONAL_REGISTRY).freeze

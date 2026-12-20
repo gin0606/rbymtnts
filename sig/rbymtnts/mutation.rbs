@@ -1065,6 +1065,92 @@ module Rbymtnts
       def removable?: (Prism::Node node, LexicalScope::Index index) -> bool
     end
 
+    module RescueRemoval
+      include LayoutKeeping
+
+      @heredocs: Array[[Integer, Integer]]?
+      @program_nodes: Set[Prism::Node]?
+
+      private
+
+      def record_program_heredocs: (Prism::ProgramNode program, Class node_class) -> void
+      def program_heredocs_for: (Prism::Node node) -> Array[[Integer, Integer]]?
+      def heredoc_closing_span: (Prism::Node node) -> [Integer, Integer]?
+      def crosses_heredoc?: (
+        Prism::Location del_loc,
+        Prism::Location owner_loc,
+        Array[[Integer, Integer]]? heredocs
+      ) -> bool
+    end
+
+    class RescueExceptionRemoval
+      include RescueRemoval
+
+      type node_sig = [Class, String]
+
+      NAME: String
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+
+      private
+
+      def select_valid_candidate: (
+        Prism::RescueNode node,
+        Integer idx,
+        String source_bytes,
+        Array[[Integer, Integer]]? heredocs
+      ) -> [Prism::Location, String]?
+      def removal_candidates: (Prism::RescueNode node, Integer idx) -> Array[[Prism::Location, String]]
+      def first_exception_candidates: (
+        Prism::RescueNode node,
+        Prism::Location item,
+        Prism::Location following
+      ) -> Array[[Prism::Location, String]]
+      def middle_exception_candidates: (
+        Prism::Location location,
+        Prism::Location item,
+        Prism::Location following
+      ) -> Array[[Prism::Location, String]]
+      def last_exception_candidates: (
+        Prism::Location location,
+        Prism::Location previous,
+        Prism::Location item
+      ) -> Array[[Prism::Location, String]]
+      def valid_exception_removal?: (
+        Prism::RescueNode node,
+        Integer removed_index,
+        Prism::Location del_loc,
+        String replacement,
+        String source_bytes
+      ) -> bool
+      def find_rescue_at: (Prism::Node root, Integer keyword_start_offset) -> Prism::RescueNode?
+      def node_signature: (Prism::Node? node) -> node_sig?
+      def statements_signature: (Prism::StatementsNode? statements) -> Array[node_sig?]?
+    end
+
+    class RescueClauseRemoval
+      include RescueRemoval
+
+      NAME: String
+      RERAISE_METHODS: Array[Symbol]
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+
+      private
+
+      def target_clauses: (Prism::BeginNode begin_node) -> Array[Prism::RescueNode]
+      def remove_clause: (
+        Prism::RescueNode clause,
+        LexicalScope::Index index,
+        Array[[Integer, Integer]]? heredocs
+      ) -> [Prism::Location, String]?
+      def bare_reraise?: (Prism::RescueNode clause) -> bool
+      def clause_contains_heredoc?: (Prism::RescueNode clause) -> bool
+      def clause_parts: (Prism::RescueNode clause) -> Array[Prism::Location]
+    end
+
     class SymbolLiteral
       include ClassDeclaration
 

@@ -5476,6 +5476,175 @@ class TestE2ECLI < Minitest::Test
     end
   end
 
+  def test_cli_optional_rescue_removal_mutators_list_json_scopes_directives_and_execution
+    Dir.mktmpdir do |dir|
+      write_file(dir, "lib/resilient.rb", <<~RUBY)
+        class Resilient
+          def self.fetch(kind)
+            case kind
+            when :zero then raise ZeroDivisionError
+            when :arg then raise ArgumentError
+            end
+            :ok
+          rescue ZeroDivisionError, ArgumentError
+            :fallback
+          end
+
+          def self.disabled_by_comment
+            raise ZeroDivisionError
+          rescue ZeroDivisionError, ArgumentError # rbymtnts:disable rescue_exception_removal, rescue_clause_removal -- intentional
+            :suppressed
+          end
+
+          def self.untested_swallow(flag)
+            raise ArgumentError if flag
+            :ok
+          rescue ArgumentError
+          end
+        end
+      RUBY
+
+      write_file(dir, "lib/boot.rb", <<~RUBY)
+        module Boot
+          :boot
+        rescue LoadError, NameError
+          :boot_fallback
+        end
+      RUBY
+
+      write_file(dir, "test/resilient_test.rb", <<~RUBY)
+        require "minitest/autorun"
+        require "resilient"
+        require "boot"
+
+        class ResilientTest < Minitest::Test
+          def test_fetch_catches_both_errors
+            assert_equal :ok, Resilient.fetch(:none)
+            assert_equal :fallback, Resilient.fetch(:zero)
+            assert_equal :fallback, Resilient.fetch(:arg)
+          end
+
+          def test_untested_swallow_never_raises
+            assert_equal :ok, Resilient.untested_swallow(false)
+          end
+        end
+      RUBY
+
+      test_cmd = "#{RbConfig.ruby} -Ilib:test test/resilient_test.rb"
+
+      # 1. Default config omits both optional mutators and does not count them as ignored
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        test_command: "#{test_cmd}"
+        disabled_mutators:
+          - method_body
+          - rescue_body
+          - case_branch
+          - conditional
+          - statement_removal
+      YAML
+      def_list_out, def_list_err, def_list_status = run_cli(["--list"], chdir: dir)
+      assert_equal 0, def_list_status.exitstatus, "stderr: #{def_list_err}"
+      assert_equal "", def_list_err
+      refute_includes def_list_out, "[rescue_exception_removal]"
+      refute_includes def_list_out, "[rescue_clause_removal]"
+      assert_includes def_list_out, "Total: 0 mutations (ignored: 12)"
+
+      # 2. Enabling both exposes them in --list / --format json with method_scope: nil for module body
+      #    and method_scope for methods, applies inline directives, and kills/survives on execution
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        test_command: "#{test_cmd}"
+        enabled_mutators:
+          - rescue_exception_removal
+          - rescue_clause_removal
+        disabled_mutators:
+          - method_body
+          - rescue_body
+          - case_branch
+          - conditional
+          - statement_removal
+      YAML
+
+      list_out, list_err, list_status = run_cli(["--list"], chdir: dir)
+      assert_equal 0, list_status.exitstatus, "stderr: #{list_err}"
+      assert_equal "", list_err
+      assert_includes list_out, "[rescue_exception_removal]"
+      assert_includes list_out, "[rescue_clause_removal]"
+      refute_includes list_out, "lib/resilient.rb:14"
+
+      json_list_out, json_list_err, json_list_status = run_cli(["--list", "--format", "json"], chdir: dir)
+      assert_equal 0, json_list_status.exitstatus, "stderr: #{json_list_err}"
+      json_list = JSON.parse(json_list_out)
+      assert_equal 7, json_list["total"]
+      assert_equal 15, json_list["ignored"]
+      assert_equal(
+        [
+          ["lib/boot.rb", nil, "rescue_clause_removal", 3],
+          ["lib/boot.rb", nil, "rescue_exception_removal", 3],
+          ["lib/boot.rb", nil, "rescue_exception_removal", 3],
+          ["lib/resilient.rb", "Resilient.fetch", "rescue_clause_removal", 8],
+          ["lib/resilient.rb", "Resilient.fetch", "rescue_exception_removal", 8],
+          ["lib/resilient.rb", "Resilient.fetch", "rescue_exception_removal", 8],
+          ["lib/resilient.rb", "Resilient.untested_swallow", "rescue_clause_removal", 21]
+        ],
+        json_list["mutations"].map { |m| [m["file_path"], m["method_scope"], m["mutator"], m["start_line"]] }
+      )
+
+      # Run against Resilient.fetch (3 killed) and Resilient.untested_swallow (1 survived), ignoring module-level boot rescue
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        test_command: "#{test_cmd}"
+        enabled_mutators:
+          - rescue_exception_removal
+          - rescue_clause_removal
+        disabled_mutators:
+          - method_body
+          - rescue_body
+          - case_branch
+          - conditional
+          - statement_removal
+        ignore:
+          - path: lib/boot.rb
+      YAML
+      json_run_out, json_run_err, json_run_status = run_cli(["--format", "json"], chdir: dir)
+      assert_equal 1, json_run_status.exitstatus, "stderr: #{json_run_err}\nstdout: #{json_run_out}"
+      json_run = JSON.parse(json_run_out)
+      assert_equal(
+        {"total" => 4, "killed" => 3, "survived" => 1, "timeout" => 0, "ignored" => 18, "score" => 75.0},
+        json_run["summary"]
+      )
+      assert_equal(
+        [
+          ["Resilient.fetch", "rescue_clause_removal", "killed"],
+          ["Resilient.fetch", "rescue_exception_removal", "killed"],
+          ["Resilient.fetch", "rescue_exception_removal", "killed"],
+          ["Resilient.untested_swallow", "rescue_clause_removal", "survived"]
+        ],
+        json_run["mutations"].map { |m| [m["method_scope"], m["mutator"], m["status"]] }
+      )
+
+      # 3. Ignoring Resilient.untested_swallow achieves 100% kill score and exit 0
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        test_command: "#{test_cmd}"
+        enabled_mutators:
+          - rescue_exception_removal
+          - rescue_clause_removal
+        disabled_mutators:
+          - method_body
+          - rescue_body
+          - case_branch
+          - conditional
+          - statement_removal
+        ignore:
+          - path: lib/boot.rb
+          - method: Resilient.untested_swallow
+            mutators:
+              - rescue_clause_removal
+      YAML
+      pass_out, pass_err, pass_status = run_cli([], chdir: dir)
+      assert_equal 0, pass_status.exitstatus, "stderr: #{pass_err}\nstdout: #{pass_out}"
+      assert_includes pass_out, "Summary: total=3 killed=3 survived=0 timeout=0 ignored=19 score=100.00%"
+    end
+  end
+
   private
 
   def run_cli(args, chdir:, env: {})

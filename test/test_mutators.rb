@@ -4009,7 +4009,7 @@ class TestMutators < Minitest::Test
 
   def test_visibility_removal_is_optional_and_selectable
     refute_includes Rbymtnts::Generator.default_mutators.map(&:name), "visibility_removal"
-    assert_equal %w[alias_swap cardinality_swap visibility_removal rails_persistence argument_removal argument_swap symbol_literal rails_association_dependent find_detect_swap block_body default_argument method_chain_removal], Rbymtnts::Mutators::OPTIONAL_NAMES
+    assert_equal %w[alias_swap cardinality_swap visibility_removal rails_persistence argument_removal argument_swap symbol_literal rails_association_dependent find_detect_swap block_body default_argument method_chain_removal rescue_exception_removal rescue_clause_removal], Rbymtnts::Mutators::OPTIONAL_NAMES
     assert_equal %w[visibility_removal], Rbymtnts::Mutators.build(%w[visibility_removal]).map(&:name)
 
     source = "class Account\n  private\n  def pin; end\nend\n"
@@ -15867,6 +15867,916 @@ class TestMutators < Minitest::Test
     standalone_crossed = Prism.parse("[<<~TXT, x.\n  body\nTXT\n  strip]\n", version: Rbymtnts::Generator::PRISM_VERSION)
       .value.statements.body.first.elements.last
     assert_equal [], Rbymtnts::Mutators::MethodChainRemoval.new.mutate(standalone_crossed)
+  end
+
+  def test_rescue_exception_removal_is_optional_and_removes_each_exception_including_splat_and_then
+    assert_includes Rbymtnts::Mutators::OPTIONAL_NAMES, "rescue_exception_removal"
+    refute_includes Rbymtnts::Generator.default_mutators.map(&:name), "rescue_exception_removal"
+    assert_equal "rescue_exception_removal", Rbymtnts::Mutators::RescueExceptionRemoval.new.name
+
+    source = <<~RUBY
+      module Loader
+        class Runner
+          def run(input)
+            case input
+            when :key then raise KeyError
+            when :idx then raise IndexError
+            when :arg then raise ArgumentError
+            when :io then raise IOError
+            when :type then raise TypeError
+            end
+          rescue KeyError, IndexError, ArgumentError => e
+            [:first, e.class]
+          rescue *EXTRA_ERRORS, TypeError then :second
+          end
+
+          boot
+        rescue LoadError, NameError
+          :boot_failed
+        end
+      end
+    RUBY
+
+    mutations = Rbymtnts::Generator.for_mutators(["rescue_exception_removal"]).generate("lib/loader.rb", source)
+    assert_equal(
+      [
+        ["Loader::Runner#run", "KeyError, ", ""],
+        ["Loader::Runner#run", "IndexError, ", ""],
+        ["Loader::Runner#run", ", ArgumentError", ""],
+        ["Loader::Runner#run", "*EXTRA_ERRORS, ", ""],
+        ["Loader::Runner#run", ", TypeError", ""],
+        [nil, "LoadError, ", ""],
+        [nil, ", NameError", ""]
+      ],
+      mutations.map { |m| [m.method_scope, m.original, m.replacement] }
+    )
+
+    # Verify runtime behavior: removing an exception lets only that exception escape
+    eval_source = <<~RUBY
+      extra = [IOError]
+      ->(kind) {
+        begin
+          case kind
+          when :key then raise KeyError
+          when :zero then raise ZeroDivisionError
+          when :arg then raise ArgumentError
+          when :io then raise IOError
+          when :type then raise TypeError
+          end
+        rescue KeyError, ZeroDivisionError, ArgumentError => e
+          [:first, e.class]
+        rescue *extra, TypeError then :second
+        end
+      }
+    RUBY
+    eval_muts = Rbymtnts::Generator.for_mutators(["rescue_exception_removal"]).generate("lib/eval.rb", eval_source)
+    assert_equal 5, eval_muts.size
+
+    run_all = lambda do |code|
+      fn = eval(code, binding, __FILE__, __LINE__) # standard:disable Security/Eval
+      %i[key zero arg io type].map do |k|
+        fn.call(k)
+      rescue => e
+        [:escaped, e.class]
+      end
+    end
+
+    baseline = [[:first, KeyError], [:first, ZeroDivisionError], [:first, ArgumentError], :second, :second]
+    assert_equal baseline, run_all.call(eval_source)
+    expected_escaped = [KeyError, ZeroDivisionError, ArgumentError, IOError, TypeError]
+    eval_muts.zip(expected_escaped).each_with_index do |(mutation, escaped_klass), idx|
+      expected = baseline.dup
+      expected[idx] = [:escaped, escaped_klass]
+      assert_equal expected, run_all.call(mutation.apply(eval_source)), mutation.original
+    end
+  end
+
+  def test_rescue_exception_removal_preserves_ast_across_multiline_parens_and_comments
+    multiline_head = <<~RUBY
+      def f
+        work
+      rescue KeyError,
+        IndexError => e
+        handle(e)
+      end
+    RUBY
+    muts = Rbymtnts::Generator.for_mutators(["rescue_exception_removal"]).generate("lib/m1.rb", multiline_head)
+    assert_equal(
+      [
+        replace_once(multiline_head, "rescue KeyError,", "rescue \\"),
+        replace_once(multiline_head, "rescue KeyError,\n  IndexError => e", "rescue KeyError => e")
+      ],
+      muts.map { |m| m.apply(multiline_head) }
+    )
+    muts.each do |mutation|
+      mutated = mutation.apply(multiline_head)
+      parsed = Prism.parse(mutated, version: Rbymtnts::Generator::PRISM_VERSION)
+      assert_predicate parsed, :success?, mutated
+      clause = parsed.value.statements.body.first.body.rescue_clause
+      assert_equal 1, clause.exceptions.size, mutated
+      assert_instance_of Prism::LocalVariableTargetNode, clause.reference, mutated
+      assert_equal :e, clause.reference.name
+      assert_equal 1, clause.statements.body.size, mutated
+      refute_instance_of Prism::MatchRequiredNode, clause.statements.body.first
+    end
+
+    # Comments, blank lines, multiline first expression, and already-continued rescue fall back to single-line join
+    fallback_cases = [
+      [
+        "begin\n  work\nrescue KeyError, # c1\n  IndexError => e\n  handle(e)\nend\n",
+        "begin\n  work\nrescue IndexError => e\n  handle(e)\nend\n"
+      ],
+      [
+        "begin\n  work\nrescue KeyError,\n  # c2\n  IndexError => e\n  handle(e)\nend\n",
+        "begin\n  work\nrescue IndexError => e\n  handle(e)\nend\n"
+      ],
+      [
+        "begin\n  work\nrescue KeyError,\n  # c2\n  IndexError\n  handle\nend\n",
+        "begin\n  work\nrescue IndexError\n  handle\nend\n"
+      ],
+      [
+        "begin\n  work\nrescue KeyError,\n\n  IndexError => e\n  handle(e)\nend\n",
+        "begin\n  work\nrescue IndexError => e\n  handle(e)\nend\n"
+      ],
+      [
+        "begin\n  work\nrescue (\n  KeyError\n),\n  IndexError => e\n  handle(e)\nend\n",
+        "begin\n  work\nrescue IndexError => e\n  handle(e)\nend\n"
+      ],
+      [
+        "begin\n  work\nrescue \\\n  KeyError,\n  IndexError => e\n  handle(e)\nend\n",
+        "begin\n  work\nrescue \\\n  IndexError => e\n  handle(e)\nend\n"
+      ],
+      [
+        "begin\n  work\nrescue KeyError, \\\n  IndexError => e\n  handle(e)\nend\n",
+        "begin\n  work\nrescue IndexError => e\n  handle(e)\nend\n"
+      ],
+      [
+        "begin\n  work\nrescue KeyError,\\\n  IndexError => e\n  handle(e)\nend\n",
+        "begin\n  work\nrescue IndexError => e\n  handle(e)\nend\n"
+      ]
+    ]
+    fallback_cases.each do |src, expected_first|
+      res = Rbymtnts::Generator.for_mutators(["rescue_exception_removal"]).generate("lib/fb.rb", src)
+      assert_equal 2, res.size, src
+      assert_equal expected_first, res.first.apply(src), src
+      parsed = Prism.parse(expected_first, version: Rbymtnts::Generator::PRISM_VERSION)
+      clause = parsed.value.statements.body.first.rescue_clause
+      assert_equal ["IndexError"], clause.exceptions.map(&:slice)
+      if src.include?("=> e")
+        assert_equal "e", clause.reference&.slice
+      else
+        assert_nil clause.reference
+      end
+    end
+
+    # Empty rescue body works without error when comparing nil statements
+    empty_body_src = "begin; work; rescue KeyError, IndexError; end\n"
+    assert_equal(
+      ["begin; work; rescue IndexError; end\n", "begin; work; rescue KeyError; end\n"],
+      Rbymtnts::Generator.for_mutators(["rescue_exception_removal"]).generate("lib/empty.rb", empty_body_src).map { |m| m.apply(empty_body_src) }
+    )
+
+    # Parenthesized adjacent exceptions and word-adjacent `then` do not fuse tokens
+    paren_cases = [
+      [
+        "begin; work; rescue(KeyError), IndexError; handle; end\n",
+        [
+          "begin; work; rescue IndexError; handle; end\n",
+          "begin; work; rescue(KeyError); handle; end\n"
+        ]
+      ],
+      [
+        "begin; work; rescue(KeyError),(IndexError); handle; end\n",
+        [
+          "begin; work; rescue (IndexError); handle; end\n",
+          "begin; work; rescue(KeyError); handle; end\n"
+        ]
+      ],
+      [
+        "begin; work; rescue(KeyError),\n  IndexError => e\n  handle(e)\nend\n",
+        [
+          "begin; work; rescue \\\n  IndexError => e\n  handle(e)\nend\n",
+          "begin; work; rescue(KeyError) => e\n  handle(e)\nend\n"
+        ]
+      ],
+      [
+        "begin; work; rescue(KeyError), # c\n  IndexError => e\n  handle(e)\nend\n",
+        [
+          "begin; work; rescue IndexError => e\n  handle(e)\nend\n",
+          "begin; work; rescue(KeyError) => e\n  handle(e)\nend\n"
+        ]
+      ],
+      [
+        "begin; work; rescue KeyError, (IndexError)then handle; end\n",
+        [
+          "begin; work; rescue (IndexError)then handle; end\n",
+          "begin; work; rescue KeyError then handle; end\n"
+        ]
+      ],
+      [
+        "begin\n  work\nrescue KeyError, (IndexError)then\n  handle\nend\n",
+        [
+          "begin\n  work\nrescue (IndexError)then\n  handle\nend\n",
+          "begin\n  work\nrescue KeyError then\n  handle\nend\n"
+        ]
+      ],
+      [
+        "begin; work; rescue error_class!, IndexError=>e; handle(e); end\n",
+        [
+          "begin; work; rescue IndexError=>e; handle(e); end\n",
+          "begin; work; rescue error_class! =>e; handle(e); end\n"
+        ]
+      ],
+      [
+        "begin; work; rescue error_class?, IndexError=>e; handle(e); end\n",
+        [
+          "begin; work; rescue IndexError=>e; handle(e); end\n",
+          "begin; work; rescue error_class? =>e; handle(e); end\n"
+        ]
+      ]
+    ]
+    paren_cases.each do |src, expected|
+      res = Rbymtnts::Generator.for_mutators(["rescue_exception_removal"]).generate("lib/paren.rb", src)
+      assert_equal expected, res.map { |m| m.apply(src) }, src
+    end
+
+    # Multiline 3-element middle removal and trailing removal without same-line trailing code keep lines and comments
+    multiline_three = <<~RUBY
+      begin
+        work
+      rescue KeyError, # c1
+        IndexError, # c2
+        ArgumentError # c3
+        handle
+      end
+    RUBY
+    three_muts = Rbymtnts::Generator.for_mutators(["rescue_exception_removal"]).generate("lib/m3.rb", multiline_three)
+    assert_equal(
+      [
+        "begin\n  work\nrescue IndexError, # c2\n  ArgumentError # c3\n  handle\nend\n",
+        "begin\n  work\nrescue KeyError, # c1\n  # c2\n  ArgumentError # c3\n  handle\nend\n",
+        "begin\n  work\nrescue KeyError, # c1\n  IndexError # c2\n   # c3\n  handle\nend\n"
+      ],
+      three_muts.map { |m| m.apply(multiline_three) }
+    )
+    assert_equal multiline_three.count("\n"), three_muts[1].apply(multiline_three).count("\n")
+    assert_equal multiline_three.count("\n"), three_muts[2].apply(multiline_three).count("\n")
+
+    # Multiline last element preserves internal line breaks when keeping layout
+    multiline_last_expr = <<~RUBY
+      begin
+        work
+      rescue KeyError, (
+          IndexError
+        )
+        handle
+      end
+    RUBY
+    last_expr_muts = Rbymtnts::Generator.for_mutators(["rescue_exception_removal"]).generate("lib/ml.rb", multiline_last_expr)
+    assert_equal 2, last_expr_muts.size
+    assert_equal multiline_last_expr.count("\n"), last_expr_muts.last.apply(multiline_last_expr).count("\n")
+  end
+
+  def test_rescue_exception_removal_exclusions_lexical_implicit_heredoc_and_standalone
+    excluded_only = [
+      "begin; work; rescue; handle; end\n",
+      "begin; work; rescue => e; handle(e); end\n",
+      "begin; work; rescue KeyError; handle; end\n",
+      "begin; work; rescue *ERRORS; handle; end\n",
+      "work rescue fallback\n",
+      "begin\n  work\nrescue KeyError,\n=begin\ndoc\n=end\n  IndexError\n  handle\nend\n",
+      "begin\n  work\nrescue KeyError,\n=begin\ndoc\n=end\n  IndexError => e\n  handle(e)\nend\n",
+      "begin\n  x = <<\"\"; rescue KeyError \\\n\n, IndexError\n  handle(x)\nend\n"
+    ]
+    excluded_only.each do |code|
+      assert_equal [], Rbymtnts::Generator.for_mutators(["rescue_exception_removal"]).generate("lib/ex.rb", code), code
+    end
+
+    # Heredoc crossed before comma in middle element excludes middle and trailing removals
+    hd_mid = "begin\n  x = <<\"\"; rescue KeyError, IndexError \\\n\n, ArgumentError\n  handle(x)\nend\n"
+    assert_equal ["KeyError, "], Rbymtnts::Generator.for_mutators(["rescue_exception_removal"]).generate("lib/em.rb", hd_mid).map(&:original)
+
+    # Lexical scope: first-time local definition referenced later is excluded; pre-defined or unused is allowed
+    lexical_source = <<~RUBY
+      def check(flag)
+        begin
+          work
+        rescue (err = KeyError), IndexError
+          use(err)
+        end
+
+        begin
+          work
+        rescue (unused = KeyError), IndexError
+          ok
+        end
+
+        pre = nil
+        begin
+          work
+        rescue (pre = KeyError), IndexError
+          use(pre)
+        end
+
+        begin
+          work
+        rescue (redef = KeyError), IndexError
+          redef = 1
+          use(redef)
+        end
+      end
+    RUBY
+    lex_muts = Rbymtnts::Generator.for_mutators(["rescue_exception_removal"]).generate("lib/lex.rb", lexical_source)
+    assert_lexical_invariants(lexical_source, lex_muts)
+    assert_equal(
+      [
+        [4, ", IndexError"],
+        [10, "(unused = KeyError), "],
+        [10, ", IndexError"],
+        [17, "(pre = KeyError), "],
+        [17, ", IndexError"],
+        [23, "(redef = KeyError), "],
+        [23, ", IndexError"]
+      ],
+      lex_muts.map { |m| [m.start_line, m.original] }
+    )
+
+    # Implicit block parameters (_1, it): sole read excluded, shared read allowed
+    implicit_source = <<~RUBY
+      def blocks(items)
+        items.each do
+          work
+        rescue _1, IndexError
+          handle
+        end
+        items.each do
+          use(_1)
+          work
+        rescue _1, IndexError
+          handle
+        end
+        items.each do
+          work
+        rescue it, IndexError
+          handle
+        end
+        items.each do
+          use(it)
+          work
+        rescue it, IndexError
+          handle
+        end
+      end
+    RUBY
+    imp_muts = Rbymtnts::Generator.for_mutators(["rescue_exception_removal"]).generate("lib/imp.rb", implicit_source)
+    assert_equal(
+      [
+        [4, ", IndexError"],
+        [10, "_1, "],
+        [10, ", IndexError"],
+        [15, ", IndexError"],
+        [21, "it, "],
+        [21, ", IndexError"]
+      ],
+      imp_muts.map { |m| [m.start_line, m.original] }
+    )
+
+    # Heredoc inside removed element (including empty heredoc) or crossed by deletion span (all 4 heredoc node types) is excluded;
+    # prior closed heredoc or non-heredoc string literal containing `<<` is allowed
+    heredoc_source = <<~RUBY
+      def hd(x)
+        begin
+          work
+        rescue lookup(<<~""), IndexError
+
+          handle
+        end
+
+        begin
+          msg = <<''; rescue KeyError, # c
+      # plain
+
+            IndexError => e
+
+          handle(msg, e)
+        end
+
+        begin
+          msg = <<""; rescue KeyError, # c
+      \#{x}
+
+            IndexError => e
+
+          handle(msg, e)
+        end
+
+        begin
+          msg = <<``; rescue KeyError, # c
+      # cmd
+
+            IndexError => e
+
+          handle(msg, e)
+        end
+
+        begin
+          msg = <<``; rescue KeyError, # c
+      \#{x}
+
+            IndexError => e
+
+          handle(msg, e)
+        end
+
+        begin
+          msg = <<~TXT
+            body
+          TXT
+        rescue KeyError, IndexError
+          handle(msg)
+        end
+
+        begin
+          s = "<<FAKE"; rescue KeyError,
+            IndexError => e
+          handle(s, e)
+        end
+
+        begin
+          work
+        rescue lookup("a"), IndexError
+          handle
+        end
+      end
+    RUBY
+    hd_muts = Rbymtnts::Generator.for_mutators(["rescue_exception_removal"]).generate("lib/hd.rb", heredoc_source)
+    assert_equal(
+      [
+        [4, ", IndexError"],
+        [49, "KeyError, "],
+        [49, ", IndexError"],
+        [54, "KeyError,"],
+        [54, ",\n      IndexError"],
+        [61, "lookup(\"a\"), "],
+        [61, ", IndexError"]
+      ],
+      hd_muts.map { |m| [m.start_line, m.original] }
+    )
+
+    # BOM + CRLF and EUC-JP encoding preservation
+    crlf = "\xEF\xBB\xBFbegin\r\n  work\r\nrescue KeyError,\r\n  IndexError\r\n  handle\r\nend\r\n".b
+    crlf_muts = Rbymtnts::Generator.for_mutators(["rescue_exception_removal"]).generate("lib/crlf.rb", crlf)
+    assert_equal 2, crlf_muts.size
+    assert crlf_muts.first.apply(crlf).start_with?("\xEF\xBB\xBFbegin\r\n".b)
+    assert_includes crlf_muts.last.apply(crlf), "rescue KeyError\r\n".b
+
+    euc = "# encoding: euc-jp\nbegin\n  work\nrescue KeyError, # 少\n  IndexError # 多\n  handle\nend\n".encode(Encoding::EUC_JP)
+    euc_muts = nil
+    assert_silent { euc_muts = Rbymtnts::Generator.for_mutators(["rescue_exception_removal"]).generate("lib/euc.rb", euc) }
+    assert_equal 2, euc_muts.size
+    assert_equal " # 少\n  ", euc_muts.last.replacement
+    assert_equal replace_once(euc.b, "rescue KeyError, # 少\n  IndexError".encode(Encoding::EUC_JP).b, "rescue KeyError # 少\n  ".encode(Encoding::EUC_JP).b), euc_muts.last.apply(euc.b)
+
+    # Standalone mutate(rescue_node) without visiting ProgramNode works on non-first/multiline rescues and guards outer heredoc
+    standalone_second = Prism.parse("begin; work; rescue StandardError; a; rescue KeyError,\n  IndexError; b; end\n", version: Rbymtnts::Generator::PRISM_VERSION)
+      .value.statements.body.first.rescue_clause.subsequent
+    assert_equal(
+      [["KeyError,", "\\"], [",\n  IndexError", ""]],
+      Rbymtnts::Mutators::RescueExceptionRemoval.new.mutate(standalone_second).map { |loc, rep| [loc.slice, rep] }
+    )
+    standalone_same_line_hd = Prism.parse("begin; x = <<~T; rescue KeyError, IndexError; handle(x); end\nbody\nT\n", version: Rbymtnts::Generator::PRISM_VERSION)
+      .value.statements.body.first.rescue_clause
+    assert_equal(
+      [["KeyError, ", ""], [", IndexError", ""]],
+      Rbymtnts::Mutators::RescueExceptionRemoval.new.mutate(standalone_same_line_hd).map { |loc, rep| [loc.slice, rep] }
+    )
+    standalone_crossed = Prism.parse("begin; x = <<''; rescue KeyError, # c\n# body\n\n  IndexError => e\n\n  handle\nend\n", version: Rbymtnts::Generator::PRISM_VERSION)
+      .value.statements.body.first.rescue_clause
+    # Reusing a mutator that previously visited another ProgramNode still falls back to standalone heredoc guard
+    reused_exc_mutator = Rbymtnts::Mutators::RescueExceptionRemoval.new
+    reused_exc_mutator.mutate(Prism.parse("begin; work; rescue KeyError, IndexError; end\n", version: Rbymtnts::Generator::PRISM_VERSION).value)
+    assert_equal [], reused_exc_mutator.mutate(standalone_crossed)
+  end
+
+  def test_rescue_clause_removal_is_optional_and_removes_explicit_and_implicit_begin_clauses
+    assert_includes Rbymtnts::Mutators::OPTIONAL_NAMES, "rescue_clause_removal"
+    refute_includes Rbymtnts::Generator.default_mutators.map(&:name), "rescue_clause_removal"
+    assert_equal "rescue_clause_removal", Rbymtnts::Mutators::RescueClauseRemoval.new.name
+
+    source = <<~RUBY
+      module Feed
+        class << self
+          setup
+        rescue NameError
+          retry
+        end
+
+        class Reader
+          def fetch(key)
+            begin
+              @data.fetch(key)
+            rescue KeyError => e
+              log(e)
+              :missing
+            rescue IndexError then :oor
+            else
+              :ok
+            ensure
+              cleanup
+            end
+          rescue StandardError
+          end
+
+          def each(items)
+            items.each do |item|
+              parse(item)
+            rescue ParseError
+              next :skip
+            end
+            handler = -> do
+              run
+            rescue RuntimeError
+              return nil
+            end
+            handler.call
+          end
+
+          def nested_sclass(obj)
+            class << obj
+              init
+            rescue LoadError
+              fallback
+            end
+          end
+
+          read_config
+        rescue Errno::ENOENT => e
+          log(e)
+        end
+
+        load_plugins
+      rescue LoadError => @last_error
+        warn(@last_error)
+      end
+    RUBY
+
+    mutations = Rbymtnts::Generator.for_mutators(["rescue_clause_removal"]).generate("lib/feed.rb", source)
+    assert_equal(
+      [
+        [52, nil],
+        [4, nil],
+        [47, nil],
+        [21, "Feed::Reader#fetch"],
+        [12, "Feed::Reader#fetch"],
+        [15, "Feed::Reader#fetch"],
+        [27, "Feed::Reader#each"],
+        [32, "Feed::Reader#each"],
+        [41, "Feed::Reader#nested_sclass"]
+      ],
+      mutations.map { |m| [m.start_line, m.method_scope] }
+    )
+    mutations.each do |mutation|
+      mutated = mutation.apply(source)
+      assert Prism.parse_success?(mutated, version: Rbymtnts::Generator::PRISM_VERSION), mutated
+      assert_equal source.count("\n"), mutated.count("\n"), "Line count changed at line #{mutation.start_line}"
+    end
+
+    # Removing first of two rescue clauses preserves the second rescue, else, and ensure
+    first_inner = mutations.find { |m| m.start_line == 12 }
+    assert_includes first_inner.apply(source), "        @data.fetch(key)\n      \n        \n        \n      rescue IndexError then :oor\n      else\n        :ok\n      ensure\n        cleanup\n"
+
+    # Removing an empty rescue clause is also included
+    empty_clause = mutations.find { |m| m.start_line == 21 }
+    assert_equal "rescue StandardError", empty_clause.original
+    assert_equal "", empty_clause.replacement
+  end
+
+  def test_rescue_clause_removal_runtime_behavior_and_bare_reraise_guard
+    source = <<~RUBY
+      ->(kind) {
+        begin
+          case kind
+          when :sub then raise KeyError
+          when :sup then raise IndexError
+          end
+          :ok
+        rescue KeyError
+          raise
+        rescue IndexError
+          :caught_index
+        end
+      }
+    RUBY
+    # KeyError < IndexError; `rescue KeyError; raise` is a non-equivalent guard before `rescue IndexError`
+    muts = Rbymtnts::Generator.for_mutators(["rescue_clause_removal"]).generate("lib/guard.rb", source)
+    assert_equal [8, 10], muts.map(&:start_line)
+
+    run_fn = lambda do |code|
+      fn = eval(code, binding, __FILE__, __LINE__) # standard:disable Security/Eval
+      %i[none sub sup].map do |k|
+        fn.call(k)
+      rescue => e
+        [:raised, e.class]
+      end
+    end
+
+    assert_equal [:ok, [:raised, KeyError], :caught_index], run_fn.call(source)
+    # Removing the guard causes KeyError to be caught by rescue IndexError!
+    assert_equal [:ok, :caught_index, :caught_index], run_fn.call(muts[0].apply(source))
+    # Removing rescue IndexError lets IndexError escape while KeyError still raises
+    assert_equal [:ok, [:raised, KeyError], [:raised, IndexError]], run_fn.call(muts[1].apply(source))
+
+    # Non-trailing bare `fail` guard is also kept; trailing raise/fail with args/receiver/block/extra stmt are kept
+    kept_cases = [
+      ["begin\n  work\nrescue KeyError\n  fail\nrescue IndexError\n  :fallback\nend\n", [3, 5]],
+      ["begin\n  work\nrescue KeyError => e\n  raise e\nend\n", [3]],
+      ["begin\n  work\nrescue KeyError\n  Kernel.raise\nend\n", [3]],
+      ["begin\n  work\nrescue KeyError\n  raise {}\nend\n", [3]],
+      ["begin\n  work\nrescue KeyError\n  log\n  raise\nend\n", [3]],
+      ["begin\n  work\nrescue KeyError\n  raise\n  log\nend\n", [3]],
+      ["begin\n  work\nrescue KeyError\n  fail \"boom\"\nend\n", [3]]
+    ]
+    kept_cases.each do |code, expected_lines|
+      res = Rbymtnts::Generator.for_mutators(["rescue_clause_removal"]).generate("lib/kept.rb", code)
+      assert_equal expected_lines, res.map(&:start_line), code
+    end
+  end
+
+  def test_rescue_clause_removal_excludes_all_five_exclusion_rules
+    # Rule 1 (RescueModifierNode), Rule 2 (empty begin body, single rescue + else), Rule 3 (trailing bare raise/fail)
+    excluded_cases = [
+      "work rescue fallback\n",
+      "def f = work rescue fallback\n",
+      "begin\nrescue KeyError\n  fallback\nend\n",
+      "begin; ; rescue KeyError; fallback; end\n",
+      "def f\nrescue KeyError\n  fallback\nend\n",
+      "begin\n  work\nrescue KeyError\n  fallback\nelse\n  :ok\nend\n",
+      "begin\n  work\nrescue KeyError\n  fallback\nelse\n  :ok\nensure\n  cleanup\nend\n",
+      "begin\n  work\nrescue KeyError\n  raise\nend\n",
+      "begin\n  work\nrescue KeyError\n  raise()\nend\n",
+      "begin\n  work\nrescue KeyError\n  fail\nend\n",
+      "begin\n  work\nrescue KeyError\n  fail()\nend\n",
+      "begin\n  work\nrescue KeyError => e\n  raise\nend\n"
+    ]
+    excluded_cases.each do |code|
+      assert_equal [], Rbymtnts::Generator.for_mutators(["rescue_clause_removal"]).generate("lib/ex.rb", code), code
+    end
+
+    # Direct mutator checks ensure single-rescue+else and rescue-less begin are excluded without relying on Generator syntax filtering
+    single_rescue_else = Prism.parse("begin; work; rescue KeyError; fallback; else; :ok; end\n", version: Rbymtnts::Generator::PRISM_VERSION)
+      .value.statements.body.first
+    assert_equal [], Rbymtnts::Mutators::RescueClauseRemoval.new.mutate(single_rescue_else)
+    ensure_only_begin = Prism.parse("begin; work; ensure; cleanup; end\n", version: Rbymtnts::Generator::PRISM_VERSION)
+      .value.statements.body.first
+    assert_equal [], Rbymtnts::Mutators::RescueClauseRemoval.new.mutate(ensure_only_begin)
+
+    # Multiple clauses where only the trailing one is bare raise/fail: first clause is kept, trailing excluded
+    multi_trailing_reraise = <<~RUBY
+      begin
+        work
+      rescue KeyError
+        :a
+      rescue IndexError
+        raise
+      end
+    RUBY
+    assert_equal [3], Rbymtnts::Generator.for_mutators(["rescue_clause_removal"]).generate("lib/tr.rb", multi_trailing_reraise).map(&:start_line)
+
+    # Rule 4: LexicalScope half-open interval for subsequent rescue, else, ensure, following statements, and implicit params
+    lexical_source = <<~RUBY
+      def scopes
+        begin
+          work
+        rescue KeyError => e1
+          log(e1)
+        ensure
+          report(e1)
+        end
+
+        begin
+          work
+        rescue (exc = KeyError)
+          log(exc)
+        rescue IndexError
+          use(exc)
+        end
+
+        begin
+          work
+        rescue KeyError
+          x = 1
+        rescue IndexError
+          :other
+        else
+          use(x)
+        end
+
+        begin
+          work
+        rescue KeyError => e2
+          log(e2)
+        end
+        report(e2)
+
+        pre = nil
+        begin
+          work
+        rescue KeyError => pre
+          log(pre)
+        ensure
+          report(pre)
+        end
+
+        begin
+          work
+        rescue KeyError => e3
+          log(e3)
+        rescue IndexError => e3
+          report(e3)
+        end
+      end
+    RUBY
+    lex_muts = Rbymtnts::Generator.for_mutators(["rescue_clause_removal"]).generate("lib/lex.rb", lexical_source)
+    assert_lexical_invariants(lexical_source, lex_muts)
+    assert_equal [14, 22, 38, 46, 48], lex_muts.map(&:start_line)
+
+    implicit_source = <<~RUBY
+      def implicit_blocks(items)
+        items.each do
+          work
+        rescue KeyError
+          use(_1)
+        end
+        items.each do
+          work(_1)
+        rescue KeyError
+          use(_1)
+        end
+        items.each do
+          work
+        rescue KeyError
+          use(it)
+        end
+        items.each do
+          work(it)
+        rescue KeyError
+          use(it)
+        end
+        items.each do
+          work
+        rescue KeyError
+          use(_1)
+        rescue IndexError
+          use(_1)
+        end
+        items.each do
+          work
+        rescue KeyError
+          other { _1 }
+        end
+      end
+    RUBY
+    imp_muts = Rbymtnts::Generator.for_mutators(["rescue_clause_removal"]).generate("lib/imp.rb", implicit_source)
+    assert_equal [9, 19, 24, 26, 31], imp_muts.map(&:start_line)
+
+    # Rule 5: Heredoc contained in clause (exceptions/reference/body), outer heredoc crossed by clause (all 4 heredoc node types),
+    # and =begin..=end in clause gap; non-heredoc `<<` strings and already-closed heredocs are allowed
+    heredoc_and_embdoc = <<~RUBY
+      def special(x)
+        begin
+          work
+        rescue KeyError
+          :safe_first
+        rescue IndexError
+          <<~TXT
+            fallback
+          TXT
+        end
+
+        begin
+          work
+        rescue lookup(<<~TXT)
+          key
+        TXT
+        end
+
+        begin
+          work
+        rescue KeyError => h[<<~TXT]
+          key
+        TXT
+        end
+
+        begin
+          msg = <<''; rescue KeyError
+      # plain
+
+            handle(msg)
+        end
+
+        begin
+          msg = <<""; rescue KeyError
+      \#{x}
+
+            handle(msg)
+        end
+
+        begin
+          msg = <<``; rescue KeyError
+      # cmd
+
+            handle(msg)
+        end
+
+        begin
+          msg = <<``; rescue KeyError
+      \#{x}
+
+            handle(msg)
+        end
+
+        begin
+          msg = <<~TXT
+            body
+          TXT
+        rescue KeyError
+          :after_closed_heredoc
+        end
+
+        begin
+          s = "<<FAKE"; rescue KeyError
+          handle(s)
+        end
+
+        <<~OUTER
+          \#{begin; work; rescue KeyError; :inside_interp; end}
+        OUTER
+
+        begin
+          work
+        rescue KeyError
+      =begin
+      embedded doc
+      =end
+          :in_embdoc
+        rescue IndexError
+          :after_embdoc
+        end
+      end
+    RUBY
+    spec_muts = Rbymtnts::Generator.for_mutators(["rescue_clause_removal"]).generate("lib/spec.rb", heredoc_and_embdoc)
+    assert_equal [4, 58, 63, 68, 78], spec_muts.map(&:start_line)
+
+    # Zero-indent rescue starting at the exact byte offset where the prior heredoc closing_loc ends
+    adjacent_heredoc = "begin\n  msg = <<~TXT\n    body\n  TXT\nrescue KeyError\n  handle(msg)\nend\n"
+    assert_equal [5], Rbymtnts::Generator.for_mutators(["rescue_clause_removal"]).generate("lib/adj.rb", adjacent_heredoc).map(&:start_line)
+
+    # Comments and non-UTF8 / BOM + CRLF preservation + standalone BeginNode call
+    commented = <<~RUBY
+      begin
+        work
+      rescue KeyError # keep c1
+        # keep c2
+        fallback # keep c3
+      rescue IndexError
+        other
+      end
+    RUBY
+    c_muts = Rbymtnts::Generator.for_mutators(["rescue_clause_removal"]).generate("lib/c.rb", commented)
+    assert_equal(
+      "begin\n  work\n # keep c1\n  # keep c2\n   # keep c3\nrescue IndexError\n  other\nend\n",
+      c_muts.first.apply(commented)
+    )
+
+    crlf = "\xEF\xBB\xBFbegin\r\n  work\r\nrescue KeyError\r\n  fallback\r\nend\r\n"
+    crlf_muts = Rbymtnts::Generator.for_mutators(["rescue_clause_removal"]).generate("lib/crlf.rb", crlf)
+    assert_equal 1, crlf_muts.size
+    assert_equal "\xEF\xBB\xBFbegin\r\n  work\r\n\r\n  \r\nend\r\n".b, crlf_muts.first.apply(crlf)
+
+    euc = "# encoding: euc-jp\nbegin\n  work\nrescue KeyError # 少\n  fallback\nend\n".encode(Encoding::EUC_JP)
+    euc_muts = nil
+    assert_silent { euc_muts = Rbymtnts::Generator.for_mutators(["rescue_clause_removal"]).generate("lib/euc.rb", euc) }
+    assert_equal 1, euc_muts.size
+    assert_equal " # 少\n  ", euc_muts.first.replacement
+    assert_equal replace_once(euc.b, "rescue KeyError # 少\n  fallback".encode(Encoding::EUC_JP).b, " # 少\n  ".encode(Encoding::EUC_JP).b), euc_muts.first.apply(euc.b)
+
+    standalone_begin = Prism.parse("begin\n  work\nrescue KeyError\n  fallback\nend\n", version: Rbymtnts::Generator::PRISM_VERSION)
+      .value.statements.body.first
+    assert_equal(
+      [["rescue KeyError\n  fallback", "\n  "]],
+      Rbymtnts::Mutators::RescueClauseRemoval.new.mutate(standalone_begin).map { |loc, rep| [loc.slice, rep] }
+    )
+    standalone_same_line_hd = Prism.parse("begin; x = <<~T; rescue KeyError; handle(x); end\nbody\nT\n", version: Rbymtnts::Generator::PRISM_VERSION)
+      .value.statements.body.first
+    assert_equal(
+      [["rescue KeyError; handle(x)", ""]],
+      Rbymtnts::Mutators::RescueClauseRemoval.new.mutate(standalone_same_line_hd).map { |loc, rep| [loc.slice, rep] }
+    )
+    standalone_crossed = Prism.parse("begin; x = <<''; rescue KeyError\n# body\n\n  handle(x)\nend\n", version: Rbymtnts::Generator::PRISM_VERSION)
+      .value.statements.body.first
+    reused_clause_mutator = Rbymtnts::Mutators::RescueClauseRemoval.new
+    reused_clause_mutator.mutate(Prism.parse("begin; work; rescue KeyError; fallback; end\n", version: Rbymtnts::Generator::PRISM_VERSION).value)
+    assert_equal [], reused_clause_mutator.mutate(standalone_crossed)
   end
 
   private
