@@ -3963,7 +3963,7 @@ class TestMutators < Minitest::Test
 
   def test_visibility_removal_is_optional_and_selectable
     refute_includes Rbymtnts::Generator.default_mutators.map(&:name), "visibility_removal"
-    assert_equal %w[alias_swap cardinality_swap visibility_removal rails_persistence argument_removal argument_swap symbol_literal rails_association_dependent rails_normalizes_removal logical_side_removal range_boundary rails_ar_order rails_ar_query rails_validation_option rails_callback_option], Rbymtnts::Mutators::OPTIONAL_NAMES
+    assert_equal %w[alias_swap cardinality_swap visibility_removal rails_persistence argument_removal argument_swap symbol_literal rails_association_dependent rails_normalizes_removal logical_side_removal range_boundary rails_ar_order rails_ar_query rails_validation_option rails_callback_option time_direction rails_http_status], Rbymtnts::Mutators::OPTIONAL_NAMES
     assert_equal %w[visibility_removal], Rbymtnts::Mutators.build(%w[visibility_removal]).map(&:name)
 
     source = "class Account\n  private\n  def pin; end\nend\n"
@@ -12909,6 +12909,671 @@ class TestMutators < Minitest::Test
       ],
       euc_mutations.map { |m| m.apply(euc_source.b) }
     )
+  end
+
+  def test_time_direction_and_rails_http_status_are_optional_and_selectable
+    default_names = Rbymtnts::Generator.default_mutators.map(&:name)
+    refute_includes default_names, "time_direction"
+    refute_includes default_names, "rails_http_status"
+    assert_equal(
+      %w[time_direction rails_http_status],
+      Rbymtnts::Mutators.build(%w[time_direction rails_http_status]).map(&:name)
+    )
+    direct_call = Prism.parse("head :no_content", version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first
+    assert_empty Rbymtnts::Mutators::RailsHttpStatus.new.mutate(direct_call)
+
+    source = <<~RUBY
+      class Api::TokensController < Api::BaseController
+        def create
+          expires_at = 3.days.from_now
+          render json: { expires_at: expires_at }, status: :created
+        end
+      end
+    RUBY
+
+    default_hit = Rbymtnts::Generator.new.generate("app/controllers/api/tokens_controller.rb", source).map(&:mutator)
+    refute_includes default_hit, "time_direction"
+    refute_includes default_hit, "rails_http_status"
+
+    selected = Rbymtnts::Generator.for_mutators(%w[time_direction rails_http_status])
+      .generate("app/controllers/api/tokens_controller.rb", source)
+    assert_equal(
+      [
+        ["time_direction", "from_now", "ago", "Api::TokensController#create"],
+        ["rails_http_status", ":created", ":ok", "Api::TokensController#create"]
+      ],
+      selected.map { |m| [m.mutator, m.original, m.replacement, m.method_scope] }
+    )
+  end
+
+  def test_time_direction_swaps_all_target_pairs_on_receiver_present_argumentless_calls
+    source = <<~RUBY
+      class ScheduleWindow
+        def ranges(anchor, maybe_time)
+          past = 3.days.ago
+          future = 3.days.from_now
+          day_start = anchor.beginning_of_day
+          day_end = anchor.end_of_day
+          week_start = anchor.beginning_of_week
+          week_end = anchor.end_of_week
+          month_start = anchor.beginning_of_month
+          month_end = anchor.end_of_month
+          year_start = anchor.beginning_of_year
+          year_end = anchor.end_of_year
+          safe_ago = maybe_time&.ago
+          safe_day = maybe_time&.beginning_of_day
+          explicit_parens = 5.hours.ago()
+          self_call = self.end_of_month
+          chained = 7.days.ago.beginning_of_day
+          multiline = 2.weeks
+            .from_now
+            &.end_of_year
+          [
+            past, future, day_start, day_end, week_start, week_end,
+            month_start, month_end, year_start, year_end,
+            safe_ago, safe_day, explicit_parens, self_call, chained, multiline
+          ]
+        end
+      end
+    RUBY
+
+    generator = Rbymtnts::Generator.for_mutators(%w[time_direction])
+    mutations = generator.generate("app/models/schedule_window.rb", source)
+
+    expected = [
+      [3, "ago", "from_now", "past = 3.days.from_now"],
+      [4, "from_now", "ago", "future = 3.days.ago"],
+      [5, "beginning_of_day", "end_of_day", "day_start = anchor.end_of_day"],
+      [6, "end_of_day", "beginning_of_day", "day_end = anchor.beginning_of_day"],
+      [7, "beginning_of_week", "end_of_week", "week_start = anchor.end_of_week"],
+      [8, "end_of_week", "beginning_of_week", "week_end = anchor.beginning_of_week"],
+      [9, "beginning_of_month", "end_of_month", "month_start = anchor.end_of_month"],
+      [10, "end_of_month", "beginning_of_month", "month_end = anchor.beginning_of_month"],
+      [11, "beginning_of_year", "end_of_year", "year_start = anchor.end_of_year"],
+      [12, "end_of_year", "beginning_of_year", "year_end = anchor.beginning_of_year"],
+      [13, "ago", "from_now", "safe_ago = maybe_time&.from_now"],
+      [14, "beginning_of_day", "end_of_day", "safe_day = maybe_time&.end_of_day"],
+      [15, "ago", "from_now", "explicit_parens = 5.hours.from_now()"],
+      [16, "end_of_month", "beginning_of_month", "self_call = self.beginning_of_month"],
+      [17, "beginning_of_day", "end_of_day", "chained = 7.days.ago.end_of_day"],
+      [17, "ago", "from_now", "chained = 7.days.from_now.beginning_of_day"],
+      [20, "end_of_year", "beginning_of_year", "&.beginning_of_year"],
+      [19, "from_now", "ago", ".ago"]
+    ]
+    assert_equal(
+      expected,
+      mutations.map { |m| [m.start_line, m.original, m.replacement, m.after_lines.first.strip] }
+    )
+    mutations.each do |m|
+      assert_equal "ScheduleWindow#ranges", m.method_scope
+      assert_predicate Prism.parse(m.apply(source), version: Rbymtnts::Generator::PRISM_VERSION), :success?
+    end
+
+    sjis_source = <<~RUBY.encode("Shift_JIS")
+      # encoding: shift_jis
+      class Expiry期限計算
+        def 基準時刻
+          3.days.ago # 過去日時
+        end
+      end
+    RUBY
+    sjis_mutations = []
+    assert_silent { sjis_mutations = generator.generate("lib/expiry.rb", sjis_source) }
+    assert_equal 1, sjis_mutations.size
+    assert_equal(
+      replace_once(sjis_source.b, "3.days.ago".encode("Shift_JIS").b, "3.days.from_now".encode("Shift_JIS").b),
+      sjis_mutations.first.apply(sjis_source.b)
+    )
+  end
+
+  def test_time_direction_skips_receiverless_calls_calls_with_arguments_or_blocks_setters_and_time_units
+    source = <<~RUBY
+      class ScheduleHelper
+        def build(anchor, *rest, &blk)
+          ago
+          ago()
+          from_now
+          beginning_of_day
+          end_of_week
+          beginning_of_month()
+          end_of_year()
+          shorthand = { ago:, from_now: }
+
+          3.days.ago(anchor)
+          3.days.from_now(anchor)
+          anchor.beginning_of_week(:sunday)
+          anchor.end_of_week(:monday)
+          anchor.beginning_of_day(zone: "UTC")
+          anchor.end_of_month(*rest)
+          anchor.beginning_of_year(&blk)
+          anchor.ago { :fallback }
+          anchor.from_now do
+            :fallback
+          end
+
+          anchor.ago = 1
+          anchor.beginning_of_day = anchor
+          unit_only = [3.days, 2.hours, 15.minutes, 30.seconds, 1.week, 2.months, 1.year]
+          sub_day = [anchor.beginning_of_hour, anchor.end_of_hour, anchor.beginning_of_minute]
+          [shorthand, unit_only, sub_day]
+        end
+
+        def forward_all(...)
+          target.ago(...)
+        end
+      end
+    RUBY
+
+    mutations = Rbymtnts::Generator.for_mutators(%w[time_direction]).generate("app/helpers/schedule_helper.rb", source)
+    assert_empty mutations
+  end
+
+  def test_rails_http_status_mutates_controller_and_controller_concern_response_status_symbols
+    controller_source = <<~RUBY
+      module Api
+        module V1
+          class OrdersController < Api::BaseController
+            def create
+              render json: @order, status: :created
+            end
+
+            def update
+              render :edit, layout: false, status: :unprocessable_content
+              render(:edit, { status: :unprocessable_entity })
+              render({ json: @order, **extra_render_opts, :status => :"accepted" })
+              render "orders/error", "status": :'forbidden'
+              self.render plain: "ok", status: (%s(ok))
+            end
+
+            def destroy
+              head :no_content
+              head(:created, location: order_url(@order))
+              head(:accepted, { "X-Request-Id" => request_id })
+              head status: :not_found
+              head({ status: :unauthorized })
+              head nil, status: :bad_request
+              head((:ok))
+              self.head :gone
+            end
+
+            def redirects
+              redirect_to orders_url, status: :see_other
+              redirect_to({ action: :index }, { status: :moved_permanently })
+              redirect_to action: :index, status: :found
+              self.redirect_to orders_url, status: :temporary_redirect
+              redirect_back fallback_location: root_url, status: :see_other
+              redirect_back_or_to root_url, status: :permanent_redirect
+              send_data csv_bytes, filename: "orders.csv", status: :ok
+              send_file export_path, disposition: "attachment", status: :accepted
+            end
+
+            def formatted
+              respond_to do |format|
+                format.json { render json: @order, status: :"\\x63reated" }
+                format.any { head :not_acceptable }
+              end
+            end
+
+            private
+
+            def reject_conflict
+              render json: { error: "conflict" }, status: :conflict
+            end
+
+            private def inline_forbidden
+              head :forbidden
+            end
+          end
+        end
+      end
+
+      class StandardOrdersController < ApplicationController
+        def show
+          render json: @order, status: :ok
+        end
+      end
+
+      class BaseOrdersController < ActionController::Base
+        def show
+          head :not_modified
+        end
+      end
+
+      class ApiOrdersController < ActionController::API
+        def show
+          head :service_unavailable
+        end
+      end
+
+      class TrailingEmptyController < ApplicationController
+      end
+    RUBY
+
+    generator = Rbymtnts::Generator.for_mutators(%w[rails_http_status])
+    mutations = generator.generate("app/controllers/api/v1/orders_controller.rb", controller_source)
+    assert_equal(
+      [
+        [5, ":created", ":ok", "Api::V1::OrdersController#create"],
+        [9, ":unprocessable_content", ":ok", "Api::V1::OrdersController#update"],
+        [10, ":unprocessable_entity", ":ok", "Api::V1::OrdersController#update"],
+        [11, ":\"accepted\"", ":\"ok\"", "Api::V1::OrdersController#update"],
+        [12, ":'forbidden'", ":'ok'", "Api::V1::OrdersController#update"],
+        [13, "%s(ok)", "%s(no_content)", "Api::V1::OrdersController#update"],
+        [17, ":no_content", ":ok", "Api::V1::OrdersController#destroy"],
+        [18, ":created", ":ok", "Api::V1::OrdersController#destroy"],
+        [19, ":accepted", ":ok", "Api::V1::OrdersController#destroy"],
+        [20, ":not_found", ":ok", "Api::V1::OrdersController#destroy"],
+        [21, ":unauthorized", ":ok", "Api::V1::OrdersController#destroy"],
+        [22, ":bad_request", ":ok", "Api::V1::OrdersController#destroy"],
+        [23, ":ok", ":no_content", "Api::V1::OrdersController#destroy"],
+        [24, ":gone", ":ok", "Api::V1::OrdersController#destroy"],
+        [28, ":see_other", ":found", "Api::V1::OrdersController#redirects"],
+        [29, ":moved_permanently", ":found", "Api::V1::OrdersController#redirects"],
+        [30, ":found", ":see_other", "Api::V1::OrdersController#redirects"],
+        [31, ":temporary_redirect", ":found", "Api::V1::OrdersController#redirects"],
+        [32, ":see_other", ":found", "Api::V1::OrdersController#redirects"],
+        [33, ":permanent_redirect", ":found", "Api::V1::OrdersController#redirects"],
+        [34, ":ok", ":no_content", "Api::V1::OrdersController#redirects"],
+        [35, ":accepted", ":ok", "Api::V1::OrdersController#redirects"],
+        [40, ":\"\\x63reated\"", ":\"ok\"", "Api::V1::OrdersController#formatted"],
+        [41, ":not_acceptable", ":ok", "Api::V1::OrdersController#formatted"],
+        [48, ":conflict", ":ok", "Api::V1::OrdersController#reject_conflict"],
+        [52, ":forbidden", ":ok", "Api::V1::OrdersController#inline_forbidden"],
+        [60, ":ok", ":no_content", "StandardOrdersController#show"],
+        [66, ":not_modified", ":ok", "BaseOrdersController#show"],
+        [72, ":service_unavailable", ":ok", "ApiOrdersController#show"]
+      ],
+      mutations.map { |m| [m.start_line, m.original, m.replacement, m.method_scope] }
+    )
+    mutations.each do |m|
+      assert_predicate Prism.parse(m.apply(controller_source), version: Rbymtnts::Generator::PRISM_VERSION), :success?
+    end
+
+    concern_source = <<~RUBY
+      module ApiErrorHandling
+        class_methods do
+          def before_concern_class_method
+            render status: :created
+          end
+        end
+
+        included do
+          def before_concern_included_method
+            head :forbidden
+          end
+        end
+
+        extend ActiveSupport::Concern
+
+        ConcernRow = Struct.new(:payload) do
+          def render_row
+            render json: payload, status: :created
+          end
+        end
+
+        included do
+          before_action :verify_header
+
+          IncludedAnon = Class.new do
+            def render_anon
+              render json: {}, status: :accepted
+            end
+          end
+
+          def halt_unauthorized
+            head :unauthorized
+          end
+        end
+
+        class_methods do
+          def inherited_endpoint
+            render status: :created
+            head :forbidden
+          end
+        end
+
+        def render_rate_limited
+          render json: { error: "rate_limited" }, status: :too_many_requests
+        end
+      end
+    RUBY
+
+    concern_mutations = generator.generate("app/controllers/concerns/api_error_handling.rb", concern_source)
+    assert_equal(
+      [
+        [32, ":unauthorized", ":ok", "ApiErrorHandling#halt_unauthorized"],
+        [44, ":too_many_requests", ":ok", "ApiErrorHandling#render_rate_limited"]
+      ],
+      concern_mutations.map { |m| [m.start_line, m.original, m.replacement, m.method_scope] }
+    )
+
+    configured_source = <<~RUBY
+      class CustomEndpoint < WebCore::BaseEndpoint
+        def call
+          render json: {}, status: :created
+        end
+      end
+    RUBY
+    assert_empty generator.generate("app/endpoints/custom_endpoint.rb", configured_source)
+
+    configured_generator = Rbymtnts::Generator.for_mutators(
+      %w[rails_http_status],
+      rails_controller_superclasses: %w[WebCore::BaseEndpoint]
+    )
+    configured_mutations = configured_generator.generate("app/endpoints/custom_endpoint.rb", configured_source)
+    assert_equal [[":created", ":ok", "CustomEndpoint#call"]],
+      configured_mutations.map { |m| [m.original, m.replacement, m.method_scope] }
+
+    euc_source = <<~RUBY.encode("EUC-JP")
+      # encoding: euc-jp
+      class Posts投稿Controller < Api::BaseController
+        def 作成
+          render json: { 結果: "成功" }, status: :created # 作成済み
+        end
+      end
+    RUBY
+    euc_mutations = []
+    assert_silent { euc_mutations = generator.generate("app/controllers/api/euc_controller.rb", euc_source) }
+    assert_equal 1, euc_mutations.size
+    assert_equal(
+      replace_once(euc_source.b, "status: :created".encode("EUC-JP").b, "status: :ok".encode("EUC-JP").b),
+      euc_mutations.first.apply(euc_source.b)
+    )
+  end
+
+  def test_rails_http_status_replaces_every_valid_rack_and_rails_status_symbol_with_a_valid_symbol
+    expected_replacements = {
+      "continue" => "ok",
+      "switching_protocols" => "ok",
+      "processing" => "ok",
+      "early_hints" => "ok",
+      "ok" => "no_content",
+      "created" => "ok",
+      "accepted" => "ok",
+      "non_authoritative_information" => "ok",
+      "no_content" => "ok",
+      "reset_content" => "ok",
+      "partial_content" => "ok",
+      "multi_status" => "ok",
+      "already_reported" => "ok",
+      "im_used" => "ok",
+      "multiple_choices" => "found",
+      "moved_permanently" => "found",
+      "found" => "see_other",
+      "see_other" => "found",
+      "not_modified" => "ok",
+      "use_proxy" => "found",
+      "temporary_redirect" => "found",
+      "permanent_redirect" => "found",
+      "bad_request" => "ok",
+      "unauthorized" => "ok",
+      "payment_required" => "ok",
+      "forbidden" => "ok",
+      "not_found" => "ok",
+      "method_not_allowed" => "ok",
+      "not_acceptable" => "ok",
+      "proxy_authentication_required" => "ok",
+      "request_timeout" => "ok",
+      "conflict" => "ok",
+      "gone" => "ok",
+      "length_required" => "ok",
+      "precondition_failed" => "ok",
+      "content_too_large" => "ok",
+      "payload_too_large" => "ok",
+      "request_entity_too_large" => "ok",
+      "uri_too_long" => "ok",
+      "request_uri_too_long" => "ok",
+      "unsupported_media_type" => "ok",
+      "range_not_satisfiable" => "ok",
+      "requested_range_not_satisfiable" => "ok",
+      "expectation_failed" => "ok",
+      "misdirected_request" => "ok",
+      "unprocessable_content" => "ok",
+      "unprocessable_entity" => "ok",
+      "locked" => "ok",
+      "failed_dependency" => "ok",
+      "too_early" => "ok",
+      "upgrade_required" => "ok",
+      "precondition_required" => "ok",
+      "too_many_requests" => "ok",
+      "request_header_fields_too_large" => "ok",
+      "unavailable_for_legal_reasons" => "ok",
+      "internal_server_error" => "ok",
+      "not_implemented" => "ok",
+      "bad_gateway" => "ok",
+      "service_unavailable" => "ok",
+      "gateway_timeout" => "ok",
+      "http_version_not_supported" => "ok",
+      "variant_also_negotiates" => "ok",
+      "insufficient_storage" => "ok",
+      "loop_detected" => "ok",
+      "bandwidth_limit_exceeded" => "ok",
+      "not_extended" => "ok",
+      "network_authentication_required" => "ok"
+    }
+
+    lines = expected_replacements.keys.map { |sym| "    head :#{sym}" }.join("\n")
+    source = <<~RUBY
+      class StatusMatrixController < ApplicationController
+        def check_all
+      #{lines}
+        end
+      end
+    RUBY
+
+    mutations = Rbymtnts::Generator.for_mutators(%w[rails_http_status])
+      .generate("app/controllers/status_matrix_controller.rb", source)
+    assert_equal(
+      expected_replacements.map { |orig, rep| [":#{orig}", ":#{rep}"] },
+      mutations.map { |m| [m.original, m.replacement] }
+    )
+  end
+
+  def test_rails_http_status_skips_non_controllers_model_concerns_non_method_scopes_integers_and_invalid_symbols
+    generator = Rbymtnts::Generator.for_mutators(%w[rails_http_status])
+
+    non_controller_source = <<~RUBY
+      def top_level_action
+        head :no_content
+        render json: {}, status: :created
+      end
+
+      class Order < ApplicationRecord
+        def publish
+          render json: {}, status: :created
+          head :no_content
+        end
+      end
+
+      class OrderPresenter
+        def render_view
+          render json: {}, status: :created
+          redirect_to "/orders", status: :see_other
+        end
+      end
+
+      class FlowController < BaseController
+        def call
+          render json: {}, status: :created
+          head :accepted
+        end
+      end
+
+      class MetalController < ActionController::Metal
+        def index
+          head :ok
+        end
+      end
+    RUBY
+    assert_empty generator.generate("lib/flow_controller.rb", non_controller_source)
+    assert_empty generator.generate("app/services/flow_controller.rb", non_controller_source)
+    assert_empty generator.generate("app/controllers/metal_controller.rb", <<~RUBY)
+      class MetalController < ActionController::Metal
+        def index
+          head :ok
+        end
+      end
+    RUBY
+
+    concern_source = <<~RUBY
+      module Publishable
+        extend ActiveSupport::Concern
+
+        def respond_published
+          render json: {}, status: :created
+          head :no_content
+        end
+      end
+    RUBY
+    assert_empty generator.generate("app/models/concerns/publishable.rb", concern_source)
+    assert_empty generator.generate("lib/concerns/publishable.rb", concern_source)
+
+    plain_controller_module = <<~RUBY
+      module PlainControllerHelpers
+        def respond_created
+          render json: {}, status: :created
+          head :no_content
+        end
+      end
+    RUBY
+    assert_empty generator.generate("app/controllers/concerns/plain_controller_helpers.rb", plain_controller_module)
+
+    inside_controller_exclusions = <<~RUBY
+      class EmptyOrdersController < ApplicationController
+      end
+
+      class Api::OrdersController < Api::BaseController
+        def empty_action
+        end
+
+        render status: :created
+        head :no_content
+
+        def self.class_level_helper
+          render json: {}, status: :created
+          head :no_content
+        end
+
+        class << self
+          def singleton_helper
+            render json: {}, status: :created
+            head :forbidden
+          end
+        end
+
+        class NestedPresenter
+          def to_response
+            render json: {}, status: :created
+            head :accepted
+          end
+        end
+
+        module NestedPlainModule
+          def helper_response
+            render json: {}, status: :created
+            head :accepted
+          end
+        end
+
+        RowPresenter = Struct.new(:order) do
+          def to_response
+            render json: order, status: :created
+          end
+        end
+
+        PayloadValue = Data.define(:body) do
+          def to_response
+            render json: body, status: :accepted
+          end
+        end
+
+        InlineClass = Class.new do
+          def to_response
+            head :forbidden
+          end
+        end
+
+        InlineModule = Module.new do
+          def to_response
+            head :no_content
+          end
+        end
+
+        DEFINER_LAMBDA = -> do
+          def lambda_defined_helper
+            render json: {}, status: :created
+            head :accepted
+          end
+        end
+
+        def create(status_var)
+          status = :created
+          render
+          render :show
+          render json: @order, status: 201
+          render json: @order, status: "created"
+          render json: @order, status: status_var
+          render(json: @order, status:)
+          render json: @order, "status" => :created
+          render json: @order, layout: :created
+          render json: @order, status: :custom_non_http_symbol
+          render json: @order, status: :"custom_non_http_symbol"
+          render json: @order, status: (:created; :custom_non_http_symbol)
+
+          head
+          head()
+          head ()
+          head 204
+          head 204, location: orders_url
+          head 204, status: :created
+          head :custom_non_http_symbol
+          head :"custom_non_http_symbol"
+          head (:created; :custom_non_http_symbol)
+          head(:ok, :extra_arg)
+          head(:ok, :extra_arg, status: :created)
+          head(:ok, { a: 1 }, { b: 2 })
+
+          redirect_to orders_url, status: 303
+          redirect_to orders_url, status: :unknown_redirect_code
+          view_context.render partial: "order", status: :created
+          CustomRenderer.render(:order, status: :ok)
+          @order.head(:no_content)
+          Order.create!(status: :created)
+          @order.update!(status: :accepted)
+          render_to_string :show, status: :created
+
+          anon = Class.new do
+            def inner_render
+              render json: {}, status: :created
+            end
+          end
+          class << Object.new
+            render json: {}, status: :created
+          end
+          [status, anon]
+        end
+
+        def head_positional_wins_over_keyword
+          head :ok, status: :created
+        end
+      end
+    RUBY
+
+    mutations = generator.generate("app/controllers/api/orders_controller.rb", inside_controller_exclusions)
+    assert_equal(
+      [["Api::OrdersController#head_positional_wins_over_keyword", ":ok", ":no_content"]],
+      mutations.map { |m| [m.method_scope, m.original, m.replacement] }
+    )
+
+    reuse_source = <<~RUBY
+      class ReuseController < BaseController
+        def index
+          head :no_content
+        end
+      end
+    RUBY
+    assert_equal 1, generator.generate("app/controllers/reuse_controller.rb", reuse_source).size
+    assert_empty generator.generate("lib/reuse_controller.rb", reuse_source)
   end
 
   private

@@ -615,7 +615,7 @@ class TestConfig < Minitest::Test
 
   def test_loads_disabled_mutators_and_ignore_rules_and_matches_and_conditions
     expected_default_mutators = %w[boolean conditional case_branch rescue_body logical comparison arithmetic method_body method_call safe_navigation numeric_literal numeric_boundary string_literal string_interpolation heredoc regexp array_element_removal hash_element_removal collection_empty superclass_removal mixin_removal declaration_removal attr_accessor statement_removal rails_validation_removal rails_callback_removal rails_scope_removal]
-    expected_optional_mutators = %w[alias_swap cardinality_swap visibility_removal rails_persistence argument_removal argument_swap symbol_literal rails_association_dependent rails_normalizes_removal logical_side_removal range_boundary rails_ar_order rails_ar_query rails_validation_option rails_callback_option]
+    expected_optional_mutators = %w[alias_swap cardinality_swap visibility_removal rails_persistence argument_removal argument_swap symbol_literal rails_association_dependent rails_normalizes_removal logical_side_removal range_boundary rails_ar_order rails_ar_query rails_validation_option rails_callback_option time_direction rails_http_status]
     expected_known_mutators = expected_default_mutators + expected_optional_mutators
     assert_equal expected_default_mutators, Rbymtnts::Mutators::DEFAULT_NAMES
     assert_equal expected_optional_mutators, Rbymtnts::Mutators::OPTIONAL_NAMES
@@ -1270,6 +1270,8 @@ class TestConfig < Minitest::Test
       File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
         test_command: ruby -e true
         enabled_mutators:
+          - rails_http_status
+          - time_direction
           - rails_callback_option
           - rails_validation_option
           - rails_ar_query
@@ -2437,6 +2439,52 @@ class TestConfig < Minitest::Test
       end
 
       %w[rails_validation_option rails_callback_option].each do |mutator_name|
+        File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+          test_command: ruby -e true
+          enabled_mutators:
+            - #{mutator_name}
+          disabled_mutators:
+            - #{mutator_name}
+        YAML
+        err = assert_raises(Rbymtnts::ConfigError) { Rbymtnts::Config.load(root: dir) }
+        assert_match(/cannot be in both enabled_mutators and disabled_mutators: #{mutator_name}/, err.message)
+      end
+    end
+  end
+
+  def test_time_direction_and_rails_http_status_optional_mutators_config_enable_disable_ignore_and_conflict
+    Dir.mktmpdir do |dir|
+      default_config = Rbymtnts::Config.load(root: dir, list: true)
+      refute_includes default_config.generator_mutators, "time_direction"
+      refute_includes default_config.generator_mutators, "rails_http_status"
+
+      File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+        test_command: ruby -e true
+        enabled_mutators:
+          - rails_http_status
+          - time_direction
+        ignore:
+          - path: app/legacy/**/*.rb
+            mutators:
+              - time_direction
+              - rails_http_status
+          - method: Api::TokensController#revoke
+            mutators:
+              - rails_http_status
+      YAML
+      enabled_config = Rbymtnts::Config.load(root: dir)
+      assert_equal(
+        Rbymtnts::Mutators::DEFAULT_NAMES + %w[time_direction rails_http_status],
+        enabled_config.generator_mutators
+      )
+      %w[time_direction rails_http_status].each do |mutator_name|
+        assert enabled_config.ignored?(build_mutation(file_path: "app/legacy/tokens_controller.rb", mutator: mutator_name, method_scope: nil))
+        refute enabled_config.ignored?(build_mutation(file_path: "app/controllers/tokens_controller.rb", mutator: mutator_name, method_scope: nil))
+      end
+      assert enabled_config.ignored?(build_mutation(file_path: "app/controllers/api/tokens_controller.rb", mutator: "rails_http_status", method_scope: "Api::TokensController#revoke"))
+      refute enabled_config.ignored?(build_mutation(file_path: "app/controllers/api/tokens_controller.rb", mutator: "rails_http_status", method_scope: "Api::TokensController#create"))
+
+      %w[time_direction rails_http_status].each do |mutator_name|
         File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
           test_command: ruby -e true
           enabled_mutators:

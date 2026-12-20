@@ -1376,6 +1376,53 @@ module Rbymtnts
 
       def mutate_callback_call: (Prism::CallNode call) -> Array[[Prism::Location, String]]
     end
+
+    class TimeDirection
+      NAME: String
+      REPLACEMENTS: Hash[Symbol, String]
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+    end
+
+    class RailsHttpStatus
+      include RailsContext
+
+      NAME: String
+      STATUS_KEY: String
+      HEAD_CALL: Symbol
+      STATUS_OPTION_CALLS: Array[Symbol]
+      OK_STATUS: String
+      NO_CONTENT_STATUS: String
+      FOUND_STATUS: String
+      SEE_OTHER_STATUS: String
+      OK_TARGET_STATUSES: Array[String]
+      FOUND_TARGET_STATUSES: Array[String]
+      STATUS_REPLACEMENTS: Hash[String, String]
+
+      @target_calls: Set[Prism::Node]?
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+
+      private
+
+      def record_target_calls: (Prism::ProgramNode program) -> Set[Prism::Node]
+      def controller_method_bodies: (Prism::ProgramNode program) -> Array[Prism::Node]
+      def extract_scope_bodies: (Prism::Node node) -> Array[Prism::Node]
+      def included_blocks: (Prism::ModuleNode module_node) -> Set[Prism::Node]
+      def scope_method_bodies: (Prism::Node? root_body, ?Set[Prism::Node]? included_blocks) -> Array[Prism::Node]
+      def nested_scope_boundary?: (Prism::Node node, Set[Prism::Node]? included_blocks) -> bool
+      def collect_response_calls: (Prism::Node method_body, Set[Prism::Node] targets) -> void
+      def target_response_call?: (Prism::CallNode call) -> bool
+      def mutate_response_call: (Prism::CallNode call) -> Array[[Prism::Location, String]]
+      def mutate_head_arguments: (Array[Prism::Node] args) -> Array[[Prism::Location, String]]
+      def mutate_head_single_argument: (Prism::Node? first) -> Array[[Prism::Location, String]]
+      def mutate_head_pair_arguments: (Prism::Node? first, Prism::Node? second) -> Array[[Prism::Location, String]]
+      def mutate_status_hash: (Prism::Node? node) -> Array[[Prism::Location, String]]
+      def mutate_status_symbol: (Prism::SymbolNode symbol_node) -> Array[[Prism::Location, String]]
+      def unwrap_parentheses: (Prism::Node? node) -> Prism::Node?
+    end
   end
 
   class Generator

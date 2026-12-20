@@ -47,7 +47,9 @@ module Rbymtnts
       RailsArOrder::NAME => RailsArOrder,
       RailsArQuery::NAME => RailsArQuery,
       RailsValidationOption::NAME => RailsValidationOption,
-      RailsCallbackOption::NAME => RailsCallbackOption
+      RailsCallbackOption::NAME => RailsCallbackOption,
+      TimeDirection::NAME => TimeDirection,
+      RailsHttpStatus::NAME => RailsHttpStatus
     }.freeze
 
     REGISTRY = DEFAULT_REGISTRY.merge(OPTIONAL_REGISTRY).freeze

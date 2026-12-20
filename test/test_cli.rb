@@ -2282,6 +2282,218 @@ class TestCLI < Minitest::Test
     end
   end
 
+  def test_enabled_mutators_lists_and_runs_time_direction_and_rails_http_status
+    Dir.mktmpdir do |dir|
+      write_file(dir, "support/standin.rb", <<~RUBY)
+        require "date"
+
+        class Integer
+          def days
+            Duration.new(self * 86_400)
+          end
+        end
+
+        class Duration
+          ANCHOR = Time.utc(2026, 6, 15, 12, 0, 0)
+
+          def initialize(seconds)
+            @seconds = seconds
+          end
+
+          def ago
+            ANCHOR - @seconds
+          end
+
+          def from_now
+            ANCHOR + @seconds
+          end
+        end
+
+        class Time
+          def beginning_of_day
+            Time.utc(year, month, day, 0, 0, 0)
+          end
+
+          def end_of_day
+            Time.utc(year, month, day, 23, 59, 59)
+          end
+        end
+
+        module ActiveSupport
+          module Concern
+          end
+        end
+
+        module Api
+          class BaseController
+            attr_reader :response
+
+            def render(**opts)
+              @response = [:render, opts[:status] || :ok]
+            end
+
+            def head(status, **opts)
+              @response = [:head, status, opts]
+            end
+
+            def redirect_to(url, status: :found)
+              @response = [:redirect, url, status]
+            end
+          end
+        end
+      RUBY
+
+      write_file(dir, "app/services/token_window.rb", <<~RUBY)
+        require_relative "../../support/standin"
+
+        class TokenWindow
+          def cutoff
+            3.days.ago.beginning_of_day
+          end
+
+          def legacy_expiry
+            1.days.from_now # rbymtnts:disable time_direction -- legacy window
+          end
+        end
+      RUBY
+
+      write_file(dir, "app/controllers/concerns/error_responses.rb", <<~RUBY)
+        require_relative "../../../support/standin"
+
+        module ErrorResponses
+          extend ActiveSupport::Concern
+
+          def render_denied
+            render json: { error: "denied" }, status: :forbidden
+          end
+        end
+      RUBY
+
+      write_file(dir, "app/controllers/api/tokens_controller.rb", <<~RUBY)
+        require_relative "../../../support/standin"
+        require_relative "../concerns/error_responses"
+
+        class Api::TokensController < Api::BaseController
+          include ErrorResponses
+
+          def create(valid:)
+            return render json: { error: "invalid" }, status: :unprocessable_content unless valid
+
+            render json: { token: "t1" }, status: :created
+          end
+
+          def destroy
+            head :no_content
+          end
+
+          def archive
+            redirect_to "/tokens", status: :see_other
+          end
+
+          def ping
+            head :ok # rbymtnts:disable rails_http_status -- health check
+          end
+        end
+      RUBY
+
+      write_file(dir, "check_tokens.rb", <<~RUBY)
+        require_relative "app/services/token_window"
+        require_relative "app/controllers/api/tokens_controller"
+
+        window = TokenWindow.new
+        abort unless window.cutoff == Time.utc(2026, 6, 12, 0, 0, 0)
+
+        ctrl = Api::TokensController.new
+        ctrl.create(valid: true)
+        abort unless ctrl.response == [:render, :created]
+
+        ctrl.create(valid: false)
+        abort unless ctrl.response == [:render, :unprocessable_content]
+
+        ctrl.destroy
+        abort unless ctrl.response == [:head, :no_content, {}]
+
+        ctrl.archive
+        abort unless ctrl.response == [:redirect, "/tokens", :see_other]
+
+        ctrl.render_denied
+        abort unless ctrl.response == [:render, :forbidden]
+      RUBY
+
+      default_out = StringIO.new
+      default_err = StringIO.new
+      assert_equal 0, Rbymtnts::CLI.run(["--list"], stdout: default_out, stderr: default_err, root: dir)
+      refute_includes default_out.string, "[time_direction]"
+      refute_includes default_out.string, "[rails_http_status]"
+
+      disabled_defaults = Rbymtnts::Mutators::DEFAULT_NAMES.map { |name| "  - #{name}\n" }.join
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        test_command: #{RbConfig.ruby} --disable-gems check_tokens.rb
+        paths:
+          - app/**/*.rb
+        enabled_mutators:
+          - time_direction
+          - rails_http_status
+        disabled_mutators:
+        #{disabled_defaults.chomp}
+      YAML
+
+      list_out = StringIO.new
+      list_err = StringIO.new
+      assert_equal 0, Rbymtnts::CLI.run(["--list", "--format", "json", "--show-ignored"], stdout: list_out, stderr: list_err, root: dir)
+      assert_equal "", list_err.string
+      parsed_list = JSON.parse(list_out.string)
+      assert_equal 7, parsed_list["total"]
+      assert_equal(
+        [
+          ["inline_directive", "rails_http_status", ":ok", ":no_content"],
+          ["inline_directive", "time_direction", "from_now", "ago"]
+        ],
+        parsed_list.fetch("ignored_mutations")
+          .select { |m| m["ignore_source"] == "inline_directive" }
+          .map { |m| [m["ignore_source"], m["mutator"], m["original"], m["replacement"]] }
+      )
+      assert_equal(
+        [
+          ["app/controllers/api/tokens_controller.rb", "rails_http_status", ":unprocessable_content", ":ok"],
+          ["app/controllers/api/tokens_controller.rb", "rails_http_status", ":created", ":ok"],
+          ["app/controllers/api/tokens_controller.rb", "rails_http_status", ":no_content", ":ok"],
+          ["app/controllers/api/tokens_controller.rb", "rails_http_status", ":see_other", ":found"],
+          ["app/controllers/concerns/error_responses.rb", "rails_http_status", ":forbidden", ":ok"],
+          ["app/services/token_window.rb", "time_direction", "beginning_of_day", "end_of_day"],
+          ["app/services/token_window.rb", "time_direction", "ago", "from_now"]
+        ],
+        parsed_list.fetch("mutations").map { |m| [m["file_path"], m["mutator"], m["original"], m["replacement"]] }
+      )
+
+      run_out = StringIO.new
+      run_err = StringIO.new
+      assert_equal 0, Rbymtnts::CLI.run(["--format", "json"], stdout: run_out, stderr: run_err, root: dir), run_err.string
+      summary = JSON.parse(run_out.string).fetch("summary")
+      assert_equal 7, summary["total"]
+      assert_equal 7, summary["killed"]
+      assert_equal 0, summary["survived"]
+      assert_equal 100.0, summary["score"]
+
+      write_file(dir, "check_tokens.rb", <<~RUBY)
+        require_relative "app/services/token_window"
+        require_relative "app/controllers/api/tokens_controller"
+
+        window = TokenWindow.new
+        abort unless window.cutoff.is_a?(Time)
+
+        ctrl = Api::TokensController.new
+        ctrl.create(valid: true)
+        abort unless [:ok, :created].include?(ctrl.response[1])
+      RUBY
+      surv_out = StringIO.new
+      surv_err = StringIO.new
+      assert_equal 1, Rbymtnts::CLI.run([], stdout: surv_out, stderr: surv_err, root: dir)
+      assert_includes surv_out.string, "SURVIVED [time_direction] app/services/token_window.rb:5"
+      assert_includes surv_out.string, "SURVIVED [rails_http_status] app/controllers/api/tokens_controller.rb:10"
+    end
+  end
+
   private
 
   def at_jsonl_write(method, action, &block)
