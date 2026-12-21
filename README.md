@@ -134,6 +134,7 @@ Positional `[PATH ...]` arguments accept files (optionally with `:LINE` or `:STA
 | `0` | All active mutations were detected (`0` survived; both `killed` and `timeout` count as detected), no active mutations were generated, or `--list` / `--version` / `--help` succeeded. |
 | `1` | One or more mutations survived. |
 | `2` | Execution error (invalid CLI arguments or configuration, missing `test_command`, invalid comment directive, baseline test failure or timeout, or Git error). |
+| `141` | Standard output pipe closed early by a downstream consumer (`128 + SIGPIPE`); exits without printing an `Error:` message to `stderr`. |
 
 On `SIGINT` or `SIGTERM` during a run, `rbymtnts` terminates active worker process groups, cleans up temporary workspaces, and exits with `128 + signal_number` (e.g. `130` for `SIGINT`, `143` for `SIGTERM`). With `--output-jsonl`, cancellation ends when the summary write begins (see [Streaming JSONL Output](#streaming-jsonl-output)).
 

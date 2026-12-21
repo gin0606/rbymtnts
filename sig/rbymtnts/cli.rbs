@@ -3,6 +3,10 @@ module Rbymtnts
     EXIT_OK: Integer
     EXIT_UNRESOLVED: Integer
     EXIT_ERROR: Integer
+    EXIT_BROKEN_PIPE: Integer
+
+    class BrokenPipeError < StandardError
+    end
 
     interface _Input
       def read: () -> String?
@@ -65,6 +69,7 @@ module Rbymtnts
     private
 
     def execute: (Config config) -> Integer
+    def write_stdout: (String content) -> void
     def emit_unmatched_ids_warning: (Integer unmatched_count) -> void
     def emit_timeout_warning: (Integer timeout_count) -> void
     def build_reporter: (String format) -> _Reporter

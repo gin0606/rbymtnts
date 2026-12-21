@@ -5705,22 +5705,20 @@ class TestE2ECLI < Minitest::Test
     end
   end
 
-  # SUSPECTED_BUG: real exe/rbymtnts with a closed stdout pipe currently exits 2
-  # with "Error: Broken pipe" on large --list output, and exits 0 on small
-  # buffered output (--version / --help). Expected behavior is exit 141 with
-  # empty stderr in both cases.
-  def test_suspected_bug_closed_stdout_pipe_e2e_behavior
+  def test_closed_stdout_pipe_exits_141_with_empty_stderr
     Dir.mktmpdir do |dir|
       body = (1..250).map { |i| "  def m#{i}; true; end" }.join("\n")
       write_file(dir, "lib/many.rb", "class Many\n#{body}\nend\n")
 
       list_err, list_status = run_cli_with_closed_stdout(["--list", "lib/many.rb"], chdir: dir)
-      assert_equal 2, list_status.exitstatus
-      assert_includes list_err, "Error:"
+      assert_equal 141, list_status.exitstatus
+      assert_equal "", list_err
 
-      version_err, version_status = run_cli_with_closed_stdout(["--version"], chdir: dir)
-      assert_equal 0, version_status.exitstatus
-      assert_equal "", version_err
+      [["--version"], ["--help"]].each do |argv|
+        err, status = run_cli_with_closed_stdout(argv, chdir: dir)
+        assert_equal 141, status.exitstatus
+        assert_equal "", err
+      end
     end
   end
 

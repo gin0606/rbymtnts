@@ -7,6 +7,11 @@ module Rbymtnts
     EXIT_OK = 0
     EXIT_UNRESOLVED = 1
     EXIT_ERROR = 2
+    EXIT_BROKEN_PIPE = 128 + (Signal.list["PIPE"] || 13)
+
+    class BrokenPipeError < StandardError
+    end
+    private_constant :BrokenPipeError
 
     class Options
       attr_reader :config_path, :test_command, :jobs, :timeout, :format, :include_output, :show_ignored, :output_jsonl,
@@ -44,7 +49,7 @@ module Rbymtnts
     def run(argv)
       parsed = parse_options(argv)
       if parsed.early_output
-        @stdout.write(parsed.early_output)
+        write_stdout(parsed.early_output)
         return EXIT_OK
       end
 
@@ -68,6 +73,8 @@ module Rbymtnts
       execute(config)
     rescue InterruptedError => e
       e.exit_status
+    rescue BrokenPipeError
+      EXIT_BROKEN_PIPE
     rescue => e
       @stderr.puts("Error: #{e.message}")
       EXIT_ERROR
@@ -83,7 +90,7 @@ module Rbymtnts
       if config.list?
         list_result = runner.list
         emit_unmatched_ids_warning(list_result.unmatched_id_count)
-        @stdout.write(
+        write_stdout(
           reporter.format_list(
             list_result.mutations,
             ignored_count: list_result.ignored_count,
@@ -94,9 +101,20 @@ module Rbymtnts
       end
 
       run_result = runner.run { |unmatched_count| emit_unmatched_ids_warning(unmatched_count) }
-      @stdout.write(reporter.format(run_result))
+      write_stdout(reporter.format(run_result))
       emit_timeout_warning(run_result.summary.timeout)
       run_result.passed? ? EXIT_OK : EXIT_UNRESOLVED
+    end
+
+    def write_stdout(content)
+      stdout = @stdout
+      stdout.write(content)
+      case stdout
+      when IO
+        stdout.flush
+      end
+    rescue Errno::EPIPE
+      raise BrokenPipeError
     end
 
     def emit_unmatched_ids_warning(unmatched_count)

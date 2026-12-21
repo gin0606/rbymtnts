@@ -2481,11 +2481,7 @@ class TestCLI < Minitest::Test
     end
   end
 
-  # SUSPECTED_BUG: stdout EPIPE currently falls into CLI#run's generic rescue
-  # (exit 2 with "Error:" on stderr) or silently exits 0 when buffered (< 8KB)
-  # without flushing. Expected behavior is exit 141 (128 + SIGPIPE) with no
-  # "Error:" output or timeout warning on stderr.
-  def test_suspected_bug_stdout_epipe_returns_error_or_unflushed_ok
+  def test_stdout_epipe_returns_141_without_error_or_timeout_warning
     Dir.mktmpdir do |dir|
       write_file(dir, "lib/flag.rb", "def flag\n  true\nend\n")
       write_file(dir, "lib/looper.rb", <<~RUBY)
@@ -2507,13 +2503,14 @@ class TestCLI < Minitest::Test
       RUBY
       looper_cmd = "#{RbConfig.ruby} --disable-gems test_looper.rb"
       always_pass_cmd = "#{RbConfig.ruby} --disable-gems -e 'exit 0'"
+      expected_epipe_exit = 128 + (Signal.list["PIPE"] || 13)
 
       [["--help"], ["--version"]].each do |argv|
         with_broken_pipe(sync: true) do |broken_out|
           err = StringIO.new
           code = Rbymtnts::CLI.run(argv, stdout: broken_out, stderr: err, root: dir)
-          assert_equal 2, code
-          assert_includes err.string, "Error:"
+          assert_equal expected_epipe_exit, code
+          assert_equal "", err.string
         end
       end
 
@@ -2521,8 +2518,8 @@ class TestCLI < Minitest::Test
         with_broken_pipe(sync: true) do |broken_out|
           err = StringIO.new
           code = Rbymtnts::CLI.run(argv, stdout: broken_out, stderr: err, root: dir)
-          assert_equal 2, code
-          assert_includes err.string, "Error:"
+          assert_equal expected_epipe_exit, code
+          assert_equal "", err.string
         end
       end
 
@@ -2533,8 +2530,8 @@ class TestCLI < Minitest::Test
         with_broken_pipe(sync: true) do |broken_out|
           err = StringIO.new
           code = Rbymtnts::CLI.run(argv, stdout: broken_out, stderr: err, root: dir)
-          assert_equal 2, code
-          assert_includes err.string, "Error:"
+          assert_equal expected_epipe_exit, code
+          refute_includes err.string, "Error:"
         end
       end
 
@@ -2545,18 +2542,40 @@ class TestCLI < Minitest::Test
         with_broken_pipe(sync: true) do |broken_out|
           err = StringIO.new
           code = Rbymtnts::CLI.run(argv, stdout: broken_out, stderr: err, root: dir)
-          assert_equal 2, code
-          assert_includes err.string, "Error:"
+          assert_equal expected_epipe_exit, code
+          refute_includes err.string, "Error:"
           refute_includes err.string, "Warning:"
         end
       end
 
-      with_broken_pipe(sync: false) do |buffered_out|
-        err = StringIO.new
-        code = Rbymtnts::CLI.run(["--version"], stdout: buffered_out, stderr: err, root: dir)
-        assert_equal 0, code
-        assert_equal "", err.string
+      # Small (< 8KB) writes to a buffered IO.pipe (sync = false) only surface EPIPE on flush.
+      [["--version"], ["--list", "lib/flag.rb"]].each do |argv|
+        with_broken_pipe(sync: false) do |buffered_out|
+          err = StringIO.new
+          code = Rbymtnts::CLI.run(argv, stdout: buffered_out, stderr: err, root: dir)
+          assert_equal expected_epipe_exit, code
+          assert_equal "", err.string
+        end
       end
+
+      # Non-IO _Output objects do not need #flush.
+      written = +""
+      minimal_out = Object.new
+      minimal_out.define_singleton_method(:write) do |chunk|
+        written << chunk.to_s
+        chunk.to_s.bytesize
+      end
+      minimal_out.define_singleton_method(:puts) { |*| nil }
+      minimal_err = StringIO.new
+      assert_equal 0, Rbymtnts::CLI.run(["--version"], stdout: minimal_out, stderr: minimal_err, root: dir)
+      assert_equal "rbymtnts #{Rbymtnts::VERSION}\n", written
+      assert_equal "", minimal_err.string
+
+      closed_out = StringIO.new
+      closed_out.close
+      closed_err = StringIO.new
+      assert_equal 2, Rbymtnts::CLI.run(["--version"], stdout: closed_out, stderr: closed_err, root: dir)
+      assert_includes closed_err.string, "Error:"
     end
   end
 
