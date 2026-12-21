@@ -9701,6 +9701,53 @@ class TestMutators < Minitest::Test
     assert_equal [[direct_call.message_loc, "each"]], Rbymtnts::Mutators::MethodCall.new.mutate(direct_call)
   end
 
+  # SUSPECTED_BUG: Receiverless unparenthesized calls swapped to the name of an in-scope local variable
+  # currently emit bare replacement names instead of prefixing `self.`, turning them into local reads
+  # or binary/index expressions (`count = count`, `count - 1`, `count * a`, `count[1]`, `count & blk`)
+  # on re-parse. Expected behavior: prefix `self.` when a same-named local is already defined in scope.
+  def test_call_name_swap_characterizes_shadowing_by_in_scope_local_variables
+    source = <<~RUBY
+      def run(count, each, collect, detect, a, blk)
+        size
+        { size: }
+        fetch(size:)
+        size -1
+        size *a
+        size [1]
+        size &blk
+        map
+        find
+      end
+    RUBY
+
+    cardinality_muts = Rbymtnts::Generator.for_mutators(["cardinality_swap"]).generate("lib/shadow.rb", source)
+      .select { |m| m.replacement.include?("count") }
+    assert_equal [
+      replace_once(source, "  size\n", "  count\n"),
+      replace_once(source, "{ size: }", "{ size: count }"),
+      replace_once(source, "fetch(size:)", "fetch(size: count)"),
+      replace_once(source, "size -1", "count -1"),
+      replace_once(source, "size *a", "count *a"),
+      replace_once(source, "size [1]", "count [1]"),
+      replace_once(source, "size &blk", "count &blk")
+    ], cardinality_muts.map { |m| m.apply(source) }
+
+    bare_body = Prism.parse(cardinality_muts[0].apply(source), version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first.body.body
+    assert_instance_of Prism::LocalVariableReadNode, bare_body[0]
+    minus_body = Prism.parse(cardinality_muts[3].apply(source), version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first.body.body
+    assert_equal :-, minus_body[3].name
+    assert_instance_of Prism::LocalVariableReadNode, minus_body[3].receiver
+
+    method_call_muts = Rbymtnts::Generator.for_mutators(["method_call"]).generate("lib/shadow.rb", source)
+    assert_equal [replace_once(source, "  map\n", "  each\n")], method_call_muts.map { |m| m.apply(source) }
+
+    alias_muts = Rbymtnts::Generator.for_mutators(["alias_swap"]).generate("lib/shadow.rb", source)
+    assert_equal [replace_once(source, "  map\n", "  collect\n")], alias_muts.map { |m| m.apply(source) }
+
+    find_muts = Rbymtnts::Generator.for_mutators(["find_detect_swap"]).generate("lib/shadow.rb", source)
+    assert_equal [replace_once(source, "  find\n", "  detect\n")], find_muts.map { |m| m.apply(source) }
+  end
+
   def test_generator_resolve_prism_version_falls_back_when_versions_are_unsupported
     with_prism_parse_success_stub = lambda do |accepted, &block|
       original = Prism.method(:parse_success?)
