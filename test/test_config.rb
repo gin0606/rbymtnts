@@ -614,8 +614,8 @@ class TestConfig < Minitest::Test
   end
 
   def test_loads_disabled_mutators_and_ignore_rules_and_matches_and_conditions
-    expected_default_mutators = %w[boolean conditional case_branch rescue_body logical logical_side_removal comparison arithmetic range_boundary method_body method_call time_direction safe_navigation numeric_literal numeric_boundary string_literal string_interpolation heredoc regexp array_element_removal hash_element_removal collection_empty superclass_removal mixin_removal declaration_removal attr_accessor statement_removal rails_validation_removal rails_validation_option rails_callback_removal rails_callback_option rails_scope_removal rails_normalizes_removal rails_ar_order rails_ar_query rails_http_status]
-    expected_optional_mutators = %w[alias_swap cardinality_swap visibility_removal rails_persistence argument_removal argument_swap symbol_literal rails_association_dependent find_detect_swap block_body default_argument method_chain_removal rescue_exception_removal rescue_clause_removal]
+    expected_default_mutators = %w[boolean conditional case_branch rescue_body rescue_exception_removal rescue_clause_removal logical logical_side_removal comparison arithmetic range_boundary method_body block_body default_argument method_call time_direction safe_navigation numeric_literal numeric_boundary string_literal string_interpolation heredoc regexp array_element_removal hash_element_removal collection_empty superclass_removal mixin_removal declaration_removal attr_accessor statement_removal rails_validation_removal rails_validation_option rails_callback_removal rails_callback_option rails_scope_removal rails_normalizes_removal rails_ar_order rails_ar_query rails_http_status]
+    expected_optional_mutators = %w[alias_swap find_detect_swap cardinality_swap visibility_removal rails_persistence argument_removal argument_swap symbol_literal rails_association_dependent method_chain_removal]
     expected_known_mutators = expected_default_mutators + expected_optional_mutators
     assert_equal expected_default_mutators, Rbymtnts::Mutators::DEFAULT_NAMES
     assert_equal expected_optional_mutators, Rbymtnts::Mutators::OPTIONAL_NAMES
@@ -1266,7 +1266,7 @@ class TestConfig < Minitest::Test
       refute enabled_config.ignored?(build_mutation(file_path: "app/jobs/import_job.rb", mutator: "method_call", method_scope: nil))
       refute enabled_config.ignored?(build_mutation(file_path: "app/models/user.rb", mutator: "rails_persistence", method_scope: nil))
 
-      # Enabling every optional mutator selects them in registry order after the defaults
+      # Enabling all optional mutators (even mixed with default names in any order) selects them in registry order after the defaults
       File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
         test_command: ruby -e true
         enabled_mutators:
@@ -2540,6 +2540,73 @@ class TestConfig < Minitest::Test
         YAML
         err = assert_raises(Rbymtnts::ConfigError) { Rbymtnts::Config.load(root: dir) }
         assert_match(/cannot be in both enabled_mutators and disabled_mutators: #{mutator_name}/, err.message)
+      end
+    end
+  end
+
+  def test_second_wave_mutators_config_default_optional_disable_ignore_and_conflict
+    promoted_defaults = %w[block_body default_argument rescue_exception_removal rescue_clause_removal]
+    retained_optionals = %w[find_detect_swap method_chain_removal]
+
+    Dir.mktmpdir do |dir|
+      File.write(File.join(dir, ".rbymtnts.yml"), "test_command: ruby -e true\n")
+      default_config = Rbymtnts::Config.load(root: dir)
+      promoted_defaults.each { |name| assert_includes default_config.generator_mutators, name }
+      retained_optionals.each { |name| refute_includes default_config.generator_mutators, name }
+
+      File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+        test_command: ruby -e true
+        enabled_mutators:
+          - block_body
+          - default_argument
+          - rescue_exception_removal
+          - rescue_clause_removal
+          - method_chain_removal
+          - find_detect_swap
+        ignore:
+          - path: lib/legacy/**/*.rb
+            mutators:
+              - block_body
+              - default_argument
+              - rescue_exception_removal
+              - rescue_clause_removal
+              - method_chain_removal
+              - find_detect_swap
+      YAML
+      enabled_config = Rbymtnts::Config.load(root: dir)
+      assert_equal Rbymtnts::Mutators::DEFAULT_NAMES + %w[find_detect_swap method_chain_removal],
+        enabled_config.generator_mutators
+      (promoted_defaults + retained_optionals).each do |name|
+        assert enabled_config.ignored?(build_mutation(file_path: "lib/legacy/worker.rb", mutator: name, method_scope: nil))
+        refute enabled_config.ignored?(build_mutation(file_path: "lib/worker.rb", mutator: name, method_scope: nil))
+      end
+
+      File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+        test_command: ruby -e true
+        disabled_mutators:
+          - block_body
+          - default_argument
+          - rescue_exception_removal
+          - rescue_clause_removal
+          - method_chain_removal
+          - find_detect_swap
+      YAML
+      disabled_config = Rbymtnts::Config.load(root: dir)
+      assert_equal Rbymtnts::Mutators::DEFAULT_NAMES, disabled_config.generator_mutators
+      (promoted_defaults + retained_optionals).each do |name|
+        assert disabled_config.ignored?(build_mutation(file_path: "lib/worker.rb", mutator: name, method_scope: nil))
+      end
+
+      (promoted_defaults + retained_optionals).each do |name|
+        File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+          test_command: ruby -e true
+          enabled_mutators:
+            - #{name}
+          disabled_mutators:
+            - #{name}
+        YAML
+        err = assert_raises(Rbymtnts::ConfigError) { Rbymtnts::Config.load(root: dir) }
+        assert_match(/cannot be in both enabled_mutators and disabled_mutators: #{name}/, err.message)
       end
     end
   end

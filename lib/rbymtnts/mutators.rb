@@ -7,12 +7,16 @@ module Rbymtnts
       Conditional::NAME => Conditional,
       CaseBranch::NAME => CaseBranch,
       RescueBody::NAME => RescueBody,
+      RescueExceptionRemoval::NAME => RescueExceptionRemoval,
+      RescueClauseRemoval::NAME => RescueClauseRemoval,
       Logical::NAME => Logical,
       LogicalSideRemoval::NAME => LogicalSideRemoval,
       Comparison::NAME => Comparison,
       Arithmetic::NAME => Arithmetic,
       RangeBoundary::NAME => RangeBoundary,
       MethodBody::NAME => MethodBody,
+      BlockBody::NAME => BlockBody,
+      DefaultArgument::NAME => DefaultArgument,
       MethodCall::NAME => MethodCall,
       TimeDirection::NAME => TimeDirection,
       SafeNavigation::NAME => SafeNavigation,
@@ -43,6 +47,7 @@ module Rbymtnts
 
     OPTIONAL_REGISTRY = {
       AliasSwap::NAME => AliasSwap,
+      FindDetectSwap::NAME => FindDetectSwap,
       CardinalitySwap::NAME => CardinalitySwap,
       VisibilityRemoval::NAME => VisibilityRemoval,
       RailsPersistence::NAME => RailsPersistence,
@@ -50,12 +55,7 @@ module Rbymtnts
       ArgumentSwap::NAME => ArgumentSwap,
       SymbolLiteral::NAME => SymbolLiteral,
       RailsAssociationDependent::NAME => RailsAssociationDependent,
-      FindDetectSwap::NAME => FindDetectSwap,
-      BlockBody::NAME => BlockBody,
-      DefaultArgument::NAME => DefaultArgument,
-      MethodChainRemoval::NAME => MethodChainRemoval,
-      RescueExceptionRemoval::NAME => RescueExceptionRemoval,
-      RescueClauseRemoval::NAME => RescueClauseRemoval
+      MethodChainRemoval::NAME => MethodChainRemoval
     }.freeze
 
     REGISTRY = DEFAULT_REGISTRY.merge(OPTIONAL_REGISTRY).freeze

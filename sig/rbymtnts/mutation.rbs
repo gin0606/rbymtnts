@@ -1043,8 +1043,18 @@ module Rbymtnts
       def removable?: (Prism::Node node, Prism::Node context_node) -> bool
     end
 
+    module RescueNilBody
+      private
+
+      def return_begin_for: (Prism::Node node) -> Prism::BeginNode?
+      def equivalent_nil_body?: (Array[Prism::Node] statements, Prism::Node? return_scope) -> bool
+      def nil_exit?: (Prism::Node node, Prism::Node scope) -> bool
+      def nil_only?: (Array[Prism::Node] statements) -> bool
+    end
+
     class RescueBody
       include LayoutKeeping
+      include RescueNilBody
 
       NAME: String
 
@@ -1056,12 +1066,8 @@ module Rbymtnts
       def scope_roots: (Prism::Node node) -> Array[Prism::Node]
       def scope_nodes: (Prism::Node root) -> Array[Prism::Node]
       def return_rescue_clauses: (Prism::Node node) -> Array[Prism::RescueNode]
-      def return_begin_for: (Prism::Node node) -> Prism::BeginNode?
       def clause_to_nil: (Prism::RescueNode clause, LexicalScope::Index index, Prism::Node? return_scope) -> [Prism::Location, String]?
       def fallback_to_nil: (Prism::RescueModifierNode modifier, LexicalScope::Index index) -> [Prism::Location, String]?
-      def equivalent_nil_body?: (Array[Prism::Node] statements, Prism::Node? return_scope) -> bool
-      def nil_exit?: (Prism::Node node, Prism::Node scope) -> bool
-      def nil_only?: (Array[Prism::Node] statements) -> bool
       def removable?: (Prism::Node node, LexicalScope::Index index) -> bool
     end
 
@@ -1130,23 +1136,28 @@ module Rbymtnts
     end
 
     class RescueClauseRemoval
+      include RescueNilBody
       include RescueRemoval
 
       NAME: String
-      RERAISE_METHODS: Array[Symbol]
+
+      @return_scopes: Hash[Prism::BeginNode, Prism::Node]?
 
       def name: () -> String
       def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
 
       private
 
+      def record_program: (Prism::ProgramNode program) -> void
+      def return_scope_for: (Prism::BeginNode begin_node) -> Prism::Node?
       def target_clauses: (Prism::BeginNode begin_node) -> Array[Prism::RescueNode]
       def remove_clause: (
         Prism::RescueNode clause,
         LexicalScope::Index index,
-        Array[[Integer, Integer]]? heredocs
+        Array[[Integer, Integer]]? heredocs,
+        Prism::Node? return_scope
       ) -> [Prism::Location, String]?
-      def bare_reraise?: (Prism::RescueNode clause) -> bool
+      def rescue_body_non_target?: (Prism::RescueNode clause, Prism::Node? return_scope) -> bool
       def clause_contains_heredoc?: (Prism::RescueNode clause) -> bool
       def clause_parts: (Prism::RescueNode clause) -> Array[Prism::Location]
     end

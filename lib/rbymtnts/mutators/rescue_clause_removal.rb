@@ -5,10 +5,10 @@ require "prism"
 module Rbymtnts
   module Mutators
     class RescueClauseRemoval
+      include RescueNilBody
       include RescueRemoval
 
       NAME = "rescue_clause_removal"
-      RERAISE_METHODS = %i[raise fail].freeze
 
       def name
         NAME
@@ -17,7 +17,7 @@ module Rbymtnts
       def mutate(node)
         if node.is_a?(Prism::ProgramNode)
           record_lexical_scope(node)
-          record_program_heredocs(node, Prism::BeginNode)
+          record_program(node)
           return []
         end
         return [] unless node.is_a?(Prism::BeginNode)
@@ -27,10 +27,30 @@ module Rbymtnts
 
         index = lexical_index_for(node)
         heredocs = program_heredocs_for(node)
-        clauses.filter_map { |clause| remove_clause(clause, index, heredocs) }
+        return_scope = return_scope_for(node)
+        clauses.filter_map { |clause| remove_clause(clause, index, heredocs, return_scope) }
       end
 
       private
+
+      def record_program(program)
+        record_program_heredocs(program, Prism::BeginNode)
+        scopes = {} #: Hash[Prism::BeginNode, Prism::Node]
+        scopes.compare_by_identity
+        stack = [program] #: Array[Prism::Node]
+
+        while (current = stack.pop)
+          return_begin = return_begin_for(current)
+          scopes[return_begin] = current if return_begin
+          stack.concat(current.compact_child_nodes)
+        end
+
+        @return_scopes = scopes
+      end
+
+      def return_scope_for(begin_node)
+        @return_scopes&.[](begin_node)
+      end
 
       def target_clauses(begin_node)
         return [] if begin_node.statements.nil?
@@ -47,11 +67,11 @@ module Rbymtnts
         clauses
       end
 
-      def remove_clause(clause, index, heredocs)
-        subsequent = clause.subsequent
-        return nil if subsequent.nil? && bare_reraise?(clause)
+      def remove_clause(clause, index, heredocs, return_scope)
+        return nil unless rescue_body_non_target?(clause, return_scope)
         return nil if clause_contains_heredoc?(clause)
 
+        subsequent = clause.subsequent
         start_seq = index.lex_enter(clause)
         end_seq = subsequent ? index.lex_enter(subsequent) : index.lex_exit(clause)
         return nil unless index.safe_to_remove_range?(clause, start_seq, end_seq)
@@ -65,20 +85,13 @@ module Rbymtnts
         result
       end
 
-      def bare_reraise?(clause)
+      def rescue_body_non_target?(clause, return_scope)
         statements = clause.statements
-        return false unless statements && statements.body.size == 1
-
-        stmt = statements.body.fetch(0)
-        stmt.is_a?(Prism::CallNode) &&
-          RERAISE_METHODS.include?(stmt.name) &&
-          stmt.receiver.nil? &&
-          stmt.arguments.nil? &&
-          stmt.block.nil?
+        statements.nil? || equivalent_nil_body?(statements.body, return_scope)
       end
 
       def clause_contains_heredoc?(clause)
-        [*clause.exceptions, clause.reference, clause.statements].compact.any? { |child| contains_heredoc?(child) }
+        [*clause.exceptions, clause.reference].compact.any? { |child| contains_heredoc?(child) }
       end
 
       def clause_parts(clause)

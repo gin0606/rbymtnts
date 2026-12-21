@@ -954,6 +954,7 @@ class TestE2EMutationComparison < Minitest::Test
       config_yaml = <<~YAML
         disabled_mutators:
           - method_body
+          - default_argument
           - arithmetic
           - numeric_boundary
           - string_interpolation
@@ -1423,6 +1424,7 @@ class TestE2EMutationComparison < Minitest::Test
       config_yaml = <<~YAML
         disabled_mutators:
           - attr_accessor
+          - block_body
           - boolean
           - conditional
           - method_body
@@ -1546,7 +1548,7 @@ class TestE2EMutationComparison < Minitest::Test
       cmp_lte = mut.call("comparison", "x < 10", "x <= 10", "cmp < -> <=")
       cmp_gt = mut.call("comparison", "x < 10", "x > 10", "cmp < -> >")
 
-      base_disabled = "disabled_mutators:\n  - method_body\n  - arithmetic\n  - range_boundary\n  - collection_empty\n"
+      base_disabled = "disabled_mutators:\n  - method_body\n  - default_argument\n  - arithmetic\n  - range_boundary\n  - collection_empty\n"
       both_expected = [
         bnd_start_neg, bnd_start_pos,
         lit_step_zero, bnd_step_two,

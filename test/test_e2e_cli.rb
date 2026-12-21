@@ -1901,11 +1901,12 @@ class TestE2ECLI < Minitest::Test
 
       # 1. Default config: method_call mutates OPTIONS.map(&:last) -> each and select -> reject;
       #    neither alias_swap nor cardinality_swap is emitted or counted in ignored. The ignored count
-      #    includes the 9 candidates of the disabled array mutators on OPTIONS.
+      #    includes the 9 candidates of the disabled array mutators on OPTIONS and the disabled block_body.
       write_file(dir, ".rbymtnts.yml", <<~YAML)
         test_command: "#{test_cmd}"
         disabled_mutators:
           - method_body
+          - block_body
           - comparison
           - numeric_boundary
           - string_literal
@@ -1918,11 +1919,11 @@ class TestE2ECLI < Minitest::Test
       assert_includes def_list_out, "lib/collection_helper.rb:15 [method_call] select -> reject"
       refute_includes def_list_out, "[alias_swap]"
       refute_includes def_list_out, "[cardinality_swap]"
-      assert_includes def_list_out, "Total: 2 mutations (ignored: 19)"
+      assert_includes def_list_out, "Total: 2 mutations (ignored: 20)"
 
       def_run_out, def_run_err, def_run_status = run_cli([], chdir: dir)
       assert_equal 0, def_run_status.exitstatus, "stderr: #{def_run_err}\nstdout: #{def_run_out}"
-      assert_includes def_run_out, "Summary: total=2 killed=2 survived=0 timeout=0 ignored=19 score=100.00%"
+      assert_includes def_run_out, "Summary: total=2 killed=2 survived=0 timeout=0 ignored=20 score=100.00%"
 
       # 2. enabled_mutators: [alias_swap] emits alias_swap (map -> collect, select -> filter), not cardinality_swap
       write_file(dir, ".rbymtnts.yml", <<~YAML)
@@ -1931,6 +1932,7 @@ class TestE2ECLI < Minitest::Test
           - alias_swap
         disabled_mutators:
           - method_body
+          - block_body
           - comparison
           - numeric_boundary
           - string_literal
@@ -1944,7 +1946,7 @@ class TestE2ECLI < Minitest::Test
       assert_includes alias_list_out, "lib/collection_helper.rb:15 [method_call] select -> reject"
       assert_includes alias_list_out, "lib/collection_helper.rb:15 [alias_swap] select -> filter"
       refute_includes alias_list_out, "[cardinality_swap]"
-      assert_includes alias_list_out, "Total: 4 mutations (ignored: 19)"
+      assert_includes alias_list_out, "Total: 4 mutations (ignored: 20)"
 
       # 3. enabled_mutators: [cardinality_swap] emits count -> size and count -> length, not alias_swap
       write_file(dir, ".rbymtnts.yml", <<~YAML)
@@ -1953,6 +1955,7 @@ class TestE2ECLI < Minitest::Test
           - cardinality_swap
         disabled_mutators:
           - method_body
+          - block_body
           - comparison
           - numeric_boundary
           - string_literal
@@ -1964,11 +1967,11 @@ class TestE2ECLI < Minitest::Test
       assert_includes card_list_out, "lib/collection_helper.rb:19 [cardinality_swap] count -> size"
       assert_includes card_list_out, "lib/collection_helper.rb:19 [cardinality_swap] count -> length"
       refute_includes card_list_out, "[alias_swap]"
-      assert_includes card_list_out, "Total: 4 mutations (ignored: 19)"
+      assert_includes card_list_out, "Total: 4 mutations (ignored: 20)"
 
       card_run_out, card_run_err, card_run_status = run_cli([], chdir: dir)
       assert_equal 0, card_run_status.exitstatus, "stderr: #{card_run_err}\nstdout: #{card_run_out}"
-      assert_includes card_run_out, "Summary: total=4 killed=4 survived=0 timeout=0 ignored=19 score=100.00%"
+      assert_includes card_run_out, "Summary: total=4 killed=4 survived=0 timeout=0 ignored=20 score=100.00%"
 
       # 4. enabled_mutators: [alias_swap, cardinality_swap] enables both; overlap config fails with exit 2
       write_file(dir, ".rbymtnts.yml", <<~YAML)
@@ -1978,6 +1981,7 @@ class TestE2ECLI < Minitest::Test
           - cardinality_swap
         disabled_mutators:
           - method_body
+          - block_body
           - comparison
           - numeric_boundary
           - string_literal
@@ -1989,7 +1993,7 @@ class TestE2ECLI < Minitest::Test
       assert_includes both_list_out, "[method_call]"
       assert_includes both_list_out, "[alias_swap]"
       assert_includes both_list_out, "[cardinality_swap]"
-      assert_includes both_list_out, "Total: 6 mutations (ignored: 19)"
+      assert_includes both_list_out, "Total: 6 mutations (ignored: 20)"
 
       write_file(dir, ".rbymtnts.yml", <<~YAML)
         test_command: "#{test_cmd}"
@@ -4137,6 +4141,7 @@ class TestE2ECLI < Minitest::Test
           test_command: "#{test_cmd}"
           disabled_mutators:
             - method_body
+            - default_argument
             - string_literal
             - array_element_removal
             - collection_empty
@@ -4145,12 +4150,12 @@ class TestE2ECLI < Minitest::Test
         run_git!(dir, "commit", "-m", "initial")
 
         # 1. Default config: neither argument mutator is generated nor counted in ignored
-        # (ignored: method_body for the 3 defs + string_literal for "none", "Welcome" and "Hi"
+        # (ignored: method_body for the 3 defs + default_argument for the 2 defaults + string_literal for "none", "Welcome" and "Hi"
         # + array_element_removal(3) and collection_empty(1) for the returned array)
         def_out, def_err, def_status = run_cli(["--list"], chdir: dir)
         assert_equal 0, def_status.exitstatus, "stderr: #{def_err}"
         refute_includes def_out, "[argument_"
-        assert_includes def_out, "Total: 0 mutations (ignored: 10)"
+        assert_includes def_out, "Total: 0 mutations (ignored: 12)"
 
         # 2. enabled_mutators + path ignore rule for one of them: text and JSON list
         write_file(dir, ".rbymtnts.yml", <<~YAML)
@@ -4160,6 +4165,7 @@ class TestE2ECLI < Minitest::Test
             - argument_swap
           disabled_mutators:
             - method_body
+            - default_argument
             - string_literal
             - array_element_removal
             - collection_empty
@@ -4175,8 +4181,8 @@ class TestE2ECLI < Minitest::Test
         assert_includes list_out, "lib/mailer.rb:5 [argument_swap] name, \"Welcome\" -> \"Welcome\", name"
         assert_includes list_out, "lib/legacy/notice.rb:2 [argument_removal] to, -> "
         refute_includes list_out, "lib/legacy/notice.rb:2 [argument_swap]"
-        # Ignored: the 10 default candidates + argument_swap in lib/legacy(1) = 11
-        assert_includes list_out, "Total: 6 mutations (ignored: 11)"
+        # Ignored: the 12 default candidates + argument_swap in lib/legacy(1) = 13
+        assert_includes list_out, "Total: 6 mutations (ignored: 13)"
 
         json_out, json_err, json_status = run_cli(["--list", "--format", "json"], chdir: dir)
         assert_equal 0, json_status.exitstatus, "stderr: #{json_err}"
@@ -4192,7 +4198,7 @@ class TestE2ECLI < Minitest::Test
           ].sort,
           list_json["mutations"].map { |m| [m["start_line"], m["mutator"], m["method_scope"], m["after_lines"]] }.sort
         )
-        assert_equal 11, list_json["ignored"]
+        assert_equal 13, list_json["ignored"]
 
         # 3. Run (text): the tests check the recipient and subject of welcome, so dropping its body survives
         run_out, run_err, run_status = run_cli([], chdir: dir)
@@ -4200,7 +4206,7 @@ class TestE2ECLI < Minitest::Test
         assert_progress_only_stderr(run_err, expected_total: 6, workers: 1)
         assert_includes run_out, "SURVIVED [argument_removal] lib/mailer.rb:5"
         assert_includes run_out, "    compose(name, \"Welcome\")"
-        assert_includes run_out, "Summary: total=6 killed=5 survived=1 timeout=0 ignored=11 score=83.33%"
+        assert_includes run_out, "Summary: total=6 killed=5 survived=1 timeout=0 ignored=13 score=83.33%"
 
         # 4. Branch change with an inline directive, and an uncommitted change
         run_git!(dir, "checkout", "-b", "feature")
@@ -5109,7 +5115,7 @@ class TestE2ECLI < Minitest::Test
     end
   end
 
-  def test_cli_optional_block_body_list_json_ignore_directives_and_execution
+  def test_cli_default_block_body_list_json_ignore_directives_and_execution
     Dir.mktmpdir do |dir|
       write_file(dir, "lib/notifier.rb", <<~RUBY)
         class Notifier
@@ -5152,25 +5158,10 @@ class TestE2ECLI < Minitest::Test
 
       test_cmd = "#{RbConfig.ruby} -Ilib:test test/notifier_test.rb"
 
-      # 1. Default config without enabled_mutators omits block_body and does not count it as ignored
-      write_file(dir, ".rbymtnts.yml", <<~YAML)
-        test_command: "#{test_cmd}"
-        disabled_mutators:
-          - method_body
-          - statement_removal
-      YAML
-      def_list_out, def_list_err, def_list_status = run_cli(["--list"], chdir: dir)
-      assert_equal 0, def_list_status.exitstatus, "stderr: #{def_list_err}"
-      assert_equal "", def_list_err
-      refute_includes def_list_out, "[block_body]"
-      assert_includes def_list_out, "Total: 0 mutations (ignored: 5)"
-
-      # 2. Enabling block_body exposes it in --list / --format json, applies ignore method: and inline directive,
+      # 1. Default config enables block_body without enabled_mutators, applies ignore method: and inline directive,
       #    kills tested side-effect block, and detects surviving untested side-effect block
       write_file(dir, ".rbymtnts.yml", <<~YAML)
         test_command: "#{test_cmd}"
-        enabled_mutators:
-          - block_body
         disabled_mutators:
           - method_body
           - statement_removal
@@ -5212,11 +5203,22 @@ class TestE2ECLI < Minitest::Test
         json_run["mutations"].map { |m| [m["method_scope"], m["status"]] }
       )
 
+      # 2. Disabling block_body suppresses all block_body mutations
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        test_command: "#{test_cmd}"
+        disabled_mutators:
+          - method_body
+          - block_body
+          - statement_removal
+      YAML
+      dis_list_out, dis_list_err, dis_list_status = run_cli(["--list"], chdir: dir)
+      assert_equal 0, dis_list_status.exitstatus, "stderr: #{dis_list_err}"
+      refute_includes dis_list_out, "[block_body]"
+      assert_includes dis_list_out, "Total: 0 mutations (ignored: 9)"
+
       # 3. Ignoring the untested method results in 100% kill score and exit 0
       write_file(dir, ".rbymtnts.yml", <<~YAML)
         test_command: "#{test_cmd}"
-        enabled_mutators:
-          - block_body
         disabled_mutators:
           - method_body
           - statement_removal
@@ -5234,7 +5236,7 @@ class TestE2ECLI < Minitest::Test
     end
   end
 
-  def test_cli_optional_default_argument_list_json_ignore_directives_and_execution
+  def test_cli_default_default_argument_list_json_ignore_directives_and_execution
     Dir.mktmpdir do |dir|
       write_file(dir, "lib/formatter.rb", <<~RUBY)
         class Formatter
@@ -5273,26 +5275,10 @@ class TestE2ECLI < Minitest::Test
 
       test_cmd = "#{RbConfig.ruby} -Ilib:test test/formatter_test.rb"
 
-      # 1. Default config without enabled_mutators omits default_argument and does not count it as ignored
-      write_file(dir, ".rbymtnts.yml", <<~YAML)
-        test_command: "#{test_cmd}"
-        disabled_mutators:
-          - method_body
-          - string_literal
-          - string_interpolation
-      YAML
-      def_list_out, def_list_err, def_list_status = run_cli(["--list"], chdir: dir)
-      assert_equal 0, def_list_status.exitstatus, "stderr: #{def_list_err}"
-      assert_equal "", def_list_err
-      refute_includes def_list_out, "[default_argument]"
-      assert_includes def_list_out, "Total: 0 mutations (ignored: 11)"
-
-      # 2. Enabling default_argument exposes it in --list / --format json, applies ignore method: and inline directive,
+      # 1. Default config enables default_argument without enabled_mutators, applies ignore method: and inline directive,
       #    kills tested omitted-argument path, and detects surviving untested default
       write_file(dir, ".rbymtnts.yml", <<~YAML)
         test_command: "#{test_cmd}"
-        enabled_mutators:
-          - default_argument
         disabled_mutators:
           - method_body
           - string_literal
@@ -5335,11 +5321,23 @@ class TestE2ECLI < Minitest::Test
         json_run["mutations"].map { |m| [m["method_scope"], m["status"]] }
       )
 
+      # 2. Disabling default_argument suppresses all default_argument mutations
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        test_command: "#{test_cmd}"
+        disabled_mutators:
+          - method_body
+          - default_argument
+          - string_literal
+          - string_interpolation
+      YAML
+      dis_list_out, dis_list_err, dis_list_status = run_cli(["--list"], chdir: dir)
+      assert_equal 0, dis_list_status.exitstatus, "stderr: #{dis_list_err}"
+      refute_includes dis_list_out, "[default_argument]"
+      assert_includes dis_list_out, "Total: 0 mutations (ignored: 15)"
+
       # 3. Ignoring the untested method results in 100% kill score and exit 0
       write_file(dir, ".rbymtnts.yml", <<~YAML)
         test_command: "#{test_cmd}"
-        enabled_mutators:
-          - default_argument
         disabled_mutators:
           - method_body
           - string_literal
@@ -5476,7 +5474,7 @@ class TestE2ECLI < Minitest::Test
     end
   end
 
-  def test_cli_optional_rescue_removal_mutators_list_json_scopes_directives_and_execution
+  def test_cli_default_rescue_removal_mutators_list_json_scopes_directives_and_execution
     Dir.mktmpdir do |dir|
       write_file(dir, "lib/resilient.rb", <<~RUBY)
         class Resilient
@@ -5493,7 +5491,14 @@ class TestE2ECLI < Minitest::Test
           def self.disabled_by_comment
             raise ZeroDivisionError
           rescue ZeroDivisionError, ArgumentError # rbymtnts:disable rescue_exception_removal, rescue_clause_removal -- intentional
-            :suppressed
+            nil
+          end
+
+          def self.tested_swallow(flag)
+            raise ArgumentError if flag
+            :ok
+          rescue ArgumentError
+            nil
           end
 
           def self.untested_swallow(flag)
@@ -5508,7 +5513,7 @@ class TestE2ECLI < Minitest::Test
         module Boot
           :boot
         rescue LoadError, NameError
-          :boot_fallback
+          nil
         end
       RUBY
 
@@ -5524,6 +5529,11 @@ class TestE2ECLI < Minitest::Test
             assert_equal :fallback, Resilient.fetch(:arg)
           end
 
+          def test_tested_swallow_catches_argument_error
+            assert_equal :ok, Resilient.tested_swallow(false)
+            assert_nil Resilient.tested_swallow(true)
+          end
+
           def test_untested_swallow_never_raises
             assert_equal :ok, Resilient.untested_swallow(false)
           end
@@ -5532,30 +5542,10 @@ class TestE2ECLI < Minitest::Test
 
       test_cmd = "#{RbConfig.ruby} -Ilib:test test/resilient_test.rb"
 
-      # 1. Default config omits both optional mutators and does not count them as ignored
+      # 1. Default config enables both rescue_exception_removal and rescue_clause_removal (non-target rescue_body clauses only),
+      #    exposing method_scope: nil for module body and method_scope for methods, and applying inline directives
       write_file(dir, ".rbymtnts.yml", <<~YAML)
         test_command: "#{test_cmd}"
-        disabled_mutators:
-          - method_body
-          - rescue_body
-          - case_branch
-          - conditional
-          - statement_removal
-      YAML
-      def_list_out, def_list_err, def_list_status = run_cli(["--list"], chdir: dir)
-      assert_equal 0, def_list_status.exitstatus, "stderr: #{def_list_err}"
-      assert_equal "", def_list_err
-      refute_includes def_list_out, "[rescue_exception_removal]"
-      refute_includes def_list_out, "[rescue_clause_removal]"
-      assert_includes def_list_out, "Total: 0 mutations (ignored: 12)"
-
-      # 2. Enabling both exposes them in --list / --format json with method_scope: nil for module body
-      #    and method_scope for methods, applies inline directives, and kills/survives on execution
-      write_file(dir, ".rbymtnts.yml", <<~YAML)
-        test_command: "#{test_cmd}"
-        enabled_mutators:
-          - rescue_exception_removal
-          - rescue_clause_removal
         disabled_mutators:
           - method_body
           - rescue_body
@@ -5575,26 +5565,41 @@ class TestE2ECLI < Minitest::Test
       assert_equal 0, json_list_status.exitstatus, "stderr: #{json_list_err}"
       json_list = JSON.parse(json_list_out)
       assert_equal 7, json_list["total"]
-      assert_equal 15, json_list["ignored"]
+      assert_equal 16, json_list["ignored"]
       assert_equal(
         [
           ["lib/boot.rb", nil, "rescue_clause_removal", 3],
           ["lib/boot.rb", nil, "rescue_exception_removal", 3],
           ["lib/boot.rb", nil, "rescue_exception_removal", 3],
-          ["lib/resilient.rb", "Resilient.fetch", "rescue_clause_removal", 8],
           ["lib/resilient.rb", "Resilient.fetch", "rescue_exception_removal", 8],
           ["lib/resilient.rb", "Resilient.fetch", "rescue_exception_removal", 8],
-          ["lib/resilient.rb", "Resilient.untested_swallow", "rescue_clause_removal", 21]
+          ["lib/resilient.rb", "Resilient.tested_swallow", "rescue_clause_removal", 21],
+          ["lib/resilient.rb", "Resilient.untested_swallow", "rescue_clause_removal", 28]
         ],
         json_list["mutations"].map { |m| [m["file_path"], m["method_scope"], m["mutator"], m["start_line"]] }
       )
 
-      # Run against Resilient.fetch (3 killed) and Resilient.untested_swallow (1 survived), ignoring module-level boot rescue
+      # 2. Disabling both suppresses them completely
       write_file(dir, ".rbymtnts.yml", <<~YAML)
         test_command: "#{test_cmd}"
-        enabled_mutators:
+        disabled_mutators:
+          - method_body
+          - rescue_body
           - rescue_exception_removal
           - rescue_clause_removal
+          - case_branch
+          - conditional
+          - statement_removal
+      YAML
+      dis_list_out, dis_list_err, dis_list_status = run_cli(["--list"], chdir: dir)
+      assert_equal 0, dis_list_status.exitstatus, "stderr: #{dis_list_err}"
+      refute_includes dis_list_out, "[rescue_exception_removal]"
+      refute_includes dis_list_out, "[rescue_clause_removal]"
+      assert_includes dis_list_out, "Total: 0 mutations (ignored: 23)"
+
+      # 3. Run against Resilient (3 killed + 1 survived), ignoring module-level boot rescue
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        test_command: "#{test_cmd}"
         disabled_mutators:
           - method_body
           - rescue_body
@@ -5608,25 +5613,22 @@ class TestE2ECLI < Minitest::Test
       assert_equal 1, json_run_status.exitstatus, "stderr: #{json_run_err}\nstdout: #{json_run_out}"
       json_run = JSON.parse(json_run_out)
       assert_equal(
-        {"total" => 4, "killed" => 3, "survived" => 1, "timeout" => 0, "ignored" => 18, "score" => 75.0},
+        {"total" => 4, "killed" => 3, "survived" => 1, "timeout" => 0, "ignored" => 19, "score" => 75.0},
         json_run["summary"]
       )
       assert_equal(
         [
-          ["Resilient.fetch", "rescue_clause_removal", "killed"],
           ["Resilient.fetch", "rescue_exception_removal", "killed"],
           ["Resilient.fetch", "rescue_exception_removal", "killed"],
+          ["Resilient.tested_swallow", "rescue_clause_removal", "killed"],
           ["Resilient.untested_swallow", "rescue_clause_removal", "survived"]
         ],
         json_run["mutations"].map { |m| [m["method_scope"], m["mutator"], m["status"]] }
       )
 
-      # 3. Ignoring Resilient.untested_swallow achieves 100% kill score and exit 0
+      # 4. Ignoring Resilient.untested_swallow achieves 100% kill score and exit 0
       write_file(dir, ".rbymtnts.yml", <<~YAML)
         test_command: "#{test_cmd}"
-        enabled_mutators:
-          - rescue_exception_removal
-          - rescue_clause_removal
         disabled_mutators:
           - method_body
           - rescue_body
@@ -5641,7 +5643,65 @@ class TestE2ECLI < Minitest::Test
       YAML
       pass_out, pass_err, pass_status = run_cli([], chdir: dir)
       assert_equal 0, pass_status.exitstatus, "stderr: #{pass_err}\nstdout: #{pass_out}"
-      assert_includes pass_out, "Summary: total=3 killed=3 survived=0 timeout=0 ignored=19 score=100.00%"
+      assert_includes pass_out, "Summary: total=3 killed=3 survived=0 timeout=0 ignored=20 score=100.00%"
+    end
+  end
+
+  def test_promoted_second_wave_default_mutators_and_optional_mutators_via_cli_subprocess
+    Dir.mktmpdir do |dir|
+      write_file(dir, "lib/pipeline.rb", <<~RUBY)
+        class Pipeline
+          def self.process(items, prefix = "item")
+            normalized = items.compact.find { |x| x.strip == prefix }
+            items.each { |x| log(x) }
+            normalized
+          rescue KeyError, IndexError
+            :handled
+          rescue ArgumentError
+            nil
+          end
+        end
+      RUBY
+
+      out_list, err_list, status_list = run_cli(["--list", "--format", "json"], chdir: dir)
+      assert_equal 0, status_list.exitstatus, "stderr: #{err_list}\nstdout: #{out_list}"
+      assert_equal "", err_list
+      default_json = JSON.parse(out_list)
+      assert_equal 0, default_json["ignored"]
+      default_mutator_set = default_json.fetch("mutations").map { |m| m["mutator"] }.uniq
+
+      promoted_four = %w[block_body default_argument rescue_exception_removal rescue_clause_removal]
+      retained_optional = %w[find_detect_swap method_chain_removal]
+      promoted_four.each { |name| assert_includes default_mutator_set, name }
+      retained_optional.each { |name| refute_includes default_mutator_set, name }
+
+      # Rescue clause with substantive body (:handled) is covered by rescue_body, while nil clause is covered by rescue_clause_removal
+      clause_lines = default_json.fetch("mutations").select { |m| m["mutator"] == "rescue_clause_removal" }.map { |m| m["start_line"] }
+      body_lines = default_json.fetch("mutations").select { |m| m["mutator"] == "rescue_body" }.map { |m| m["start_line"] }
+      assert_equal [8], clause_lines
+      assert_equal [7], body_lines
+
+      disabled_unrelated = (Rbymtnts::Mutators::DEFAULT_NAMES - promoted_four).map { |name| "  - #{name}\n" }.join
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        enabled_mutators:
+          - find_detect_swap
+          - method_chain_removal
+        disabled_mutators:
+        #{disabled_unrelated.chomp}
+      YAML
+
+      out_opt, err_opt, status_opt = run_cli(["--list", "--format", "json"], chdir: dir)
+      assert_equal 0, status_opt.exitstatus, "stderr: #{err_opt}\nstdout: #{out_opt}"
+      opt_mutator_set = JSON.parse(out_opt).fetch("mutations").map { |m| m["mutator"] }.uniq
+      assert_equal (promoted_four + retained_optional).sort, opt_mutator_set.sort
+
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        disabled_mutators:
+        #{Rbymtnts::Mutators::DEFAULT_NAMES.map { |name| "  - #{name}\n" }.join.chomp}
+      YAML
+      out_dis, err_dis, status_dis = run_cli(["--list", "--format", "json"], chdir: dir)
+      assert_equal 0, status_dis.exitstatus, "stderr: #{err_dis}\nstdout: #{out_dis}"
+      assert_empty JSON.parse(out_dis).fetch("mutations")
     end
   end
 

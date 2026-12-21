@@ -124,7 +124,7 @@ class TestCommentDirectives < Minitest::Test
     refute directives.disabled?(999, "boolean")
   end
 
-  def test_directives_accept_optional_mutator_names
+  def test_directives_accept_optional_and_named_mutators
     source = <<~RUBY
       xs.map(&:to_s) # rbymtnts:disable alias_swap -- known equivalent
       # rbymtnts:disable-next-line alias_swap
