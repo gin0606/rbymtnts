@@ -6357,11 +6357,11 @@ class TestMutators < Minitest::Test
       ["scope.find_or_create_by!(name: \"e\") do", "scope.find_or_create_by(name: \"e\") do"],
       ["User.create_or_find_by!(email: \"f\")", "User.create_or_find_by(email: \"f\")"],
       ["first_or_create!(&:touch)", "first_or_create(&:touch)"],
-      ["    save!\n", "    self.save\n"],
+      ["    save!\n", "    save\n"],
       ["    create!(name: \"h\")", "    create(name: \"h\")"],
-      ["    update! name: \"i\"", "    self.update name: \"i\""],
-      ["    destroy! rescue nil", "    self.destroy rescue nil"],
-      ["    first_or_create! { |record|", "    self.first_or_create { |record|"],
+      ["    update! name: \"i\"", "    update name: \"i\""],
+      ["    destroy! rescue nil", "    destroy rescue nil"],
+      ["    first_or_create! { |record|", "    first_or_create { |record|"],
       [".find_or_create_by!(email: \"k\")", ".find_or_create_by(email: \"k\")"],
       ["user.save!.then", "user.save.then"],
       ["user.save! && notify", "user.save && notify"],
@@ -6371,8 +6371,8 @@ class TestMutators < Minitest::Test
     ]
     assert_equal expected.map { |from, to| replace_once(source, from, to) }, mutations.map { |m| m.apply(source) }
 
-    # The mutated call keeps its arguments and block and only loses the `!`; it keeps its receiver and
-    # call operator, and a receiverless call without parentheses gets `self.`
+    # The mutated call keeps its arguments and block and only loses the `!`; with no conflicting
+    # local variable in scope it also keeps its original receiver and call operator.
     original_calls = persistence_calls(source)
     mutations.each do |mutation|
       mutated_calls = persistence_calls(mutation.apply(source))
@@ -6380,7 +6380,6 @@ class TestMutators < Minitest::Test
       assert_equal 1, changed.size, "Expected one changed call for #{mutation.original} on line #{mutation.start_line}"
       before, after = changed.first
       expected_call = before.merge(name: before[:name].to_s.delete_suffix("!").to_sym)
-      expected_call = expected_call.merge(receiver: "self", operator: ".") if before[:receiver].nil? && before[:opening].nil?
       assert_equal expected_call, after
     end
   end
@@ -6415,7 +6414,7 @@ class TestMutators < Minitest::Test
         ["update! if", "self.update if"],
         ["destroy! *destroy", "self.destroy *destroy"],
         ["create!(create)", "create(create)"],
-        ["create! { create }", "self.create { create }"]
+        ["create! { create }", "create { create }"]
       ].map { |from, to| replace_once(source, from, to) },
       mutations.map { |m| m.apply(source) }
     )
@@ -6463,31 +6462,30 @@ class TestMutators < Minitest::Test
     mutations = Rbymtnts::Generator.for_mutators(["rails_persistence"]).generate("lib/call.rb", source)
     expected = [
       ["user.save!if", "user.save if"],
-      ["save!unless", "self.save unless"],
+      ["save!unless", "save unless"],
       ["user.save!Foo", "user.save Foo"],
       ["user.save!or", "user.save or"],
       ["user.save!other", "user.save other"],
-      ["save!!other", "self.save !other"],
+      ["save!!other", "save !other"],
       ["user.save!?a", "user.save ?a"],
       ["user.destroy!_x", "user.destroy _x"],
       ["user.update!1", "user.update 1"],
       ["user.create!あ", "user.create あ"],
       ["user.save!: nil", "user.save: nil"],
-      ["save![0]", "self.save[0]"],
-      ["save!.then", "self.save.then"],
-      ["save!-1", "self.save-1"],
+      ["save![0]", "save[0]"],
+      ["save!.then", "save.then"],
+      ["save!-1", "save-1"],
       ["user.save!::Foo", "user.save::Foo"],
       ["user.save!(true)", "user.save(true)"],
       ["user.save!}", "user.save}"]
     ]
     assert_equal expected.map { |from, to| replace_once(source, from, to) }, mutations.map { |m| m.apply(source).force_encoding("UTF-8") }
 
-    # Each mutation parses into the same tree, except that one bang call becomes the non-bang call
-    # (the `self` receiver given to receiverless calls is checked in the tests above)
+    # Each mutation parses into the same tree, except that one bang call becomes the non-bang call.
     original_shape = node_shape(source)
     mutations.each do |mutation|
       mutated = mutation.apply(source).force_encoding("UTF-8")
-      mutated_shape = node_shape(mutated).reject { |entry| entry.start_with?("Prism::SelfNode") }
+      mutated_shape = node_shape(mutated)
       line = mutated.lines[mutation.start_line - 1]
       assert_equal original_shape.size, mutated_shape.size, "Unexpected parse of #{line.inspect}"
       changed = original_shape.zip(mutated_shape).reject { |before, after| before == after }
@@ -9679,7 +9677,7 @@ class TestMutators < Minitest::Test
         replace_once(source, "size:, created:", "size: length, created:")
       ],
       "rails_persistence" => [
-        replace_once(source, "saved: save!", "saved: self.save"),
+        replace_once(source, "saved: save!", "saved: save"),
         replace_once(source, 'created: create!(name: "x")', 'created: create(name: "x")')
       ]
     }
@@ -9696,56 +9694,366 @@ class TestMutators < Minitest::Test
       end
     end
 
-    # Direct mutate(call_node) without a preceding ProgramNode still mutates ordinary calls cleanly.
+    # Direct mutate(call_node) without a preceding ProgramNode still mutates ordinary calls cleanly
+    # and does not add `self.` because no enclosing lexical scope is known.
     direct_call = Prism.parse("xs.map(&:to_s)\n", version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first
     assert_equal [[direct_call.message_loc, "each"]], Rbymtnts::Mutators::MethodCall.new.mutate(direct_call)
+
+    bare_program = Prism.parse("count = 1\nsize\n", version: Rbymtnts::Generator::PRISM_VERSION).value
+    bare_size = bare_program.statements.body.last
+    fresh_cardinality = Rbymtnts::Mutators::CardinalitySwap.new
+    assert_equal [[bare_size.message_loc, "count"], [bare_size.message_loc, "length"]], fresh_cardinality.mutate(bare_size)
+
+    # A mutator that previously scanned another ProgramNode also does not attach `self.` to an unrelated direct CallNode.
+    other_program = Prism.parse("count = 1\nsize\n", version: Rbymtnts::Generator::PRISM_VERSION).value
+    fresh_cardinality.mutate(other_program)
+    assert_equal [[bare_size.message_loc, "count"], [bare_size.message_loc, "length"]], fresh_cardinality.mutate(bare_size)
   end
 
-  # SUSPECTED_BUG: Receiverless unparenthesized calls swapped to the name of an in-scope local variable
-  # currently emit bare replacement names instead of prefixing `self.`, turning them into local reads
-  # or binary/index expressions (`count = count`, `count - 1`, `count * a`, `count[1]`, `count & blk`)
-  # on re-parse. Expected behavior: prefix `self.` when a same-named local is already defined in scope.
-  def test_call_name_swap_characterizes_shadowing_by_in_scope_local_variables
-    source = <<~RUBY
-      def run(count, each, collect, detect, a, blk)
-        size
-        { size: }
-        fetch(size:)
-        size -1
-        size *a
-        size [1]
-        size &blk
-        map
-        find
+  def test_call_name_swap_mutators_qualify_with_self_when_shadowed_by_in_scope_local
+    cases = [
+      ["method_call", "map", "each", true],
+      ["alias_swap", "map", "collect", true],
+      ["find_detect_swap", "find", "detect", true],
+      ["cardinality_swap", "size", "count", true],
+      ["rails_persistence", "save!", "save", false]
+    ]
+
+    cases.each do |mutator_name, orig, target, supports_shorthand|
+      shorthand_lines = supports_shorthand ? "  { #{orig}: }\n  fetch(#{orig}:)\n" : ""
+      source = <<~RUBY
+        def run(#{target}, x, a, blk)
+          #{orig}
+          #{orig}.to_s
+          #{target} = #{orig}
+        #{shorthand_lines}  #{orig} -1
+          #{orig} *a
+          #{orig} [1]
+          #{orig} &blk
+          #{orig} x
+          #{orig} x do
+            1
+          end
+          #{orig} if #{target}
+          [1].tap { #{orig} }
+        end
+      RUBY
+
+      mutations = Rbymtnts::Generator.for_mutators([mutator_name]).generate("lib/shadow.rb", source)
+        .select { |m| m.replacement.include?(target) }
+      expected_count = supports_shorthand ? 13 : 11
+      assert_equal expected_count, mutations.size, "Unexpected mutation count for #{mutator_name}"
+
+      mutations.each do |mutation|
+        assert_includes mutation.replacement, "self.#{target}", "Expected `self.` for #{mutator_name} on line #{mutation.start_line}: #{mutation.replacement.inspect}"
+        mutated = mutation.apply(source)
+        parsed = Prism.parse(mutated, version: Rbymtnts::Generator::PRISM_VERSION)
+        assert parsed.success?, "Expected valid Ruby for #{mutator_name}:\n#{mutated}"
+
+        matching_calls = []
+        walk = ->(n) do
+          if n.is_a?(Prism::CallNode) && n.name == target.to_sym && n.location.start_line == mutation.start_line
+            matching_calls << n
+          end
+          n.compact_child_nodes.each(&walk)
+        end
+        walk.call(parsed.value)
+        assert_equal 1, matching_calls.size, "Expected CallNode(:#{target}) on line #{mutation.start_line} for #{mutator_name}:\n#{mutated}"
+        assert_instance_of Prism::SelfNode, matching_calls.first.receiver
       end
+    end
+
+    # Same-line assignment (`target = orig`) shadows the RHS even without a parameter declaration.
+    cases.each do |mutator_name, orig, target, _supports_shorthand|
+      source = "def run\n  #{target} = #{orig}\nend\n"
+      mutations = Rbymtnts::Generator.for_mutators([mutator_name]).generate("lib/rhs.rb", source)
+        .select { |m| m.replacement.include?(target) }
+      assert_equal ["def run\n  #{target} = self.#{target}\nend\n"], mutations.map { |m| m.apply(source) },
+        "Expected RHS self-qualification for #{mutator_name}"
+      rhs = Prism.parse(mutations.first.apply(source), version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first.body.body.first.value
+      assert_instance_of Prism::CallNode, rhs
+      assert_equal target.to_sym, rhs.name
+    end
+
+    # Outer block local definitions shadow calls inside nested blocks.
+    cases.each do |mutator_name, orig, target, _supports_shorthand|
+      source = "def run\n  #{target} = 1\n  [1].each { #{orig} }\nend\n"
+      mutations = Rbymtnts::Generator.for_mutators([mutator_name]).generate("lib/outer.rb", source)
+        .select { |m| m.replacement.include?(target) }
+      assert_equal ["def run\n  #{target} = 1\n  [1].each { self.#{target} }\nend\n"], mutations.map { |m| m.apply(source) },
+        "Expected outer-scope self-qualification for #{mutator_name}"
+    end
+
+    # RailsPersistence keeps FUSING_BYTE spacing both with and without an in-scope local variable.
+    fusing_shadowed = "def run(save, cond)\n  save!if cond\n  save!!cond\nend\n"
+    fusing_muts = Rbymtnts::Generator.for_mutators(["rails_persistence"]).generate("lib/fusing.rb", fusing_shadowed)
+    assert_equal [
+      replace_once(fusing_shadowed, "save!if cond", "self.save if cond"),
+      replace_once(fusing_shadowed, "save!!cond", "self.save !cond")
+    ], fusing_muts.map { |m| m.apply(fusing_shadowed) }
+
+    # Multi-target mutators (cardinality_swap) qualify only the shadowed replacement name.
+    partial_source = "def run(count)\n  size\n  { size: }\nend\n"
+    partial_muts = Rbymtnts::Generator.for_mutators(["cardinality_swap"]).generate("lib/partial.rb", partial_source)
+    assert_equal [
+      replace_once(partial_source, "  size\n", "  self.count\n"),
+      replace_once(partial_source, "  size\n", "  length\n"),
+      replace_once(partial_source, "{ size: }", "{ size: self.count }"),
+      replace_once(partial_source, "{ size: }", "{ size: length }")
+    ], partial_muts.map { |m| m.apply(partial_source) }
+
+    # Reusing one Generator across multiple files updates @lexical_index on every ProgramNode.
+    cases.each do |mutator_name, orig, target, _supports_shorthand|
+      generator = Rbymtnts::Generator.for_mutators([mutator_name])
+      unshadowed_file = "def run\n  #{orig}\nend\n"
+      shadowed_file = "def run(#{target})\n  #{orig}\nend\n"
+
+      first_muts = generator.generate("lib/file1.rb", unshadowed_file).select { |m| m.replacement.include?(target) }
+      second_muts = generator.generate("lib/file2.rb", shadowed_file).select { |m| m.replacement.include?(target) }
+      third_muts = generator.generate("lib/file3.rb", unshadowed_file).select { |m| m.replacement.include?(target) }
+
+      assert_equal [target], first_muts.map(&:replacement), "Unexpected first-file mutation for #{mutator_name}"
+      assert_equal ["self.#{target}"], second_muts.map(&:replacement), "Unexpected second-file mutation for #{mutator_name}"
+      assert_equal [target], third_muts.map(&:replacement), "Unexpected third-file mutation for #{mutator_name}"
+    end
+  end
+
+  def test_call_name_swap_mutators_omit_self_when_not_shadowed_or_unambiguous
+    cases = [
+      ["method_call", "map", "each"],
+      ["alias_swap", "map", "collect"],
+      ["find_detect_swap", "find", "detect"],
+      ["cardinality_swap", "size", "count"],
+      ["rails_persistence", "save!", "save"]
+    ]
+
+    cases.each do |mutator_name, orig, target|
+      source = <<~RUBY
+        def run(xs, blk)
+          #{orig}
+          #{target} = 1
+          xs.#{orig}
+          self.#{orig}
+          #{orig}()
+          #{orig}(1)
+          #{orig}(&blk)
+          #{orig} { #{target} }
+          #{orig} do
+            #{target}
+          end
+        end
+      RUBY
+
+      mutations = Rbymtnts::Generator.for_mutators([mutator_name]).generate("lib/unshadowed.rb", source)
+        .select { |m| m.replacement.include?(target) }
+      assert_equal 8, mutations.size, "Unexpected mutation count for #{mutator_name}"
+      mutations.each do |mutation|
+        refute_includes mutation.replacement, "self.",
+          "Did not expect `self.` for #{mutator_name} on line #{mutation.start_line}: #{mutation.replacement.inspect}"
+        mutated = mutation.apply(source)
+        parsed = Prism.parse(mutated, version: Rbymtnts::Generator::PRISM_VERSION)
+        assert parsed.success?, "Expected valid Ruby for #{mutator_name}:\n#{mutated}"
+        calls_on_line = []
+        walk = ->(n) do
+          calls_on_line << n if n.is_a?(Prism::CallNode) && n.name == target.to_sym && n.location.start_line == mutation.start_line
+          n.compact_child_nodes.each(&walk)
+        end
+        walk.call(parsed.value)
+        assert_equal 1, calls_on_line.size, "Expected CallNode(:#{target}) on line #{mutation.start_line} for #{mutator_name}:\n#{mutated}"
+      end
+    end
+
+    # Predicate names ending in `?` never receive `self.`.
+    pred_source = "def run\n  any?\n  all?\n  blank?\n  present?\nend\n"
+    pred_muts = Rbymtnts::Generator.for_mutators(["method_call"]).generate("lib/pred.rb", pred_source)
+    assert_equal %w[all? any? present? blank?], pred_muts.map(&:replacement)
+  end
+
+  def test_call_name_swap_mutated_code_executes_private_methods_despite_shadowing_locals
+    source = <<~RUBY
+      def run(count, each, collect, detect, save)
+        arg_call = size -1
+        [
+          size,
+          { size: },
+          size(-1),
+          arg_call,
+          map,
+          find,
+          save!
+        ]
+      end
+
+      private
+
+      def size(v = nil) = [:size, v]
+      def count(v = nil) = [:count, v]
+      def length(v = nil) = [:length, v]
+      def map = :map
+      def each = :each
+      def collect = :collect
+      def find = :find
+      def detect = :detect
+      def save! = :save!
+      def save = :save
     RUBY
 
-    cardinality_muts = Rbymtnts::Generator.for_mutators(["cardinality_swap"]).generate("lib/shadow.rb", source)
-      .select { |m| m.replacement.include?("count") }
-    assert_equal [
-      replace_once(source, "  size\n", "  count\n"),
-      replace_once(source, "{ size: }", "{ size: count }"),
-      replace_once(source, "fetch(size:)", "fetch(size: count)"),
-      replace_once(source, "size -1", "count -1"),
-      replace_once(source, "size *a", "count *a"),
-      replace_once(source, "size [1]", "count [1]"),
-      replace_once(source, "size &blk", "count &blk")
-    ], cardinality_muts.map { |m| m.apply(source) }
+    eval_run = lambda do |code|
+      result = nil
+      _, warnings = capture_io { result = Class.new { class_eval(code) }.new.run(:local_count, :local_each, :local_collect, :local_detect, :local_save) }
+      [result, warnings]
+    end
+    original, original_warnings = eval_run.call(source)
+    assert_equal [[:size, nil], {size: [:size, nil]}, [:size, -1], [:size, -1], :map, :find, :save!], original
 
-    bare_body = Prism.parse(cardinality_muts[0].apply(source), version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first.body.body
-    assert_instance_of Prism::LocalVariableReadNode, bare_body[0]
-    minus_body = Prism.parse(cardinality_muts[3].apply(source), version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first.body.body
-    assert_equal :-, minus_body[3].name
-    assert_instance_of Prism::LocalVariableReadNode, minus_body[3].receiver
+    mutator_expectations = [
+      ["cardinality_swap", ->(m) { m.replacement == "self.count" && m.start_line == 2 }, [[:size, nil], {size: [:size, nil]}, [:size, -1], [:count, -1], :map, :find, :save!]],
+      ["cardinality_swap", ->(m) { m.replacement == "self.count" && m.start_line == 4 }, [[:count, nil], {size: [:size, nil]}, [:size, -1], [:size, -1], :map, :find, :save!]],
+      ["cardinality_swap", ->(m) { m.replacement == "size: self.count" && m.start_line == 5 }, [[:size, nil], {size: [:count, nil]}, [:size, -1], [:size, -1], :map, :find, :save!]],
+      ["cardinality_swap", ->(m) { m.replacement == "count" && m.start_line == 6 }, [[:size, nil], {size: [:size, nil]}, [:count, -1], [:size, -1], :map, :find, :save!]],
+      ["method_call", ->(m) { m.replacement == "self.each" }, [[:size, nil], {size: [:size, nil]}, [:size, -1], [:size, -1], :each, :find, :save!]],
+      ["alias_swap", ->(m) { m.replacement == "self.collect" }, [[:size, nil], {size: [:size, nil]}, [:size, -1], [:size, -1], :collect, :find, :save!]],
+      ["find_detect_swap", ->(m) { m.replacement == "self.detect" }, [[:size, nil], {size: [:size, nil]}, [:size, -1], [:size, -1], :map, :detect, :save!]],
+      ["rails_persistence", ->(m) { m.replacement == "self.save" }, [[:size, nil], {size: [:size, nil]}, [:size, -1], [:size, -1], :map, :find, :save]]
+    ]
 
-    method_call_muts = Rbymtnts::Generator.for_mutators(["method_call"]).generate("lib/shadow.rb", source)
-    assert_equal [replace_once(source, "  map\n", "  each\n")], method_call_muts.map { |m| m.apply(source) }
+    mutator_expectations.each do |mutator_name, matcher, expected|
+      muts = Rbymtnts::Generator.for_mutators([mutator_name]).generate("lib/priv.rb", source)
+      mutation = muts.find(&matcher)
+      refute_nil mutation, "Expected matching mutation for #{mutator_name}"
+      actual, warnings = eval_run.call(mutation.apply(source))
+      assert_equal original_warnings, warnings
+      assert_equal expected, actual, "Runtime mismatch for #{mutator_name} (#{mutation.replacement})"
+    end
+  end
 
-    alias_muts = Rbymtnts::Generator.for_mutators(["alias_swap"]).generate("lib/shadow.rb", source)
-    assert_equal [replace_once(source, "  map\n", "  collect\n")], alias_muts.map { |m| m.apply(source) }
+  def test_lexical_scope_local_variable_defined_matches_prism_scoping_boundaries
+    snippets = [
+      # def parameter defaults and destructuring
+      "def f(count = size); end",
+      "def f(count: size); end",
+      "def f(a = size, count = 1); end",
+      "def f(a = size, count); end",
+      "def f(a = size, *count); end",
+      "def f(a = size, **count); end",
+      "def f(a = size, &count); end",
+      "def f(a: size, count: 1); end",
+      "def f(count = 1, a: size); end",
+      "def f(a = (count = 1), b = size); end",
+      "def f((count, b)); size; end",
+      "def f(a = size, (count, b)); end",
+      "def f(count = size) = 1",
+      # Assignment RHS and multi-assignment targets
+      "count = size",
+      "count += size",
+      "count ||= size",
+      "count &&= size",
+      "a, count = size",
+      "a[size], count = 1, 2",
+      "count, a[size] = 1, 2",
+      # MatchWriteNode
+      "/(?<count>.)/ =~ size",
+      "/(?<count>.)/ =~ str; size",
+      "/(?<count>.)/ =~ str && size",
+      "/(?<count>.)/ =~ str if size",
+      "size if /(?<count>.)/ =~ str",
+      # for loops
+      "for count in size; end",
+      "for count in xs; size; end",
+      "for count in xs; end; size",
+      "for a, count in size; end",
+      "for obj.count in size; end",
+      # BEGIN / END
+      "BEGIN { count = 1 }; size",
+      "count = 1; BEGIN { size }",
+      "size; BEGIN { count = 1 }",
+      "END { count = 1 }; size",
+      "count = 1; END { size }",
+      "size; END { count = 1 }",
+      # Blocks, lambdas, block-local variables, and scope gates
+      "count = 1; xs.each { size }",
+      "xs.each { size }; count = 1",
+      "xs.each { |count = size| }",
+      "xs.each { |a = size; count| }",
+      "count = 1; xs.each { |a = size; count| }",
+      "xs.each { |; count| size }",
+      "count = 1; -> { size }",
+      "count = 1; def f; size; end",
+      "count = 1; class A; size; end",
+      "class A < (count = Object); size; end",
+      "class A < (count = Object); end; size",
+      "def (count = obj).f; size; end",
+      "def (count = obj).f; end; size",
+      # Conditionals, loops, rescue, pattern matching, defined?, heredocs
+      "count = 1 if size",
+      "size if (count = 1)",
+      "begin; size; end while (count = 1)",
+      "begin; count = 1; end while size",
+      "count = 1 rescue size",
+      "size rescue (count = 1)",
+      "begin; rescue size => count; end",
+      "begin; rescue => count; size; end",
+      "begin; rescue => count; end; size",
+      "case x; in count if size; end",
+      "case x; in { count: }; size; end",
+      "size => count",
+      "x => count; size",
+      "defined?(count = 1); size",
+      "<<~A + (count = 1).to_s\n  \#{size}\nA\n",
+      "count = 1; { size: }",
+      "count = { size: }"
+    ]
 
-    find_muts = Rbymtnts::Generator.for_mutators(["find_detect_swap"]).generate("lib/shadow.rb", source)
-    assert_equal [replace_once(source, "  find\n", "  detect\n")], find_muts.map { |m| m.apply(source) }
+    find_node_at = ->(root, name, offset) do
+      found = nil
+      walk = ->(n) do
+        if (n.is_a?(Prism::CallNode) || n.is_a?(Prism::LocalVariableReadNode)) && n.name == name && n.location.start_offset == offset
+          found = n
+        end
+        n.compact_child_nodes.each(&walk) unless found
+      end
+      walk.call(root)
+      found
+    end
+
+    snippets.each do |code|
+      orig = Prism.parse(code, version: Rbymtnts::Generator::PRISM_VERSION)
+      assert orig.success?, "Fixture must parse: #{code.inspect}"
+      idx = Rbymtnts::Mutators::LexicalScope::Index.build(orig.value)
+
+      size_nodes = []
+      walk = ->(n) do
+        size_nodes << n if n.is_a?(Prism::CallNode) && n.name == :size
+        n.compact_child_nodes.each(&walk)
+      end
+      walk.call(orig.value)
+      refute_empty size_nodes, "Fixture must contain `size` call: #{code.inspect}"
+
+      size_nodes.each do |size_node|
+        loc = size_node.message_loc
+        shorthand = code[loc.end_offset] == ":"
+        mutated = if shorthand
+          "#{code[0...loc.start_offset]}size: count#{code[(loc.end_offset + 1)..]}"
+        else
+          "#{code[0...loc.start_offset]}count#{code[loc.end_offset..]}"
+        end
+        target_offset = shorthand ? loc.start_offset + 6 : loc.start_offset
+        mut_res = Prism.parse(mutated, version: Rbymtnts::Generator::PRISM_VERSION)
+        mut_node = find_node_at.call(mut_res.value, :count, target_offset)
+        prism_defined = mut_node.is_a?(Prism::LocalVariableReadNode)
+        assert_equal prism_defined, idx.local_variable_defined?(size_node, :count),
+          "LexicalScope disagreed with Prism for #{code.inspect} (mutated: #{mutated.inspect})"
+      end
+    end
+
+    # A definition node itself is not preceded by its own definition, and unknown nodes return false.
+    prog = Prism.parse("count = 1\n", version: Rbymtnts::Generator::PRISM_VERSION).value
+    write_node = prog.statements.body.first
+    idx = Rbymtnts::Mutators::LexicalScope::Index.build(prog)
+    refute idx.local_variable_defined?(write_node, :count)
+
+    other_node = Prism.parse("size\n", version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first
+    refute idx.local_variable_defined?(other_node, :count)
   end
 
   def test_generator_resolve_prism_version_falls_back_when_versions_are_unsupported

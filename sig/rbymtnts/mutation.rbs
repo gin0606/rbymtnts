@@ -71,6 +71,8 @@ module Rbymtnts
     end
 
     module CallNameSwap
+      include LexicalScope
+
       @implicit_calls: Set[Prism::Node]?
 
       private
@@ -81,6 +83,7 @@ module Rbymtnts
       ) -> Array[[Prism::Location, String]]
       def record_implicit_calls: (Prism::ProgramNode program) -> Set[Prism::Node]
       def implicit_shorthand_call?: (Prism::CallNode node) -> bool
+      def shadowable_call?: (Prism::CallNode node) -> bool
     end
 
     module HeredocGuard
@@ -164,6 +167,7 @@ module Rbymtnts
         def lex_enter: (Prism::Node node) -> Integer
         def lex_exit: (Prism::Node node) -> Integer
         def scope_stack: (Prism::Node node) -> Array[Scope]
+        def local_variable_defined?: (Prism::Node node, Symbol name) -> bool
         def safe_to_remove?: (Prism::Node node, ?protect_all_writes: bool) -> bool
         def safe_to_remove_range?: (
           Prism::Node | Array[Prism::Node] roots,
@@ -223,6 +227,7 @@ module Rbymtnts
         Integer second_index,
         context_node: Prism::Node
       ) -> bool
+      def lexical_local_variable_defined?: (Prism::Node node, Symbol name) -> bool
     end
 
     module BodyStatements

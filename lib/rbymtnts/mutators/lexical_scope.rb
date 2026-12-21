@@ -220,6 +220,16 @@ module Rbymtnts
           @scope_map.fetch(node)
         end
 
+        def local_variable_defined?(node, name)
+          seq = @lex_enters[node]
+          return false unless seq
+
+          @scope_map.fetch(node).any? do |scope|
+            defs = scope.defs[name]
+            !defs.nil? && defs.fetch(0) < seq
+          end
+        end
+
         def safe_to_remove?(node, protect_all_writes: false)
           safe_to_remove_range?(node, lex_enter(node), lex_exit(node), protect_all_writes: protect_all_writes)
         end
@@ -392,6 +402,13 @@ module Rbymtnts
 
       def lexical_safe_to_swap?(items, first_index, second_index, context_node:)
         lexical_index_for(context_node).safe_to_swap_range?(items, first_index, second_index)
+      end
+
+      def lexical_local_variable_defined?(node, name)
+        index = @lexical_index
+        return false unless index
+
+        index.local_variable_defined?(node, name)
       end
     end
   end

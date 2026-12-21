@@ -26,14 +26,7 @@ module Rbymtnts
       end
 
       def mutate(node)
-        candidates = mutate_call_name(node, REPLACEMENTS)
-        return [] unless node.is_a?(Prism::CallNode)
-
-        candidates.map do |location, replacement|
-          # Unlike the bang name, a bare non-bang name reads a local variable of that name when one is
-          # in scope (`def a(save) = save!` -> `save`, `save! -1` -> `save - 1`), so the call keeps an
-          # explicit receiver unless parentheses already make it a call.
-          replacement = "self.#{replacement}" if node.receiver.nil? && node.opening_loc.nil?
+        mutate_call_name(node, REPLACEMENTS).map do |location, replacement|
           next_byte = location.copy(start_offset: location.end_offset, length: 1).slice.b
           [location, FUSING_BYTE.match?(next_byte) ? "#{replacement} " : replacement]
         end
