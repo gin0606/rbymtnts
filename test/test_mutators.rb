@@ -14984,8 +14984,20 @@ class TestMutators < Minitest::Test
       end
     RUBY
 
+    # Before Ruby 3.4, `it` is a method call rather than a block parameter
+    before_it_param = RUBY_VERSION < "3.4"
     generator = Rbymtnts::Generator.for_mutators(["block_body"])
-    assert_equal [], generator.generate("lib/exclusions.rb", source)
+    assert_equal(
+      if before_it_param
+        [
+          replace_once(source, "xs.each { puts it }", "xs.each { nil }"),
+          replace_once(source, "-> { it * 2 }", "-> { nil }")
+        ]
+      else
+        []
+      end,
+      generator.generate("lib/exclusions.rb", source).map { |m| m.apply(source) }
+    )
 
     # Implicit-param outer block is skipped, while nested explicit-param block is mutated (and vice versa)
     nested_implicit = <<~RUBY
@@ -15000,9 +15012,11 @@ class TestMutators < Minitest::Test
     assert_equal(
       [
         replace_once(nested_implicit, "{ |y| inner_a(y) }", "{ |y| nil }"),
+        *([replace_once(nested_implicit, "{ it; bar { |y| inner_b(y) } }", "{ nil }")] if before_it_param),
         replace_once(nested_implicit, "{ |y| inner_b(y) }", "{ |y| nil }"),
         replace_once(nested_implicit, "{ |x| bar { puts _1 } }", "{ |x| nil }"),
-        replace_once(nested_implicit, "{ |x| bar { puts it } }", "{ |x| nil }")
+        replace_once(nested_implicit, "{ |x| bar { puts it } }", "{ |x| nil }"),
+        *([replace_once(nested_implicit, "{ puts it }", "{ nil }")] if before_it_param)
       ],
       nested_mutations.map { |m| m.apply(nested_implicit) }
     )
@@ -15412,9 +15426,6 @@ class TestMutators < Minitest::Test
       def prior_param(x, a = (x = 1))
         x
       end
-      def self_assign(a = (a = 1))
-        a
-      end
       def reassigned(a = (x = 1))
         x = 2
         x
@@ -15427,8 +15438,20 @@ class TestMutators < Minitest::Test
       end
     RUBY
     lexical_allowed_mutations = generator.generate("lib/lex_allow.rb", lexical_allowed)
-    assert_equal 5, lexical_allowed_mutations.size
+    assert_equal 4, lexical_allowed_mutations.size
     assert_lexical_invariants(lexical_allowed, lexical_allowed_mutations)
+
+    # Prism with version: "3.3" rejects `def self_assign(a = (a = 1))` as a circular argument reference
+    if RUBY_VERSION >= "3.4"
+      self_assign = <<~RUBY
+        def self_assign(a = (a = 1))
+          a
+        end
+      RUBY
+      self_assign_mutations = generator.generate("lib/lex_self_assign.rb", self_assign)
+      assert_equal 1, self_assign_mutations.size
+      assert_lexical_invariants(self_assign, self_assign_mutations)
+    end
 
     # 4. Heredocs: defaults containing heredoc or spanning a same-line preceding heredoc are excluded
     heredoc_skipped = [
@@ -16261,11 +16284,13 @@ class TestMutators < Minitest::Test
       end
     RUBY
     imp_muts = Rbymtnts::Generator.for_mutators(["rescue_exception_removal"]).generate("lib/imp.rb", implicit_source)
+    before_it_param = RUBY_VERSION < "3.4"
     assert_equal(
       [
         [4, ", IndexError"],
         [10, "_1, "],
         [10, ", IndexError"],
+        *([[15, "it, "]] if before_it_param),
         [15, ", IndexError"],
         [21, "it, "],
         [21, ", IndexError"]
@@ -16717,7 +16742,8 @@ class TestMutators < Minitest::Test
       end
     RUBY
     imp_muts = Rbymtnts::Generator.for_mutators(["rescue_clause_removal"]).generate("lib/imp.rb", implicit_source)
-    assert_equal [9, 19, 24, 26, 31], imp_muts.map(&:start_line)
+    before_it_param = RUBY_VERSION < "3.4"
+    assert_equal [9, *([14] if before_it_param), 19, 24, 26, 31], imp_muts.map(&:start_line)
 
     # Rule 5: Heredoc contained in clause (exceptions/reference), outer heredoc crossed by clause (all 4 heredoc node types),
     # and =begin..=end in clause gap; non-heredoc `<<` strings and already-closed heredocs are allowed
