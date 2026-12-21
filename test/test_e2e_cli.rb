@@ -5705,10 +5705,46 @@ class TestE2ECLI < Minitest::Test
     end
   end
 
+  # SUSPECTED_BUG: real exe/rbymtnts with a closed stdout pipe currently exits 2
+  # with "Error: Broken pipe" on large --list output, and exits 0 on small
+  # buffered output (--version / --help). Expected behavior is exit 141 with
+  # empty stderr in both cases.
+  def test_suspected_bug_closed_stdout_pipe_e2e_behavior
+    Dir.mktmpdir do |dir|
+      body = (1..250).map { |i| "  def m#{i}; true; end" }.join("\n")
+      write_file(dir, "lib/many.rb", "class Many\n#{body}\nend\n")
+
+      list_err, list_status = run_cli_with_closed_stdout(["--list", "lib/many.rb"], chdir: dir)
+      assert_equal 2, list_status.exitstatus
+      assert_includes list_err, "Error:"
+
+      version_err, version_status = run_cli_with_closed_stdout(["--version"], chdir: dir)
+      assert_equal 0, version_status.exitstatus
+      assert_equal "", version_err
+    end
+  end
+
   private
 
   def run_cli(args, chdir:, env: {})
     Open3.capture3(env, RbConfig.ruby, EXE_PATH, *args, chdir: chdir)
+  end
+
+  def run_cli_with_closed_stdout(args, chdir:, env: {})
+    r_out, w_out = IO.pipe
+    r_err, w_err = IO.pipe
+    r_out.close
+    pid = Process.spawn(env, RbConfig.ruby, EXE_PATH, *args, chdir: chdir, out: w_out, err: w_err)
+    w_out.close
+    w_err.close
+    stderr = r_err.read
+    _, status = Process.wait2(pid)
+    [stderr, status]
+  ensure
+    r_out&.close unless r_out&.closed?
+    w_out&.close unless w_out&.closed?
+    r_err&.close unless r_err&.closed?
+    w_err&.close unless w_err&.closed?
   end
 
   def assert_progress_only_stderr(stderr, expected_total:, workers:)

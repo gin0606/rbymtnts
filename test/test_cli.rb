@@ -2481,7 +2481,118 @@ class TestCLI < Minitest::Test
     end
   end
 
+  # SUSPECTED_BUG: stdout EPIPE currently falls into CLI#run's generic rescue
+  # (exit 2 with "Error:" on stderr) or silently exits 0 when buffered (< 8KB)
+  # without flushing. Expected behavior is exit 141 (128 + SIGPIPE) with no
+  # "Error:" output or timeout warning on stderr.
+  def test_suspected_bug_stdout_epipe_returns_error_or_unflushed_ok
+    Dir.mktmpdir do |dir|
+      write_file(dir, "lib/flag.rb", "def flag\n  true\nend\n")
+      write_file(dir, "lib/looper.rb", <<~RUBY)
+        class Looper
+          def self.run(flag, delay)
+            if flag
+              _ = sleep(delay)
+              :waited
+            else
+              :skipped
+            end
+          end
+        end
+      RUBY
+      write_file(dir, "test_looper.rb", <<~RUBY)
+        require_relative "lib/looper"
+        abort unless Looper.run(true, 0.0) == :waited
+        abort unless Looper.run(false, 2.0) == :skipped
+      RUBY
+      looper_cmd = "#{RbConfig.ruby} --disable-gems test_looper.rb"
+      always_pass_cmd = "#{RbConfig.ruby} --disable-gems -e 'exit 0'"
+
+      [["--help"], ["--version"]].each do |argv|
+        with_broken_pipe(sync: true) do |broken_out|
+          err = StringIO.new
+          code = Rbymtnts::CLI.run(argv, stdout: broken_out, stderr: err, root: dir)
+          assert_equal 2, code
+          assert_includes err.string, "Error:"
+        end
+      end
+
+      [["--list", "lib/flag.rb"], ["--list", "--format", "json", "lib/flag.rb"]].each do |argv|
+        with_broken_pipe(sync: true) do |broken_out|
+          err = StringIO.new
+          code = Rbymtnts::CLI.run(argv, stdout: broken_out, stderr: err, root: dir)
+          assert_equal 2, code
+          assert_includes err.string, "Error:"
+        end
+      end
+
+      [
+        ["--test-command", always_pass_cmd, "lib/flag.rb"],
+        ["--test-command", always_pass_cmd, "--format", "json", "lib/flag.rb"]
+      ].each do |argv|
+        with_broken_pipe(sync: true) do |broken_out|
+          err = StringIO.new
+          code = Rbymtnts::CLI.run(argv, stdout: broken_out, stderr: err, root: dir)
+          assert_equal 2, code
+          assert_includes err.string, "Error:"
+        end
+      end
+
+      [
+        ["--test-command", looper_cmd, "--timeout", "0.5", "lib/looper.rb"],
+        ["--test-command", looper_cmd, "--timeout", "0.5", "--format", "json", "lib/looper.rb"]
+      ].each do |argv|
+        with_broken_pipe(sync: true) do |broken_out|
+          err = StringIO.new
+          code = Rbymtnts::CLI.run(argv, stdout: broken_out, stderr: err, root: dir)
+          assert_equal 2, code
+          assert_includes err.string, "Error:"
+          refute_includes err.string, "Warning:"
+        end
+      end
+
+      with_broken_pipe(sync: false) do |buffered_out|
+        err = StringIO.new
+        code = Rbymtnts::CLI.run(["--version"], stdout: buffered_out, stderr: err, root: dir)
+        assert_equal 0, code
+        assert_equal "", err.string
+      end
+    end
+  end
+
+  def test_output_jsonl_epipe_returns_error_exit_2
+    Dir.mktmpdir do |dir|
+      write_file(dir, "lib/flag.rb", "true\n")
+      path = File.join(dir, "results.jsonl")
+      err = StringIO.new
+      code = at_jsonl_write(:write_summary, -> { raise Errno::EPIPE }) do
+        Rbymtnts::CLI.run(
+          ["--test-command", "#{RbConfig.ruby} --disable-gems -e 'exit 0'", "--output-jsonl", path],
+          stdout: StringIO.new,
+          stderr: err,
+          root: dir
+        )
+      end
+
+      assert_equal 2, code
+      assert_includes err.string, "Error:"
+    end
+  end
+
   private
+
+  def with_broken_pipe(sync:)
+    r, w = IO.pipe
+    r.close
+    w.sync = sync
+    yield w
+  ensure
+    begin
+      w&.close unless w&.closed?
+    rescue Errno::EPIPE
+      nil
+    end
+  end
 
   def at_jsonl_write(method, action, &block)
     trace = TracePoint.new(:call) do |event|
