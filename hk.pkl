@@ -1,22 +1,29 @@
 amends "hk:/Config.pkl"
 
-// Run the checks of `bundle exec rake` on every commit. The steps have no
-// glob because files such as the Rakefile, Steepfile and gemspec also change
-// their results.
+exclude = List(".axon", "*.md")
+
+// Each step sets `glob = "**"` instead of omitting `glob` (which would still
+// run when `exclude` leaves zero files) or listing per-step globs (since files
+// such as Rakefile, Steepfile, and gemspec also affect the results).
+steps {
+  ["test"] {
+    glob = "**"
+    check = "bundle exec rake test"
+  }
+  ["standard"] {
+    glob = "**"
+    check = "bundle exec rake standard"
+    fix = "bundle exec rake standard:fix"
+  }
+  ["steep"] {
+    glob = "**"
+    check = "bundle exec rake steep"
+  }
+}
+
 hooks {
   ["pre-commit"] {
-    // Check what is staged, not the working tree.
-    stash = "git"
-    steps {
-      ["test"] {
-        check = "bundle exec rake test"
-      }
-      ["standard"] {
-        check = "bundle exec rake standard"
-      }
-      ["steep"] {
-        check = "bundle exec rake steep"
-      }
-    }
+    // Inherits `stash = "git"` and `steps` from top-level `steps`.
+    fix = false
   }
 }
