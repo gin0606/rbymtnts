@@ -8,21 +8,15 @@ Runner-agnostic, [Prism](https://ruby.github.io/prism/)-based mutation testing f
 
 Requires Ruby `>= 3.3.0`.
 
-Add `rbymtnts` to your `Gemfile`:
+`rbymtnts` is not published on RubyGems.org. Install it directly from GitHub by pinning a commit SHA in your `Gemfile`:
 
 ```ruby
 group :development, :test do
-  gem "rbymtnts", require: false
+  gem "rbymtnts", github: "gin0606/rbymtnts", ref: "<commit-sha>", require: false
 end
 ```
 
-Or install directly from GitHub:
-
-```ruby
-group :development, :test do
-  gem "rbymtnts", github: "gin0606/rbymtnts", require: false
-end
-```
+Omit `ref:` to track the `main` branch instead.
 
 Then run:
 
