@@ -55,20 +55,31 @@ jobs:
       - run: bundle exec rake standard
       - run: bundle exec rake steep
 
+  verify-lockfile:
+    runs-on: ubuntu-slim
+    name: Verify actions lockfile
+    steps:
+      - uses: actions/checkout@v6.1.0
+        with:
+          persist-credentials: false
+      - uses: github/gh-actions-lock@verify/v0.5.1
+
   required-checks:
     name: Required checks
     runs-on: ubuntu-latest
     needs:
       - test
       - lint
+      - verify-lockfile
     if: always()
     steps:
       - name: Verify required jobs succeeded
         env:
           TEST_RESULT: ${{ needs.test.result }}
           LINT_RESULT: ${{ needs.lint.result }}
+          VERIFY_LOCKFILE_RESULT: ${{ needs.verify-lockfile.result }}
         run: |
-          if [ "$TEST_RESULT" != "success" ] || [ "$LINT_RESULT" != "success" ]; then
-            echo "Required checks failed: test=$TEST_RESULT, lint=$LINT_RESULT" >&2
+          if [ "$TEST_RESULT" != "success" ] || [ "$LINT_RESULT" != "success" ] || [ "$VERIFY_LOCKFILE_RESULT" != "success" ]; then
+            echo "Required checks failed: test=$TEST_RESULT, lint=$LINT_RESULT, verify-lockfile=$VERIFY_LOCKFILE_RESULT" >&2
             exit 1
           fi
