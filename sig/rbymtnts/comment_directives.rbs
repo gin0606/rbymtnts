@@ -13,16 +13,29 @@ module Rbymtnts
       def initialize: (line: Integer, ?reason: String?) -> void
     end
 
+    class HeredocSpan
+      @start_offset: Integer
+      @end_offset: Integer
+      attr_reader opener_line: Integer
+
+      def initialize: (start_offset: Integer, end_offset: Integer, opener_line: Integer) -> void
+      def contains?: (Integer start_offset, Integer end_offset) -> bool
+    end
+
     @line_disables: Hash[Integer, Hash[String, Directive]]
     @block_transitions: Array[[Integer, Hash[String, Directive]]]
     @non_code_lines: Set[Integer]
+    @heredoc_spans: Array[HeredocSpan]
 
     def self.parse: (String source_bytes, ?file_path: String?) -> CommentDirectives
     private def self.new: (
       line_disables: Hash[Integer, Hash[String, Directive]],
       block_transitions: Array[[Integer, Hash[String, Directive]]],
-      non_code_lines: Set[Integer]
+      non_code_lines: Set[Integer],
+      heredoc_spans: Array[HeredocSpan]
     ) -> CommentDirectives
+    private def self.collect_heredoc_spans: (Prism::Node root, Hash[Integer, Hash[String, Directive]] line_disables) -> Array[HeredocSpan]
+    private def self.heredoc_span_for: (Prism::Node node, Hash[Integer, Hash[String, Directive]] line_disables) -> HeredocSpan?
     private def self.blank_lines: (String binary) -> Set[Integer]
     private def self.standalone_comment?: (String binary, Prism::Location location) -> bool
     private def self.parse_directive: (String text, standalone: bool, file_path: String?, line: Integer) -> [String, Array[String], String?]
@@ -32,7 +45,8 @@ module Rbymtnts
     def initialize: (
       line_disables: Hash[Integer, Hash[String, Directive]],
       block_transitions: Array[[Integer, Hash[String, Directive]]],
-      non_code_lines: Set[Integer]
+      non_code_lines: Set[Integer],
+      heredoc_spans: Array[HeredocSpan]
     ) -> void
 
     def directive_for: (Integer line, String mutator) -> Directive?
@@ -43,6 +57,8 @@ module Rbymtnts
     private
 
     def directive_for_mutation: (Mutation mutation) -> Directive?
+    def whole_body_directive: (Mutation mutation, String mutator) -> Directive?
+    def heredoc_opener_directive: (Mutation mutation, String mutator) -> Directive?
     def block_mutators_at: (Integer line) -> Hash[String, Directive]?
   end
 end

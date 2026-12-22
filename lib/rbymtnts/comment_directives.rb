@@ -19,6 +19,20 @@ module Rbymtnts
       end
     end
 
+    class HeredocSpan
+      attr_reader :opener_line
+
+      def initialize(start_offset:, end_offset:, opener_line:)
+        @start_offset = start_offset
+        @end_offset = end_offset
+        @opener_line = opener_line
+      end
+
+      def contains?(start_offset, end_offset)
+        @start_offset <= start_offset && end_offset <= @end_offset
+      end
+    end
+
     def self.parse(source_bytes, file_path: nil)
       binary = source_bytes.b
       parse_result = Generator.parse_source(binary, file_path: file_path)
@@ -76,12 +90,57 @@ module Rbymtnts
       end
 
       frozen_line_disables = line_disables.transform_values { |map| map.freeze }.freeze
+      heredoc_spans = collect_heredoc_spans(parse_result.value, frozen_line_disables)
       new(
         line_disables: frozen_line_disables,
         block_transitions: block_transitions.freeze,
-        non_code_lines: non_code_lines.freeze
+        non_code_lines: non_code_lines.freeze,
+        heredoc_spans: heredoc_spans
       )
     end
+
+    def self.collect_heredoc_spans(root, line_disables)
+      spans = [] #: Array[HeredocSpan]
+      return spans.freeze if line_disables.empty?
+
+      stack = [root] #: Array[Prism::Node]
+      while (node = stack.pop)
+        span = heredoc_span_for(node, line_disables)
+        spans << span if span
+
+        stack.concat(node.compact_child_nodes)
+      end
+      spans.reverse!
+      spans.freeze
+    end
+    private_class_method :collect_heredoc_spans
+
+    def self.heredoc_span_for(node, line_disables)
+      first = case node
+      when Prism::StringNode, Prism::XStringNode
+        node.content_loc
+      when Prism::InterpolatedStringNode, Prism::InterpolatedXStringNode
+        node.parts.first&.location
+      else
+        return nil
+      end
+
+      opening = node.opening_loc
+      return nil if opening.nil? || !opening.slice.start_with?("<<")
+
+      opener_line = opening.start_line
+      return nil unless line_disables.key?(opener_line)
+
+      closing = node.closing_loc
+      return nil unless first && closing
+
+      start_offset = first.start_offset - first.start_column
+      end_offset = closing.start_offset
+      return nil if end_offset <= start_offset
+
+      HeredocSpan.new(start_offset: start_offset, end_offset: end_offset, opener_line: opener_line)
+    end
+    private_class_method :heredoc_span_for
 
     def self.blank_lines(binary)
       lines = Set.new #: Set[Integer]
@@ -155,10 +214,11 @@ module Rbymtnts
 
     private_class_method :new
 
-    def initialize(line_disables:, block_transitions:, non_code_lines:)
+    def initialize(line_disables:, block_transitions:, non_code_lines:, heredoc_spans:)
       @line_disables = line_disables
       @block_transitions = block_transitions
       @non_code_lines = non_code_lines
+      @heredoc_spans = heredoc_spans
     end
 
     def directive_for(line, mutator)
@@ -194,21 +254,42 @@ module Rbymtnts
       mutator = mutation.mutator
       def_line = mutation.def_line
       if def_line
-        def_directive = directive_for(def_line, mutator)
-        return def_directive if def_directive
-
-        code_lines = (mutation.start_line..mutation.end_line).reject { |line| @non_code_lines.include?(line) }
-        first_directive = nil #: Directive?
-        code_lines.each do |line|
-          directive = directive_for(line, mutator)
-          return nil unless directive
-
-          first_directive ||= directive
-        end
-        first_directive
-      else
-        directive_for(mutation.start_line, mutator) || directive_for(mutation.end_line, mutator)
+        return directive_for(def_line, mutator) ||
+            whole_body_directive(mutation, mutator) ||
+            heredoc_opener_directive(mutation, mutator)
       end
+
+      if (heredoc_directive = heredoc_opener_directive(mutation, mutator))
+        return @line_disables[mutation.start_line]&.[](mutator) ||
+            @line_disables[mutation.end_line]&.[](mutator) ||
+            heredoc_directive
+      end
+
+      directive_for(mutation.start_line, mutator) || directive_for(mutation.end_line, mutator)
+    end
+
+    def whole_body_directive(mutation, mutator)
+      code_lines = (mutation.start_line..mutation.end_line).reject { |line| @non_code_lines.include?(line) }
+      first_directive = nil #: Directive?
+      code_lines.each do |line|
+        directive = directive_for(line, mutator)
+        return nil unless directive
+
+        first_directive ||= directive
+      end
+      first_directive
+    end
+
+    def heredoc_opener_directive(mutation, mutator)
+      start_offset = mutation.start_offset
+      end_offset = mutation.end_offset
+      @heredoc_spans.each do |span|
+        next unless span.contains?(start_offset, end_offset)
+
+        directive = @line_disables.fetch(span.opener_line)[mutator]
+        return directive if directive
+      end
+      nil
     end
 
     def block_mutators_at(line)

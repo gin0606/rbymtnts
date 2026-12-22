@@ -563,7 +563,7 @@ class TestCommentDirectives < Minitest::Test
           d \#{name}
         EOS
         # rbymtnts:enable heredoc, string_interpolation
-        e = <<~EOS # rbymtnts:disable heredoc -- the mutations are on the body lines, not this one
+        e = <<~EOS # rbymtnts:disable heredoc -- opener inline ignores heredoc body only
           e \#{name}
         EOS
         [a, b, c, d, e]
@@ -578,13 +578,12 @@ class TestCommentDirectives < Minitest::Test
       [
         [5, "string_interpolation", "\#{name}"],
         [5, "string_interpolation", "\"c\#{name}\""],
-        [12, "string_interpolation", "\#{name}"],
-        [12, "heredoc", "    e \#{name}\n"]
+        [12, "string_interpolation", "\#{name}"]
       ],
       active.map { |m| [m.start_line, m.mutator, m.original] }
     )
-    # Ignored: inline(2) + next-line(2) + block around the heredoc(heredoc 1 + string_interpolation 1) = 6
-    assert_equal 6, ignored_count
+    # Ignored: inline(2) + next-line(2) + block around the heredoc(heredoc 1 + string_interpolation 1) + opener inline(heredoc 1) = 7
+    assert_equal 7, ignored_count
   end
 
   def test_directives_ignore_rails_scope_removal_inline_next_line_block_and_multiline
@@ -1404,5 +1403,606 @@ class TestCommentDirectives < Minitest::Test
     assert_equal 2, euc_match.directive_line
     assert_equal "日本語の理由", euc_match.reason
     assert_equal Encoding::UTF_8, euc_match.reason.encoding
+  end
+
+  def test_heredoc_opener_inline_and_next_line_directives_cover_all_body_mutation_types
+    source = <<~'RUBY'
+      class HeredocCases
+        def inline_specific_and_all(x)
+          a = <<EOS # rbymtnts:disable heredoc -- plain inline specific
+      plain #{x + 1}
+      EOS
+          b = <<-'EOS' # rbymtnts:disable -- dash quoted inline all
+            quoted body
+          EOS
+          c = <<~EOS # rbymtnts:disable string_interpolation -- squiggly interp inline specific
+            val #{x + 2}
+          EOS
+          d = <<~"EOS" # rbymtnts:disable -- double-quoted inline all
+            val #{x + 3}
+          EOS
+          e = User.order(<<~SQL) # rbymtnts:disable rails_ar_order -- order inline specific
+            created_at DESC
+          SQL
+          f = User.order(Arel.sql(<<~SQL)) # rbymtnts:disable -- arel inline all
+            score ASC
+          SQL
+          g = <<~EOS # rbymtnts:disable numeric_literal, arithmetic -- expr inline specific
+            sum #{1 + 2}
+          EOS
+          h = <<~`CMD` # rbymtnts:disable numeric_literal, arithmetic -- backtick inline specific
+            echo #{3 + 4}
+          CMD
+          i = <<`CMD` # rbymtnts:disable -- backtick inline all
+      echo #{5 + 6}
+      CMD
+          j = <<-`CMD` # rbymtnts:disable -- plain backtick no interpolation
+            echo static
+          CMD
+          [a, b, c, d, e, f, g, h, i, j]
+        end
+
+        def next_line_specific_and_all(x)
+          # rbymtnts:disable-next-line heredoc -- plain next-line specific
+          a = <<EOS
+      plain #{x + 1}
+      EOS
+          # rbymtnts:disable-next-line -- dash next-line all
+          b = <<-EOS
+            val #{x + 2}
+          EOS
+          # rbymtnts:disable-next-line string_interpolation -- interp next-line specific
+          c = <<~EOS
+            val #{x + 3}
+          EOS
+          # rbymtnts:disable-next-line rails_ar_order -- order next-line specific
+          d = User.order(<<~SQL)
+            created_at DESC
+          SQL
+          # rbymtnts:disable-next-line -- arel next-line all
+          e = User.order(Arel.sql(<<~SQL))
+            score ASC
+          SQL
+          # rbymtnts:disable-next-line numeric_literal, arithmetic -- expr next-line specific
+          f = <<~EOS
+            sum #{1 + 2}
+          EOS
+          # rbymtnts:disable-next-line numeric_literal, arithmetic -- backtick next-line specific
+          g = <<~`CMD`
+            echo #{3 + 4}
+          CMD
+          # rbymtnts:disable-next-line -- backtick next-line all
+          h = <<-`CMD`
+            echo #{5 + 6}
+          CMD
+          [a, b, c, d, e, f, g, h]
+        end
+
+        def method_body_inside_heredoc
+          a = <<~EOS # rbymtnts:disable method_body -- opener disables inner def
+            #{
+              def inner_by_opener
+                1 + 2
+              end
+            }
+          EOS
+          b = <<~EOS # rbymtnts:disable method_body -- opener loses to def line
+            #{
+              def inner_by_def_line # rbymtnts:disable method_body -- inner def wins
+                3 + 4
+              end
+            }
+          EOS
+          [a, b]
+        end
+      end
+    RUBY
+
+    directives = Rbymtnts::CommentDirectives.parse(source, file_path: "lib/heredoc_cases.rb")
+    generator = Rbymtnts::Generator.for_mutators(%w[heredoc string_interpolation rails_ar_order numeric_literal arithmetic method_body])
+    mutations = generator.generate("lib/heredoc_cases.rb", source)
+
+    find_all = ->(scope, line, mutator) {
+      found = mutations.select { |m| m.method_scope == scope && m.start_line == line && m.mutator == mutator }
+      refute_empty found, "Expected #{mutator} mutation in #{scope} on line #{line}"
+      found
+    }
+
+    assert_ignored_with = ->(scope, line, mutator, expected_dir_line, expected_reason) {
+      find_all.call(scope, line, mutator).each do |mut|
+        assert directives.ignored?(mut), "Expected #{mutator} on line #{line} to be ignored"
+        match = directives.ignore_match(mut)
+        refute_nil match
+        assert_equal "inline_directive", match.source
+        assert_equal expected_dir_line, match.directive_line
+        assert_equal expected_reason, match.reason
+      end
+    }
+
+    assert_not_ignored = ->(scope, line, mutator) {
+      find_all.call(scope, line, mutator).each do |mut|
+        refute directives.ignored?(mut), "Expected #{mutator} on line #{line} NOT to be ignored"
+        assert_nil directives.ignore_match(mut)
+      end
+    }
+
+    # --- inline_specific_and_all ---
+    s1 = "HeredocCases#inline_specific_and_all"
+    assert_ignored_with.call(s1, 4, "heredoc", 3, "plain inline specific")
+    assert_not_ignored.call(s1, 4, "string_interpolation")
+    assert_not_ignored.call(s1, 4, "arithmetic")
+    assert_not_ignored.call(s1, 4, "numeric_literal")
+
+    assert_ignored_with.call(s1, 7, "heredoc", 6, "dash quoted inline all")
+
+    assert_ignored_with.call(s1, 10, "string_interpolation", 9, "squiggly interp inline specific")
+    assert_not_ignored.call(s1, 10, "heredoc")
+    assert_not_ignored.call(s1, 10, "arithmetic")
+
+    assert_ignored_with.call(s1, 13, "heredoc", 12, "double-quoted inline all")
+    assert_ignored_with.call(s1, 13, "string_interpolation", 12, "double-quoted inline all")
+    assert_ignored_with.call(s1, 13, "arithmetic", 12, "double-quoted inline all")
+    assert_ignored_with.call(s1, 13, "numeric_literal", 12, "double-quoted inline all")
+
+    assert_ignored_with.call(s1, 16, "rails_ar_order", 15, "order inline specific")
+    assert_not_ignored.call(s1, 16, "heredoc")
+
+    assert_ignored_with.call(s1, 19, "rails_ar_order", 18, "arel inline all")
+    assert_ignored_with.call(s1, 19, "heredoc", 18, "arel inline all")
+
+    assert_ignored_with.call(s1, 22, "numeric_literal", 21, "expr inline specific")
+    assert_ignored_with.call(s1, 22, "arithmetic", 21, "expr inline specific")
+    assert_not_ignored.call(s1, 22, "heredoc")
+    assert_not_ignored.call(s1, 22, "string_interpolation")
+
+    assert_ignored_with.call(s1, 25, "numeric_literal", 24, "backtick inline specific")
+    assert_ignored_with.call(s1, 25, "arithmetic", 24, "backtick inline specific")
+
+    assert_ignored_with.call(s1, 28, "numeric_literal", 27, "backtick inline all")
+    assert_ignored_with.call(s1, 28, "arithmetic", 27, "backtick inline all")
+
+    # Plain non-interpolated backtick heredoc (Prism::XStringNode) body byte range
+    xstring_body_offset = source.byteindex("echo static")
+    xstring_mut = Rbymtnts::Mutation.new(
+      file_path: "lib/heredoc_cases.rb",
+      mutator: "string_literal",
+      start_offset: xstring_body_offset,
+      end_offset: xstring_body_offset + "echo static".bytesize,
+      start_line: 31,
+      end_line: 31,
+      original: "echo static",
+      replacement: "",
+      before_lines: ["      echo static"],
+      after_lines: ["      "]
+    )
+    xstring_match = directives.ignore_match(xstring_mut)
+    refute_nil xstring_match
+    assert_equal 30, xstring_match.directive_line
+    assert_equal "plain backtick no interpolation", xstring_match.reason
+
+    # --- next_line_specific_and_all ---
+    s2 = "HeredocCases#next_line_specific_and_all"
+    assert_ignored_with.call(s2, 39, "heredoc", 37, "plain next-line specific")
+    assert_not_ignored.call(s2, 39, "string_interpolation")
+    assert_not_ignored.call(s2, 39, "arithmetic")
+
+    assert_ignored_with.call(s2, 43, "heredoc", 41, "dash next-line all")
+    assert_ignored_with.call(s2, 43, "string_interpolation", 41, "dash next-line all")
+    assert_ignored_with.call(s2, 43, "arithmetic", 41, "dash next-line all")
+    assert_ignored_with.call(s2, 43, "numeric_literal", 41, "dash next-line all")
+
+    assert_ignored_with.call(s2, 47, "string_interpolation", 45, "interp next-line specific")
+    assert_not_ignored.call(s2, 47, "heredoc")
+    assert_not_ignored.call(s2, 47, "arithmetic")
+
+    assert_ignored_with.call(s2, 51, "rails_ar_order", 49, "order next-line specific")
+    assert_not_ignored.call(s2, 51, "heredoc")
+
+    assert_ignored_with.call(s2, 55, "rails_ar_order", 53, "arel next-line all")
+    assert_ignored_with.call(s2, 55, "heredoc", 53, "arel next-line all")
+
+    assert_ignored_with.call(s2, 59, "numeric_literal", 57, "expr next-line specific")
+    assert_ignored_with.call(s2, 59, "arithmetic", 57, "expr next-line specific")
+    assert_not_ignored.call(s2, 59, "heredoc")
+
+    assert_ignored_with.call(s2, 63, "numeric_literal", 61, "backtick next-line specific")
+    assert_ignored_with.call(s2, 63, "arithmetic", 61, "backtick next-line specific")
+
+    assert_ignored_with.call(s2, 67, "numeric_literal", 65, "backtick next-line all")
+    assert_ignored_with.call(s2, 67, "arithmetic", 65, "backtick next-line all")
+
+    # --- method_body inside heredoc ---
+    mb_opener = mutations.find { |m| m.method_scope == "HeredocCases#inner_by_opener" && m.mutator == "method_body" }
+    refute_nil mb_opener
+    mb_opener_match = directives.ignore_match(mb_opener)
+    assert_equal 73, mb_opener_match.directive_line
+    assert_equal "opener disables inner def", mb_opener_match.reason
+
+    mb_def = mutations.find { |m| m.method_scope == "HeredocCases#inner_by_def_line" && m.mutator == "method_body" }
+    refute_nil mb_def
+    mb_def_match = directives.ignore_match(mb_def)
+    assert_equal 82, mb_def_match.directive_line
+    assert_equal "inner def wins", mb_def_match.reason
+  end
+
+  def test_heredoc_opener_covers_multiple_heredocs_on_same_line_and_multiline_bodies
+    source = <<~'RUBY'
+      def multi
+        pair_inline = [<<~A, <<~B] # rbymtnts:disable -- both inline
+          first line
+          a #{1 + 2}
+        A
+          second line
+          b #{3 + 4}
+        B
+        # rbymtnts:disable-next-line heredoc -- both next-line heredoc only
+        pair_next = [<<~C, <<~D]
+          c #{5 + 6}
+        C
+          d #{7 + 8}
+        D
+        [pair_inline, pair_next]
+      end
+    RUBY
+
+    directives = Rbymtnts::CommentDirectives.parse(source, file_path: "lib/multi.rb")
+    mutations = Rbymtnts::Generator.for_mutators(%w[heredoc string_interpolation arithmetic]).generate("lib/multi.rb", source)
+
+    # First pair: all mutations in both A (lines 3-4) and B (lines 6-7) ignored with line 2
+    [3, 4, 6, 7].each do |line|
+      line_muts = mutations.select { |m| m.start_line == line }
+      refute_empty line_muts, "Expected mutations on line #{line}"
+      line_muts.each do |mut|
+        match = directives.ignore_match(mut)
+        refute_nil match, "Expected #{mut.mutator} on line #{line} to be ignored"
+        assert_equal 2, match.directive_line
+        assert_equal "both inline", match.reason
+      end
+    end
+
+    # Second pair: heredoc on C (line 11) and D (line 13) ignored with line 9; arithmetic & interpolation remain active
+    [11, 13].each do |line|
+      heredoc_mut = mutations.find { |m| m.start_line == line && m.mutator == "heredoc" }
+      refute_nil heredoc_mut
+      match = directives.ignore_match(heredoc_mut)
+      assert_equal 9, match.directive_line
+      assert_equal "both next-line heredoc only", match.reason
+
+      %w[string_interpolation arithmetic].each do |mutator|
+        other = mutations.find { |m| m.start_line == line && m.mutator == mutator }
+        refute_nil other
+        assert_nil directives.ignore_match(other)
+      end
+    end
+  end
+
+  def test_nested_heredoc_opener_precedence_and_outer_fallback
+    source = <<~'RUBY'
+      def nested
+        with_inner_directive = <<~OUTER # rbymtnts:disable -- outer reason
+          outer #{1 + 2}
+          #{
+            <<~INNER # rbymtnts:disable arithmetic -- inner arithmetic only
+              inner #{3 + 4}
+            INNER
+          }
+        OUTER
+
+        with_inner_next_line = <<~OUTER # rbymtnts:disable -- outer next-line fallback
+          #{
+            # rbymtnts:disable-next-line -- inner next-line wins
+            <<~INNER
+              inner #{5 + 6}
+            INNER
+          }
+        OUTER
+
+        single_line_inner = <<~OUTER # rbymtnts:disable -- outer covers single-line inner
+          #{<<~INNER}
+            inner #{7 + 8}
+          INNER
+        OUTER
+
+        multiline_inner_no_directive = <<~OUTER # rbymtnts:disable -- outer covers multi-line inner
+          #{
+            <<~INNER
+              inner #{9 + 10}
+            INNER
+          }
+        OUTER
+
+        [with_inner_directive, with_inner_next_line, single_line_inner, multiline_inner_no_directive]
+      end
+    RUBY
+
+    directives = Rbymtnts::CommentDirectives.parse(source, file_path: "lib/nested.rb")
+    mutations = Rbymtnts::Generator.for_mutators(%w[heredoc string_interpolation arithmetic numeric_literal]).generate("lib/nested.rb", source)
+
+    match_for = ->(line, mutator) {
+      mut = mutations.find { |m| m.start_line == line && m.mutator == mutator }
+      refute_nil mut, "Expected #{mutator} on line #{line}"
+      directives.ignore_match(mut)
+    }
+
+    # Outer expression uses outer directive
+    m_outer_arith = match_for.call(3, "arithmetic")
+    assert_equal 2, m_outer_arith.directive_line
+    assert_equal "outer reason", m_outer_arith.reason
+
+    # Inner arithmetic matches inner opener (line 5)
+    m_inner_arith = match_for.call(6, "arithmetic")
+    assert_equal 5, m_inner_arith.directive_line
+    assert_equal "inner arithmetic only", m_inner_arith.reason
+
+    # Inner numeric_literal & inner heredoc don't match inner's arithmetic-only directive -> fall back to outer (line 2)
+    m_inner_num = match_for.call(6, "numeric_literal")
+    assert_equal 2, m_inner_num.directive_line
+    assert_equal "outer reason", m_inner_num.reason
+
+    m_inner_hd = match_for.call(6, "heredoc")
+    assert_equal 2, m_inner_hd.directive_line
+    assert_equal "outer reason", m_inner_hd.reason
+
+    # Inner disable-next-line (line 13) wins over outer (line 11)
+    %w[heredoc string_interpolation arithmetic numeric_literal].each do |mutator|
+      m = match_for.call(15, mutator)
+      assert_equal 13, m.directive_line
+      assert_equal "inner next-line wins", m.reason
+    end
+
+    # Single-line #{<<~INNER} has no directive on line 21 -> outer (line 20) applies
+    %w[heredoc string_interpolation arithmetic numeric_literal].each do |mutator|
+      m = match_for.call(22, mutator)
+      assert_equal 20, m.directive_line
+      assert_equal "outer covers single-line inner", m.reason
+    end
+
+    # Multi-line <<~INNER with no directive -> outer (line 26) applies
+    %w[heredoc string_interpolation arithmetic numeric_literal].each do |mutator|
+      m = match_for.call(29, mutator)
+      assert_equal 26, m.directive_line
+      assert_equal "outer covers multi-line inner", m.reason
+    end
+  end
+
+  def test_heredoc_directive_precedence_and_block_reenable_inside_interpolation
+    source = <<~'RUBY'
+      def precedence(a, b)
+        # rbymtnts:disable -- outer block
+        x = <<~EOS # rbymtnts:disable arithmetic, conditional -- opener line
+          #{
+            1 + 2 # rbymtnts:disable arithmetic -- inner inline wins
+          }
+          #{
+            # rbymtnts:disable-next-line arithmetic -- inner next-line wins
+            3 + 4
+          }
+          #{
+            5 + 6
+          }
+          #{
+            true
+          }
+          #{
+            if a &&
+               b # rbymtnts:disable conditional -- multiline end-line wins
+              1
+            end
+          }
+          #{
+            if a && # rbymtnts:disable conditional -- multiline start-line wins
+               b # rbymtnts:disable conditional -- multiline end-line loses
+              1
+            end
+          }
+        EOS
+        # rbymtnts:enable
+
+        # rbymtnts:disable boolean -- block before heredoc
+        y = <<~EOS # rbymtnts:disable heredoc -- opener disables heredoc only
+          #{
+            # rbymtnts:enable boolean
+            true
+          }
+        EOS
+        # rbymtnts:enable
+
+        # rbymtnts:disable boolean -- block without opener directive
+        z = <<~EOS
+          #{
+            # rbymtnts:enable boolean
+            false
+          }
+        EOS
+        # rbymtnts:enable
+
+        [x, y, z]
+      end
+    RUBY
+
+    directives = Rbymtnts::CommentDirectives.parse(source, file_path: "lib/precedence.rb")
+    mutations = Rbymtnts::Generator.for_mutators(%w[heredoc arithmetic boolean conditional]).generate("lib/precedence.rb", source)
+
+    match_for = ->(line, mutator) {
+      mut = mutations.find { |m| m.start_line == line && m.mutator == mutator }
+      refute_nil mut, "Expected #{mutator} on line #{line}"
+      directives.ignore_match(mut)
+    }
+
+    # 1. Inner inline (line 5) > opener (line 3) > outer block (line 2)
+    m5 = match_for.call(5, "arithmetic")
+    assert_equal 5, m5.directive_line
+    assert_equal "inner inline wins", m5.reason
+
+    # 2. Inner disable-next-line (line 8) > opener (line 3) > outer block (line 2)
+    m9 = match_for.call(9, "arithmetic")
+    assert_equal 8, m9.directive_line
+    assert_equal "inner next-line wins", m9.reason
+
+    # 3. Opener (line 3) > outer block (line 2) when no inner line directive
+    m12 = match_for.call(12, "arithmetic")
+    assert_equal 3, m12.directive_line
+    assert_equal "opener line", m12.reason
+
+    # 4. Outer block (line 2) still applies when opener didn't specify boolean
+    m15 = match_for.call(15, "boolean")
+    assert_equal 2, m15.directive_line
+    assert_equal "outer block", m15.reason
+
+    # 5. Multiline expression inside #{} with end-line inline directive beats opener (line 3) and outer block (line 2)
+    m18 = match_for.call(18, "conditional")
+    assert_equal 19, m18.directive_line
+    assert_equal "multiline end-line wins", m18.reason
+
+    # 6. Multiline expression inside #{} with start-line inline directive beats both end-line and opener
+    m24 = match_for.call(24, "conditional")
+    assert_equal 24, m24.directive_line
+    assert_equal "multiline start-line wins", m24.reason
+
+    # 7. Outer block disable + # rbymtnts:enable inside #{} must NOT inherit block state from opener
+    assert_nil match_for.call(36, "boolean")
+    assert_equal 33, match_for.call(34, "heredoc").directive_line
+
+    assert_nil match_for.call(45, "boolean")
+  end
+
+  def test_heredoc_opener_non_regression_outer_scopes_disabled_api_non_utf8_and_crlf
+    source = <<~'RUBY'
+      class NonRegression
+        def only_heredoc
+          <<~EOS # rbymtnts:disable -- heredoc only
+            hello #{1 + 2}
+          EOS
+        end
+
+        def with_surrounding(items)
+          before = 1 + 2
+          h = foo(3 + 4, <<~EOS) # rbymtnts:disable heredoc -- heredoc only
+            body #{5 + 6}
+          EOS
+          after = 7 + 8
+          empty = <<~EMPTY # rbymtnts:disable -- empty heredoc
+          EMPTY
+          items.each do |item|
+            keep = item
+            <<~IN_BLOCK # rbymtnts:disable -- block body must stay active
+              inside #{keep}
+            IN_BLOCK
+          end
+          [before, h, after, empty]
+        end
+
+        def outside_multiline_block_beats_end_inline(a, b)
+          # rbymtnts:disable conditional -- outer block on start_line
+          if a &&
+          # rbymtnts:enable conditional
+             b # rbymtnts:disable conditional -- end line inline
+            1
+          end
+        end
+
+        def regular_multiline_string
+          # rbymtnts:disable-next-line arithmetic -- regular string opener must not cover body lines
+          "first line
+          #{1 + 2}
+          "
+        end
+      end
+    RUBY
+
+    directives = Rbymtnts::CommentDirectives.parse(source, file_path: "lib/non_regression.rb")
+    mutations = Rbymtnts::Generator.for_mutators(%w[method_body block_body heredoc arithmetic conditional]).generate("lib/non_regression.rb", source)
+
+    # Enclosing def's method_body must NOT be ignored by heredoc opener directive
+    only_hd_mb = mutations.find { |m| m.method_scope == "NonRegression#only_heredoc" && m.mutator == "method_body" }
+    refute_nil only_hd_mb
+    refute directives.ignored?(only_hd_mb)
+
+    # Enclosing block_body must NOT be ignored by heredoc opener directive
+    bb = mutations.find { |m| m.method_scope == "NonRegression#with_surrounding" && m.mutator == "block_body" }
+    refute_nil bb
+    refute directives.ignored?(bb)
+
+    # Mutations before heredoc, on opener line for different mutator, and after heredoc remain active
+    [9, 10, 11, 13].each do |line|
+      arith = mutations.find { |m| m.start_line == line && m.mutator == "arithmetic" }
+      refute_nil arith, "Expected arithmetic on line #{line}"
+      refute directives.ignored?(arith), "Expected arithmetic on line #{line} NOT to be ignored"
+    end
+    hd_line11 = mutations.find { |m| m.start_line == 11 && m.mutator == "heredoc" }
+    assert_equal 10, directives.ignore_match(hd_line11).directive_line
+
+    # Existing disabled?(line, mutator) contract is unchanged: body line itself is NOT disabled
+    assert directives.disabled?(3, "heredoc")
+    refute directives.disabled?(4, "heredoc")
+    refute directives.disabled?(4, "arithmetic")
+
+    # Outside heredoc: start_line block directive still beats end_line inline directive
+    outside_cond = mutations.find { |m| m.method_scope == "NonRegression#outside_multiline_block_beats_end_inline" && m.mutator == "conditional" }
+    refute_nil outside_cond
+    outside_match = directives.ignore_match(outside_cond)
+    assert_equal 26, outside_match.directive_line
+    assert_equal "outer block on start_line", outside_match.reason
+
+    # Regular multi-line string opener directive must NOT propagate to body lines
+    regular_str_arith = mutations.find { |m| m.method_scope == "NonRegression#regular_multiline_string" && m.mutator == "arithmetic" }
+    refute_nil regular_str_arith
+    refute directives.ignored?(regular_str_arith)
+
+    # Non-UTF-8 (EUC-JP) encoding preserves byte-offset matching and decodes reason to UTF-8
+    euc_source = <<~'RUBY'.encode("EUC-JP")
+      # encoding: euc-jp
+      def euc_check
+        before = 1 + 2
+        "あいう"; s = <<~EOS # rbymtnts:disable -- 日本語ヒアドキュメント
+          かきく #{3 + 4}
+        EOS
+        after = 5 + 6
+        [before, s, after]
+      end
+    RUBY
+    euc_dir = Rbymtnts::CommentDirectives.parse(euc_source, file_path: "lib/euc_hd.rb")
+    euc_muts = Rbymtnts::Generator.for_mutators(%w[heredoc string_interpolation arithmetic method_body]).generate("lib/euc_hd.rb", euc_source)
+
+    %w[heredoc string_interpolation arithmetic].each do |mutator|
+      m = euc_muts.find { |mut| mut.start_line == 5 && mut.mutator == mutator }
+      refute_nil m, "Expected #{mutator} in EUC-JP heredoc body"
+      match = euc_dir.ignore_match(m)
+      refute_nil match
+      assert_equal 4, match.directive_line
+      assert_equal "日本語ヒアドキュメント", match.reason
+      assert_equal Encoding::UTF_8, match.reason.encoding
+    end
+    refute euc_dir.ignored?(euc_muts.find { |m| m.start_line == 3 && m.mutator == "arithmetic" })
+    refute euc_dir.ignored?(euc_muts.find { |m| m.start_line == 7 && m.mutator == "arithmetic" })
+    refute euc_dir.ignored?(euc_muts.find { |m| m.mutator == "method_body" })
+
+    # CRLF line endings preserve byte-offset matching
+    crlf_source = [
+      "def crlf_check",
+      "  before = 1 + 2",
+      "  # rbymtnts:disable-next-line -- crlf next-line",
+      "  s = User.order(<<~SQL)",
+      "    created_at DESC -- \#{3 + 4}",
+      "  SQL",
+      "  after = 5 + 6",
+      "  [before, s, after]",
+      "end",
+      ""
+    ].join("\r\n")
+    crlf_dir = Rbymtnts::CommentDirectives.parse(crlf_source, file_path: "lib/crlf_hd.rb")
+    crlf_muts = Rbymtnts::Generator.for_mutators(%w[heredoc string_interpolation rails_ar_order arithmetic method_body]).generate("lib/crlf_hd.rb", crlf_source)
+
+    %w[heredoc string_interpolation rails_ar_order arithmetic].each do |mutator|
+      m = crlf_muts.find { |mut| mut.start_line == 5 && mut.mutator == mutator }
+      refute_nil m, "Expected #{mutator} in CRLF heredoc body"
+      match = crlf_dir.ignore_match(m)
+      refute_nil match
+      assert_equal 3, match.directive_line
+      assert_equal "crlf next-line", match.reason
+    end
+    refute crlf_dir.ignored?(crlf_muts.find { |m| m.start_line == 2 && m.mutator == "arithmetic" })
+    refute crlf_dir.ignored?(crlf_muts.find { |m| m.start_line == 7 && m.mutator == "arithmetic" })
+    refute crlf_dir.ignored?(crlf_muts.find { |m| m.mutator == "method_body" })
   end
 end

@@ -1704,6 +1704,70 @@ class TestCLI < Minitest::Test
     end
   end
 
+  def test_show_ignored_reports_heredoc_opener_directives_in_json
+    Dir.mktmpdir do |dir|
+      write_file(dir, "lib/queries.rb", <<~'RUBY')
+        class Queries
+          def self.inline_heredoc(n)
+            <<~EOS # rbymtnts:disable -- inline heredoc reason
+              count=#{n + 1}
+            EOS
+          end
+
+          def self.next_line_sql
+            # rbymtnts:disable-next-line rails_ar_order, heredoc -- sql ordering fixed
+            order(<<~SQL)
+              created_at DESC
+            SQL
+          end
+
+          def self.order(sql)
+            sql
+          end
+        end
+      RUBY
+      write_file(dir, "test_queries.rb", <<~RUBY)
+        require_relative "lib/queries"
+        abort unless Queries.inline_heredoc(1) == "count=2\\n"
+        abort unless Queries.next_line_sql == "created_at DESC\\n"
+      RUBY
+      write_file(dir, ".rbymtnts.yml", <<~YAML)
+        test_command: "#{RbConfig.ruby} --disable-gems test_queries.rb"
+        disabled_mutators:
+          - method_body
+      YAML
+
+      out_list = StringIO.new
+      err_list = StringIO.new
+      assert_equal 0, Rbymtnts::CLI.run(["--list", "--format", "json", "--show-ignored"], stdout: out_list, stderr: err_list, root: dir)
+      assert_equal "", err_list.string
+      list_json = JSON.parse(out_list.string)
+
+      out_run = StringIO.new
+      err_run = StringIO.new
+      assert_equal 0, Rbymtnts::CLI.run(["--format", "json", "--show-ignored"], stdout: out_run, stderr: err_run, root: dir)
+      assert_equal "", err_run.string
+      run_json = JSON.parse(out_run.string)
+
+      assert_equal list_json["ignored_mutations"], run_json["ignored_mutations"]
+      assert_equal 0, list_json["total"]
+
+      inline_entries = list_json["ignored_mutations"].select { |m| m["method_scope"] == "Queries.inline_heredoc" && m["ignore_source"] == "inline_directive" }
+      assert_equal %w[arithmetic heredoc numeric_boundary numeric_literal string_interpolation], inline_entries.map { |m| m["mutator"] }.uniq.sort
+      inline_entries.each do |entry|
+        assert_equal 3, entry["directive_line"]
+        assert_equal "inline heredoc reason", entry["ignore_reason"]
+      end
+
+      sql_entries = list_json["ignored_mutations"].select { |m| m["method_scope"] == "Queries.next_line_sql" && m["ignore_source"] == "inline_directive" }
+      assert_equal %w[heredoc rails_ar_order], sql_entries.map { |m| m["mutator"] }.sort
+      sql_entries.each do |entry|
+        assert_equal 9, entry["directive_line"]
+        assert_equal "sql ordering fixed", entry["ignore_reason"]
+      end
+    end
+  end
+
   def test_cli_applies_custom_controller_recognition_and_rails_controller_superclasses_config
     Dir.mktmpdir do |dir|
       write_file(dir, "app/controllers/api/v1/filters_controller.rb", <<~RUBY)
