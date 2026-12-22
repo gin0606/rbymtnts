@@ -31,5 +31,5 @@ Gem::Specification.new do |spec|
   spec.executables = spec.files.grep(%r{\Aexe/}) { |f| File.basename(f) }
   spec.require_paths = ["lib"]
 
-  spec.add_dependency "prism", ">= 1.5.3", "< 3"
+  spec.add_dependency "prism", ">= 1.5.2", "< 3"
 end

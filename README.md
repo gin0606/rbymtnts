@@ -2,7 +2,7 @@
 
 Runner-agnostic, [Prism](https://ruby.github.io/prism/)-based mutation testing for Ruby (`>= 3.3.0`).
 
-`rbymtnts` mutates Ruby source files in isolated temporary copies of your project and runs your existing test command (Minitest, RSpec, or any shell command) against each mutant—leaving your working tree untouched. It supports full and Git-diff runs, parallel workers, YAML and inline comment ignores, and `text` / `json` output, with only `prism (>= 1.5.3, < 3)` and the Ruby standard library as runtime dependencies.
+`rbymtnts` mutates Ruby source files in isolated temporary copies of your project and runs your existing test command (Minitest, RSpec, or any shell command) against each mutant—leaving your working tree untouched. It supports full and Git-diff runs, parallel workers, YAML and inline comment ignores, and `text` / `json` output, with only `prism (>= 1.5.2, < 3)` and the Ruby standard library as runtime dependencies.
 
 ## Installation
 

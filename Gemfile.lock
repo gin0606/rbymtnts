@@ -2,7 +2,7 @@ PATH
   remote: .
   specs:
     rbymtnts (0.1.0)
-      prism (>= 1.5.3, < 3)
+      prism (>= 1.5.2, < 3)
 
 GEM
   remote: https://rubygems.org/
