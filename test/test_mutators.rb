@@ -4841,6 +4841,8 @@ class TestMutators < Minitest::Test
         ensure
           include InEnsure
         end
+        included do
+        end
       end
     RUBY
 
@@ -5200,6 +5202,12 @@ class TestMutators < Minitest::Test
           validate { errors.add(:concern_flag, "set") if concern_flag }
         rescue NameError
           validates :concern_in_rescue, presence: true
+        else
+          validates :concern_in_else, presence: true
+        ensure
+          validates :concern_in_ensure, presence: true
+        end
+        included do
         end
       end
 
@@ -5243,7 +5251,9 @@ class TestMutators < Minitest::Test
       [51, "validates :concern_note, presence: true"],
       [52, "validate { errors.add(:concern_flag, \"set\") if concern_flag }"],
       [54, "validates :concern_in_rescue, presence: true"],
-      [60, "validates_presence_of :braced"]
+      [56, "validates :concern_in_else, presence: true"],
+      [58, "validates :concern_in_ensure, presence: true"],
+      [66, "validates_presence_of :braced"]
     ]
     assert_equal expected, mutations.map { |m| [m.start_line, m.original] }
     # Each declaration is removed whole, once, so options such as if:/on: are never removed on their own.
