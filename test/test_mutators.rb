@@ -98,9 +98,14 @@ class TestMutators < Minitest::Test
     spaced_parens = generator.generate("lib/spaced.rb", "if (true)\n  1\nend\nunless (false)\n  2\nend\n")
     assert_equal ["false", "true"], spaced_parens.map(&:replacement)
 
+    nested_parens = Prism.parse("if ((true)); 1; end").value.statements.body.first
+    assert_equal ["false"], Rbymtnts::Mutators::Conditional.new.mutate(nested_parens).map(&:last)
+
     # Multi-statement and empty parens are not treated as boolean literals
-    multi_parens = Prism.parse("if (a; b); 1; end").value.statements.body.first
-    assert_equal ["true", "false"], Rbymtnts::Mutators::Conditional.new.mutate(multi_parens).map(&:last)
+    ["(a; b)", "(true; b)", "(a; true)"].each do |predicate|
+      multi_parens = Prism.parse("if #{predicate}; 1; end").value.statements.body.first
+      assert_equal ["true", "false"], Rbymtnts::Mutators::Conditional.new.mutate(multi_parens).map(&:last), predicate
+    end
     empty_parens = Prism.parse("if (); 1; end").value.statements.body.first
     assert_equal ["true", "false"], Rbymtnts::Mutators::Conditional.new.mutate(empty_parens).map(&:last)
   end
@@ -12075,6 +12080,22 @@ class TestMutators < Minitest::Test
       sjis_mutations.map { |m| m.apply(sjis_source.b) }
   end
 
+  def test_rails_ar_order_looks_only_through_parentheses_around_a_single_statement
+    generator = Rbymtnts::Generator.for_mutators(["rails_ar_order"])
+
+    ["order((({id: :desc})))", "order(id: ((:desc)))", 'order(Arel.sql((("id DESC"))))'].each do |source|
+      assert_equal 1, generator.generate("lib/nested.rb", source).size, source
+    end
+
+    [
+      "order(({id: :desc}; 1))", "order((1; {id: :desc}))",
+      "order(id: (:desc; 1))", "order(id: (1; :desc))", "order(id: ())",
+      'order(Arel.sql(("id DESC"; 1)))', 'order(Arel.sql((1; "id DESC")))', "order(Arel.sql(()))"
+    ].each do |source|
+      assert_equal [], generator.generate("lib/compound.rb", source), source
+    end
+  end
+
   def test_rails_ar_order_skips_column_names_blocks_and_non_order_calls
     source = <<~'RUBY'
       class ExcludedOrders
@@ -13780,7 +13801,7 @@ class TestMutators < Minitest::Test
               render(:edit, { status: :unprocessable_entity })
               render({ json: @order, **extra_render_opts, :status => :"accepted" })
               render "orders/error", "status": :'forbidden'
-              self.render plain: "ok", status: (%s(ok))
+              self.render plain: "ok", status: ((%s(ok)))
             end
 
             def destroy
@@ -14217,6 +14238,7 @@ class TestMutators < Minitest::Test
           render json: @order, status: :custom_non_http_symbol
           render json: @order, status: :"custom_non_http_symbol"
           render json: @order, status: (:created; :custom_non_http_symbol)
+          render json: @order, status: (:custom_non_http_symbol; :created)
 
           head
           head()
@@ -14227,6 +14249,7 @@ class TestMutators < Minitest::Test
           head :custom_non_http_symbol
           head :"custom_non_http_symbol"
           head (:created; :custom_non_http_symbol)
+          head (:custom_non_http_symbol; :created)
           head(:ok, :extra_arg)
           head(:ok, :extra_arg, status: :created)
           head(:ok, { a: 1 }, { b: 2 })

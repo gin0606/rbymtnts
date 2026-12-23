@@ -116,6 +116,16 @@ class TestMethodScopeResolver < Minitest::Test
         true
       end
 
+      def ((Foo)).nested_paren_path
+        true
+      end
+
+      class << ()
+        def empty_paren_sclass
+          true
+        end
+      end
+
       class << Foo
         def top_sclass_const
           true
@@ -188,6 +198,8 @@ class TestMethodScopeResolver < Minitest::Test
       [
         "Foo.direct",
         "Foo::Bar.paren_path",
+        "Foo.nested_paren_path",
+        nil,
         "Foo.top_sclass_const",
         "Root.abs_const",
         "Root.sclass_abs",
