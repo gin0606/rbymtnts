@@ -10,6 +10,7 @@ target :lib do
   library "open3"
   library "optparse"
   library "pathname"
+  library "shellwords"
   library "tempfile"
   library "tmpdir"
   library "yaml"

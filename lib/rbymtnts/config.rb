@@ -10,12 +10,12 @@ module Rbymtnts
     VALID_FORMATS = %w[text json].freeze
     DEFAULT_COPY_EXCLUDE = %w[.git tmp log node_modules .bundle vendor/bundle .axon].freeze
     ALLOWED_KEYS = %w[
-      test_command paths exclude jobs timeout copy_exclude
+      test_command test_commands paths exclude jobs timeout copy_exclude
       enabled_mutators disabled_mutators rails_controller_superclasses ignore
     ].freeze
     MUTATION_ID_PATTERN = /\A[0-9a-f]{64}\z/
 
-    attr_reader :test_command, :paths, :exclude, :jobs, :timeout, :copy_exclude, :enabled_mutators, :disabled_mutators,
+    attr_reader :test_command, :test_commands, :paths, :exclude, :jobs, :timeout, :copy_exclude, :enabled_mutators, :disabled_mutators,
       :rails_controller_superclasses, :ignore, :list, :base, :uncommitted, :format, :include_output, :show_ignored,
       :output_jsonl, :only_ids
 
@@ -52,6 +52,9 @@ module Rbymtnts
       validate_paths(data["paths"], allow_line_ranges: false) if data.key?("paths")
 
       resolved_test_command = test_command.nil? ? data["test_command"] : test_command
+      test_commands = validate_test_commands(data["test_commands"], default: [])
+      # An explicit test_command replaces every configured command.
+      test_commands = validate_test_commands([]) unless test_command.nil?
       resolved_paths = resolve_paths(data, paths, root: root)
       exclude = validate_string_array(data["exclude"], "exclude", default: [])
       resolved_jobs = if jobs.nil?
@@ -73,6 +76,7 @@ module Rbymtnts
       build_config = lambda do |resolved_only_ids|
         new(
           test_command: resolved_test_command,
+          test_commands: test_commands,
           paths: resolved_paths,
           exclude: exclude,
           jobs: resolved_jobs,
@@ -234,9 +238,9 @@ module Rbymtnts
       end
     end
 
-    def self.validate_test_command(value, list:)
+    def self.validate_test_command(value, required:)
       if value.nil?
-        return nil if list
+        return nil unless required
         raise ConfigError, "test_command is required (configure test_command in #{DEFAULT_CONFIG_FILE} or pass --test-command)"
       end
 
@@ -245,6 +249,18 @@ module Rbymtnts
       end
 
       value.dup.freeze
+    end
+
+    def self.validate_test_commands(value, default: nil)
+      return default.dup.freeze if value.nil? && !default.nil?
+
+      unless value.is_a?(Array)
+        raise ConfigError, "test_commands must be an array of rules"
+      end
+
+      value.each_with_index.map do |entry, idx|
+        entry.is_a?(TestCommandRule) ? entry : TestCommandRule.from_hash(entry, index: idx)
+      end.freeze
     end
 
     def self.validate_timeout(value)
@@ -385,6 +401,7 @@ module Rbymtnts
       jobs:,
       timeout:,
       copy_exclude:,
+      test_commands: [],
       enabled_mutators: [],
       disabled_mutators: [],
       rails_controller_superclasses: [],
@@ -418,7 +435,8 @@ module Rbymtnts
       @base = validated_base
       @output_jsonl = validated_output_jsonl
       @format = validated_format
-      @test_command = self.class.validate_test_command(test_command, list: list)
+      @test_commands = self.class.validate_test_commands(test_commands)
+      @test_command = self.class.validate_test_command(test_command, required: !list && @test_commands.empty?)
       @paths = self.class.validate_paths(paths, allow_line_ranges: true)
       @exclude = self.class.validate_string_array(exclude, "exclude")
       @jobs = self.class.validate_jobs(jobs)
@@ -433,6 +451,15 @@ module Rbymtnts
       @rails_controller_superclasses = self.class.validate_controller_superclasses(rails_controller_superclasses)
       @ignore = self.class.validate_ignore_rules(ignore)
       @only_ids = self.class.validate_only_ids(only_ids)
+    end
+
+    # Returns nil when no rule applies to file_path and test_command is not set.
+    def test_command_for(file_path, root:)
+      @test_commands.each do |rule|
+        command = rule.resolve(file_path, root: root)
+        return command if command
+      end
+      @test_command
     end
 
     def list?

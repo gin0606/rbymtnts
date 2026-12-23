@@ -40,6 +40,8 @@ bundle exec rbymtnts --test-command "bundle exec rspec" app/models/user.rb
 
 Each worker runs `test_command` in a clean Bundler environment (`Bundler.with_unbundled_env`), so include `bundle exec` when your project uses Bundler. Before testing mutations, `rbymtnts` runs a baseline test pass on every worker; if any baseline fails or times out, execution stops with exit code `2`.
 
+To run only the tests that cover each source file, see [Test Commands per File](#test-commands-per-file-test_commands).
+
 Some projects need extra setup:
 
 - Bundler settings in `.bundle/config`, such as `BUNDLE_WITHOUT`: [Local Bundler Settings](#local-bundler-settings-bundle_without)
@@ -97,7 +99,7 @@ Positional `[PATH ...]` arguments accept files (optionally with `:LINE` or `:STA
 | Option | Default | Description |
 | --- | --- | --- |
 | `-c, --config PATH` | `.rbymtnts.yml` | Config file path. Missing default file falls back to defaults; missing explicit path fails with exit code `2`. |
-| `--test-command COMMAND` | — | Test command; overrides `test_command` in config. Required unless set in config or `--list` is used. |
+| `--test-command COMMAND` | — | Test command for all files; overrides `test_command` and `test_commands` in config. Required unless either is set in config or `--list` is used. |
 | `-j, --jobs N` | `1` | Parallel worker count (integer `>= 1`); overrides `jobs` in config. |
 | `--timeout SECONDS` | auto | Per-command timeout in seconds (positive number; also applies to baseline runs when explicitly set). Overrides `timeout` in config. Defaults to `max(baseline_duration * 5.0, 30.0)`. |
 | `--format FORMAT` | `text` | Output format: `text` or `json`. |
@@ -127,7 +129,7 @@ Positional `[PATH ...]` arguments accept files (optionally with `:LINE` or `:STA
 | --- | --- |
 | `0` | All active mutations detected (`0` survived; both `killed` and `timeout` count as detected), `0` active mutations generated, or `--list` / `--version` / `--help` succeeded. |
 | `1` | One or more mutations survived. |
-| `2` | Execution error (invalid CLI args/config, missing `test_command`, invalid comment directive, baseline failure/timeout, write/cleanup failure, or Git error). |
+| `2` | Execution error (invalid CLI args/config, missing `test_command`, target file without a test command, invalid comment directive, baseline failure/timeout, write/cleanup failure, or Git error). |
 | `141` | `stdout` pipe closed early (`128 + SIGPIPE`); exits silently without printing `Error:` to `stderr`. |
 
 On `SIGINT` or `SIGTERM`, `rbymtnts` terminates active worker process groups, cleans up temporary workspaces, and exits with `128 + signal_number` (`130` for `SIGINT`, `143` for `SIGTERM`). With `--output-jsonl`, cancellation stops once the summary write begins (see [Streaming JSONL Output](#streaming-jsonl-output)). If removing a temporary workspace fails, cleanup continues for remaining workers; normal runs exit `2`, while signal interrupts preserve the signal exit status.
@@ -146,6 +148,7 @@ Mutant timeouts count as detected because mutations such as infinite loops preve
 - `summary`: `{ "total", "killed", "survived", "timeout", "ignored", "score" }`
 - `baseline_duration`: seconds (`Float` or `null` when `total == 0`)
 - `timeout_seconds`: effective per-mutant timeout in seconds (`Float` or `null` when `total == 0` and unconfigured)
+- `test_commands` (only when [`test_commands`](#test-commands-per-file-test_commands) is in effect): array of `{ "test_command", "file_paths", "baseline_duration", "timeout_seconds" }`, one per distinct command that was run. The top-level `baseline_duration` and `timeout_seconds` are then the longest of these.
 - `file_digests`: map of UTF-8 scrubbed relative file path to lowercase SHA-256 hex digest of raw source bytes (fails with exit code `2` if distinct paths collide after scrubbing)
 - `mutations`: array of objects with:
   - **Definition fields**: `id`, `file_path`, `start_line`, `end_line`, `mutator`, `method_scope`, `original`, `replacement`, `before_lines`, `after_lines`. `id` is the 64-char lowercase SHA-256 hex of ASCII-8BIT `"v1\0" + file_path + "\0" + mutator + "\0" + start_offset + "\0" + end_offset + "\0" + replacement_bytes` (raw relative path bytes, 0-based decimal byte offsets, raw replacement bytes), stable across `-j` and unrelated target files.
@@ -166,10 +169,10 @@ Mutant timeouts count as detected because mutations such as infinite loops preve
 Records (each flushed immediately under a mutex):
 
 - `header` (once after discovery): `{ "type": "header", "schema_version": 1, "rbymtnts_version": "...", "file_digests": { ... } }`
-- `mutation` (once per completed mutation, in completion order under `-j 2+`): `{ "type": "mutation", ... }` with the same definition, execution, and optional `--include-output` fields as `--format json`
-- `summary` (once on normal completion, including `0` active mutations): `{ "type": "summary", "total", "killed", "survived", "timeout", "ignored", "score", "baseline_duration", "timeout_seconds" }`
+- `mutation` (once per completed mutation, in completion order: grouped by command with `test_commands`, and interleaved across workers under `-j 2+`): `{ "type": "mutation", ... }` with the same definition, execution, and optional `--include-output` fields as `--format json`
+- `summary` (once on normal completion, including `0` active mutations): `{ "type": "summary", "total", "killed", "survived", "timeout", "ignored", "score", "baseline_duration", "timeout_seconds" }`, plus `"test_commands"` under the same condition as `--format json`
 
-On baseline failure, `PATH` contains only `header`. On `SIGINT`/`SIGTERM` before the summary write begins, `PATH` contains only `header` and completed `mutation` records (0 bytes if interrupted during discovery); once the summary write starts, signals are ignored through file close and the normal result and exit code are kept.
+On baseline failure, `PATH` contains only `header` (with `test_commands`, a baseline that fails [when a worker switches commands](#test-commands-per-file-test_commands) leaves the `mutation` records completed so far). On `SIGINT`/`SIGTERM` before the summary write begins, `PATH` contains only `header` and completed `mutation` records (0 bytes if interrupted during discovery); once the summary write starts, signals are ignored through file close and the normal result and exit code are kept.
 
 ## Configuration (`.rbymtnts.yml`)
 
@@ -177,7 +180,8 @@ Unknown keys fail with exit code `2`.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `test_command` | String | — | Shell command run in each worker workspace. Required unless `--test-command` or `--list` is given. |
+| `test_command` | String | — | Shell command run in each worker workspace. Required unless `--test-command`, `test_commands`, or `--list` is given. |
+| `test_commands` | Array of Mappings | `[]` | Test commands for specific files (see [below](#test-commands-per-file-test_commands)). Ignored when `--test-command` is given. |
 | `paths` | Array of Strings | `lib/**/*.rb`, `app/**/*.rb` (for existing dirs) | Target files, directories, or globs. Overridden by CLI `[PATH ...]`. Line-range syntax is not supported here. |
 | `exclude` | Array of Strings | `[]` | Patterns excluded from mutation generation (still copied into worker workspaces). |
 | `jobs` | Integer (`>= 1`) | `1` | Parallel worker count (capped at active mutation count). Overridden by `-j` / `--jobs`. |
@@ -187,6 +191,44 @@ Unknown keys fail with exit code `2`.
 | `disabled_mutators` | Array of Strings | `[]` | Mutators disabled globally. Disabling an unselected opt-in mutator is allowed. |
 | `rails_controller_superclasses` | Array of Strings | `[]` | Extra constant paths (e.g. `Api::Base`, `ActionController::Metal`; leading `::` normalized) recognized as [Rails controller](#rails-models-controllers-and-concerns) base classes in any file path. Invalid paths fail with exit code `2`. |
 | `ignore` | Array of Mappings | `[]` | Fine-grained ignore rules (see below). |
+
+### Test Commands per File (`test_commands`)
+
+Use `test_commands` to run only the relevant tests for each mutated file in a single run:
+
+```yaml
+test_command: bundle exec rspec # for files that no rule applies to
+test_commands:
+  - path: app/models/user.rb
+    test_command: bundle exec rspec spec/models/user_spec.rb spec/requests/users_spec.rb
+  - path: app/**/*.rb
+    test_file: spec/%{name}_spec.rb
+    test_command: bundle exec rspec %{test_file}
+```
+
+- `path` (required): Relative file path, directory prefix, or glob within the project root.
+- `test_command` (required): Shell command to run for mutations in those files.
+- `test_file`: Relative path of a test file or directory. The rule applies only to source files whose `test_file` exists.
+
+The first rule that applies to a file is used, then the top-level `test_command`. If neither gives a command for a file with active mutations, the run stops with exit code `2` before the baseline and lists those files.
+
+Placeholders (unknown `%{...}` names fail with exit code `2`):
+
+| Placeholder | Value for `app/models/user.rb` with `path: app/**/*.rb` |
+| --- | --- |
+| `%{file}` | `app/models/user.rb` |
+| `%{name}` | `models/user`: the path without its extension, relative to the directories before the first glob in `path` (or relative to `path` itself when it is a directory; just the base name when it is a file) |
+| `%{test_file}` | The expanded `test_file` (in `test_command` only) |
+
+Values are escaped for the shell, so do not put quotes around placeholders in `test_command`.
+
+Baselines and timeouts:
+
+- Files that resolve to the same command share its baseline.
+- Before testing mutations, every distinct command runs once, spread across the workers, and every worker runs at least one.
+- Each time a worker switches to the mutations of another command, it runs that command's baseline again (limited by the longest timeout so far). If a command passes on its own but its baseline fails here, another command probably left something behind in that worker's environment, such as database rows or files outside the mutated source.
+- Any baseline failure stops the whole run with exit code `2`.
+- Unless `timeout` is set, each command gets its own timeout from its longest baseline so far. A slower baseline during the run raises it for later mutations; reports show the final (longest) value.
 
 ### Ignore Rules (`ignore`)
 

@@ -4,6 +4,7 @@
 
 ### Added
 
+- `test_commands` configuration: rules that choose the test command by source file, so a single run can test each file with only its relevant tests. Baselines and automatic timeouts are determined per command, and `json` / `jsonl` output lists the commands under `test_commands`.
 - `rails_validation_removal`, `rails_validation_option`, `rails_callback_removal`, and `rails_callback_option` now also target classes that include ActiveModel modules, such as form objects with `include ActiveModel::Model`. Only the validations and callbacks provided by the included modules are mutated. `symbol_literal` no longer mutates the attribute and method names in those declarations.
 
 ### Changed

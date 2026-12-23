@@ -38,8 +38,7 @@ module Rbymtnts
     end
 
     def run
-      test_command = @config.test_command
-      raise ConfigError, "test_command is required" if test_command.nil?
+      raise ConfigError, "test_command is required" if @config.test_command.nil? && @config.test_commands.empty?
 
       with_signal_handling do |begin_summary|
         with_jsonl_writer do |jsonl|
@@ -57,11 +56,12 @@ module Rbymtnts
               timeout: @config.timeout,
               file_digests: file_digests,
               unmatched_id_count: unmatched_id_count,
-              ignored_mutations: ignored_mutations
+              ignored_mutations: ignored_mutations,
+              test_commands: build_test_command_results({}, BaselineDurations.new)
             )
           else
             run_with_workspaces(
-              test_command,
+              resolve_test_commands(mutations),
               sources,
               mutations,
               ignored_count,
@@ -96,38 +96,72 @@ module Rbymtnts
       end
     end
 
-    def run_with_workspaces(test_command, sources, mutations, ignored_count, file_digests, unmatched_id_count, ignored_mutations, jsonl)
+    def run_with_workspaces(command_by_file, sources, mutations, ignored_count, file_digests, unmatched_id_count, ignored_mutations, jsonl)
       worker_count = [@config.jobs, mutations.size].min
+      assignments = MutationQueue.assign_commands(command_by_file.values.uniq, worker_count)
       workspaces = [] #: Array[Workspace]
       begin
         workspaces = prepare_workspaces(worker_count)
 
         @progress&.baseline_started
-        baseline_duration = run_baselines(test_command, workspaces)
+        durations = run_baselines(assignments, workspaces)
         check_cancelled!
 
-        effective_timeout = compute_timeout(baseline_duration)
         @progress&.baseline_finished(
-          duration: baseline_duration,
-          timeout: effective_timeout,
+          duration: durations.longest,
+          timeout: compute_timeout(durations.longest),
           total_mutations: mutations.size,
-          workers: worker_count
+          workers: worker_count,
+          test_commands: durations.size
         )
 
-        results = execute_mutations(mutations, sources, test_command, workspaces, effective_timeout, jsonl)
+        results = execute_mutations(mutations, sources, command_by_file, assignments, workspaces, durations, jsonl)
         check_cancelled!
 
         RunResult.new(
           results: results,
           ignored_count: ignored_count,
-          baseline_duration: baseline_duration,
-          timeout: effective_timeout,
+          baseline_duration: durations.longest,
+          timeout: compute_timeout(durations.longest),
           file_digests: file_digests,
           unmatched_id_count: unmatched_id_count,
-          ignored_mutations: ignored_mutations
+          ignored_mutations: ignored_mutations,
+          test_commands: build_test_command_results(command_by_file, durations)
         )
       ensure
         cleanup_workspaces(workspaces)
+      end
+    end
+
+    def resolve_test_commands(mutations)
+      command_by_file = {} #: Hash[String, String]
+      missing = [] #: Array[String]
+      mutations.map(&:file_path).uniq.each do |file_path|
+        command = @config.test_command_for(file_path, root: @root)
+        if command
+          command_by_file[file_path] = command
+        else
+          missing << Mutation.utf8_display(file_path)
+        end
+      end
+      return command_by_file if missing.empty?
+
+      raise ConfigError,
+        "No test_commands rule applies to these files (add a rule, set test_command as the fallback, or exclude them):\n" \
+        "#{missing.map { |file_path| "  #{file_path}" }.join("\n")}"
+    end
+
+    def build_test_command_results(command_by_file, durations)
+      return nil if @config.test_commands.empty?
+
+      command_by_file.keys.group_by { |file_path| command_by_file.fetch(file_path) }.map do |command, file_paths|
+        duration = durations.fetch(command)
+        TestCommandResult.new(
+          test_command: command,
+          file_paths: file_paths,
+          baseline_duration: duration,
+          timeout: compute_timeout(duration)
+        )
       end
     end
 
@@ -203,12 +237,17 @@ module Rbymtnts
       sources.transform_values { |source_bytes| Digest::SHA256.hexdigest(source_bytes) }
     end
 
-    def run_baselines(test_command, workspaces)
+    # Each worker ends with the command whose mutations it tests first, so that one needs no repeated baseline.
+    def run_baselines(assignments, workspaces)
+      durations = BaselineDurations.new
       if workspaces.size == 1
-        return run_baseline(test_command, workspaces[0], worker_number: 1, multi_worker: false).duration
+        assignments.fetch(0).reverse_each do |test_command|
+          result = run_baseline(test_command, workspaces[0], worker_number: 1, timeout: @config.timeout)
+          durations.record(test_command, result.duration)
+        end
+        return durations
       end
 
-      durations = Array.new(workspaces.size) #: Array[Float?]
       worker_error = nil #: Exception?
       interrupted_error = nil #: InterruptedError?
       aborted = false
@@ -221,8 +260,16 @@ module Rbymtnts
           thread = Thread.new do
             handled = false
             begin
-              result = run_baseline(test_command, workspace, worker_number: idx + 1, multi_worker: true)
-              state_mutex.synchronize { durations[idx] = result.duration }
+              assignments.fetch(idx).reverse_each do |test_command|
+                result = run_baseline(
+                  test_command,
+                  workspace,
+                  worker_number: idx + 1,
+                  timeout: @config.timeout,
+                  failure_context: " on worker #{idx + 1}"
+                )
+                durations.record(test_command, result.duration)
+              end
               handled = true
             rescue InterruptedError => e
               state_mutex.synchronize { interrupted_error ||= e }
@@ -266,20 +313,20 @@ module Rbymtnts
       raise worker_error if worker_error
       raise interrupted_error if interrupted_error
 
-      durations.compact.max || 0.0
+      durations
     end
 
-    def run_baseline(test_command, workspace, worker_number:, multi_worker:)
+    def run_baseline(test_command, workspace, worker_number:, timeout:, failure_context: "")
       result = @command_runner.run(
         test_command,
         chdir: workspace.dir,
-        timeout: @config.timeout,
+        timeout: timeout,
         env: worker_env(worker_number)
       )
       return result if result.success?
 
       reason = if result.timed_out?
-        "timed out after #{@config.timeout}s"
+        "timed out after #{timeout}s"
       elsif result.termsig
         "terminated by signal #{result.termsig}"
       else
@@ -287,10 +334,24 @@ module Rbymtnts
       end
 
       details = [result.stderr.strip, result.stdout.strip].reject(&:empty?).join("\n")
-      worker_suffix = multi_worker ? " on worker #{worker_number}" : ""
-      message = "Baseline test command failed#{worker_suffix} (#{reason}): #{test_command}"
+      message = "Baseline test command failed#{failure_context} (#{reason}): #{test_command}"
       message = "#{message}\n#{details}" unless details.empty?
       raise BaselineError, message
+    end
+
+    # A worker calls this when it switches commands: state left behind by the previous command
+    # (or a broken worker environment) would otherwise count as killed mutations.
+    def rerun_baseline(test_command, workspace, durations, worker_number:, multi_worker:)
+      worker_label = multi_worker ? " on worker #{worker_number}" : ""
+      result = run_baseline(
+        test_command,
+        workspace,
+        worker_number: worker_number,
+        # The command may have run only on a worker with warm caches, so its own timeout can be too short here.
+        timeout: compute_timeout(durations.longest),
+        failure_context: "#{worker_label} after running other test commands"
+      )
+      durations.record(test_command, result.duration)
     end
 
     def compute_timeout(baseline_duration)
@@ -461,30 +522,38 @@ module Rbymtnts
       env
     end
 
-    def execute_mutations(mutations, sources, test_command, workspaces, timeout, jsonl = nil)
+    def execute_mutations(mutations, sources, command_by_file, assignments, workspaces, durations, jsonl = nil)
       if workspaces.size == 1 # rbymtnts:disable conditional, numeric_literal -- false branch equivalent: single-worker fast path matches execute_parallel
-        execute_sequential(mutations, sources, test_command, workspaces[0], timeout, jsonl)
+        execute_sequential(mutations, sources, command_by_file, assignments, workspaces[0], durations, jsonl)
       else
-        execute_parallel(mutations, sources, test_command, workspaces, timeout, jsonl)
+        execute_parallel(mutations, sources, command_by_file, assignments, workspaces, durations, jsonl)
       end
     end
 
-    def execute_sequential(mutations, sources, test_command, workspace, timeout, jsonl = nil)
+    def execute_sequential(mutations, sources, command_by_file, assignments, workspace, durations, jsonl = nil)
+      queue = MutationQueue.new(mutations, command_by_file, assignments)
       env = worker_env(1)
       total = mutations.size
-      mutations.each_with_index.map do |mutation, index|
+      results = {} #: Hash[Integer, MutationResult]
+      last_command = assignments.fetch(0).first
+      while (item = queue.pop(0))
         check_cancelled!
+        index, mutation, test_command = item
+        if test_command != last_command
+          rerun_baseline(test_command, workspace, durations, worker_number: 1, multi_worker: false)
+        end
+        last_command = test_command
+        timeout = compute_timeout(durations.fetch(test_command))
         result = run_mutation(mutation, sources.fetch(mutation.file_path), test_command, workspace, timeout, env)
+        results[index] = result
         jsonl&.write_mutation(result)
-        @progress&.mutation_finished(completed: index + 1, total: total, result: result)
-        result
+        @progress&.mutation_finished(completed: results.size, total: total, result: result)
       end
+      results.sort_by(&:first).map(&:last)
     end
 
-    def execute_parallel(mutations, sources, test_command, workspaces, timeout, jsonl = nil)
-      queue = Thread::Queue.new #: Thread::Queue[[Integer, Mutation]]
-      mutations.each_with_index { |mutation, index| queue << [index, mutation] }
-      queue.close
+    def execute_parallel(mutations, sources, command_by_file, assignments, workspaces, durations, jsonl = nil)
+      queue = MutationQueue.new(mutations, command_by_file, assignments)
 
       total = mutations.size
       results = Array.new(total) #: Array[MutationResult?]
@@ -499,13 +568,19 @@ module Rbymtnts
       begin
         workspaces.each_with_index do |workspace, idx|
           env = worker_env(idx + 1)
+          last_command = assignments.fetch(idx).first
           thread = Thread.new do
             handled = false
             begin
-              while (item = queue.pop)
+              while (item = queue.pop(idx))
                 break if cancelled? || state_mutex.synchronize { aborted || !worker_error.nil? || !interrupted_error.nil? } # rbymtnts:disable conditional, logical -- concurrent early-stop race check (queue.clear also drains)
 
-                index, mutation = item
+                index, mutation, test_command = item
+                if test_command != last_command
+                  rerun_baseline(test_command, workspace, durations, worker_number: idx + 1, multi_worker: true)
+                end
+                last_command = test_command
+                timeout = compute_timeout(durations.fetch(test_command))
                 result = run_mutation(mutation, sources.fetch(mutation.file_path), test_command, workspace, timeout, env)
                 jsonl&.write_mutation(result)
                 state_mutex.synchronize do

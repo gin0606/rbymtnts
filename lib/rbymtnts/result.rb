@@ -135,10 +135,22 @@ module Rbymtnts
     end
   end
 
-  class RunResult
-    attr_reader :results, :ignored_count, :baseline_duration, :timeout, :file_digests, :unmatched_id_count, :ignored_mutations
+  class TestCommandResult
+    attr_reader :test_command, :file_paths, :baseline_duration, :timeout
 
-    def initialize(results:, ignored_count: nil, baseline_duration: nil, timeout: nil, file_digests: {}, unmatched_id_count: 0, ignored_mutations: nil)
+    def initialize(test_command:, file_paths:, baseline_duration:, timeout:)
+      @test_command = test_command
+      @file_paths = file_paths.dup.freeze
+      @baseline_duration = baseline_duration
+      @timeout = timeout
+    end
+  end
+
+  class RunResult
+    attr_reader :results, :ignored_count, :baseline_duration, :timeout, :file_digests, :unmatched_id_count, :ignored_mutations,
+      :test_commands
+
+    def initialize(results:, ignored_count: nil, baseline_duration: nil, timeout: nil, file_digests: {}, unmatched_id_count: 0, ignored_mutations: nil, test_commands: nil)
       @results = results.dup.freeze
       @ignored_count = IgnoredMutation.resolve_count(ignored_count, ignored_mutations)
       @baseline_duration = baseline_duration
@@ -146,6 +158,7 @@ module Rbymtnts
       @file_digests = file_digests.dup.freeze
       @unmatched_id_count = unmatched_id_count
       @ignored_mutations = ignored_mutations ? ignored_mutations.dup.freeze : nil
+      @test_commands = test_commands ? test_commands.dup.freeze : nil
     end
 
     def summary

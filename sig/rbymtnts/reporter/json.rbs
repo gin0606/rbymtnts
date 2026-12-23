@@ -5,6 +5,7 @@ module Rbymtnts
       def self.serialize_file_digests: (Hash[String, String] file_digests) -> Hash[String, String]
       def self.serialize_result: (MutationResult result) -> Hash[String, untyped]
       def self.serialize_ignored: (IgnoredMutation ignored) -> Hash[String, untyped]
+      def self.serialize_test_commands: (RunResult run_result) -> Hash[String, untyped]
       def self.serialize_mutation: (Mutation mutation) -> Hash[String, untyped]
 
       def format: (RunResult run_result) -> String

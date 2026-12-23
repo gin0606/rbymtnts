@@ -2611,6 +2611,55 @@ class TestConfig < Minitest::Test
     end
   end
 
+  def test_test_commands_uses_first_applicable_rule_then_falls_back_to_test_command
+    Dir.mktmpdir do |dir|
+      FileUtils.mkdir_p(File.join(dir, "spec"))
+      File.write(File.join(dir, "spec/user_spec.rb"), "")
+      rules = <<~YAML
+        test_commands:
+          - path: app/*.rb
+            test_file: spec/%{name}_spec.rb
+            test_command: rspec %{test_file}
+          - path: app/user.rb
+            test_command: never reached
+          - path: app/admin.rb
+            test_command: rspec admin
+      YAML
+      File.write(File.join(dir, ".rbymtnts.yml"), "test_command: rspec\n#{rules}")
+      config = Rbymtnts::Config.load(root: dir)
+      assert_equal "rspec spec/user_spec.rb", config.test_command_for("app/user.rb", root: dir)
+      assert_equal "rspec admin", config.test_command_for("app/admin.rb", root: dir)
+      assert_equal "rspec", config.test_command_for("app/post.rb", root: dir)
+      assert_predicate config.test_commands, :frozen?
+
+      overridden = Rbymtnts::Config.load(root: dir, test_command: "rake")
+      assert_equal [], overridden.test_commands
+      assert_equal "rake", overridden.test_command_for("app/user.rb", root: dir)
+
+      File.write(File.join(dir, ".rbymtnts.yml"), rules)
+      without_fallback = Rbymtnts::Config.load(root: dir)
+      assert_nil without_fallback.test_command
+      assert_nil without_fallback.test_command_for("app/post.rb", root: dir)
+    end
+  end
+
+  def test_test_commands_rejects_invalid_values_even_when_overridden
+    Dir.mktmpdir do |dir|
+      {
+        "test_commands: rspec" => "test_commands must be an array of rules",
+        "test_commands: [rspec]" => "test_commands[0] must be a mapping"
+      }.each do |yaml, message|
+        File.write(File.join(dir, ".rbymtnts.yml"), yaml)
+        error = assert_raises(Rbymtnts::ConfigError) { Rbymtnts::Config.load(root: dir, test_command: "rake") }
+        assert_equal message, error.message
+      end
+
+      File.write(File.join(dir, ".rbymtnts.yml"), "test_commands: []")
+      error = assert_raises(Rbymtnts::ConfigError) { Rbymtnts::Config.load(root: dir) }
+      assert_equal "test_command is required (configure test_command in .rbymtnts.yml or pass --test-command)", error.message
+    end
+  end
+
   private
 
   def build_mutation(file_path:, mutator:, method_scope:)

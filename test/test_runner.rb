@@ -28,6 +28,26 @@ class TestRunner < Minitest::Test
     end
   end
 
+  # Records whether each command ran against mutated sources.
+  class SourceAwareCommandRunner
+    def initialize(&respond)
+      @respond = respond
+      @mutex = Mutex.new
+      @calls = []
+    end
+
+    def calls
+      @mutex.synchronize { @calls.dup }
+    end
+
+    def run(command, chdir:, timeout: nil, env: {})
+      mutated = Dir.glob(File.join(chdir, "lib/*.rb")).any? { |path| File.read(path).include?("false") }
+      call = {command: command, chdir: chdir, timeout: timeout, worker: env.fetch("RBYMTNTS_WORKER"), mutated: mutated}
+      @mutex.synchronize { @calls << call }
+      @respond.call(call)
+    end
+  end
+
   def test_raises_baseline_error_when_baseline_fails
     Dir.mktmpdir do |dir|
       create_sample_file(dir)
@@ -1750,6 +1770,17 @@ class TestRunner < Minitest::Test
     end
   end
 
+  def test_parallel_auto_timeout_keeps_a_longer_baseline_that_finished_first
+    with_test_commands_project("lib/a.rb" => 2) do |dir|
+      runner_stub = SourceAwareCommandRunner.new do |call|
+        sleep 0.05 if call[:worker] == "2" && !call[:mutated]
+        cmd_result(exit_status: call[:mutated] ? 1 : 0, duration: (call[:worker] == "1") ? 10.0 : 8.0)
+      end
+
+      assert_equal 50.0, run_with_name_rule(dir, runner_stub, jobs: 2).timeout
+    end
+  end
+
   def test_parallel_normal_completion_with_real_command_runner_does_not_cancel_slower_sibling
     Dir.mktmpdir do |dir|
       FileUtils.mkdir_p(File.join(dir, "lib"))
@@ -3005,11 +3036,301 @@ class TestRunner < Minitest::Test
     assert_equal "ignored_mutations size (1) must match ignored_count (2)", text_mismatch_err.message
   end
 
+  def test_test_commands_group_mutations_by_command_and_use_a_timeout_per_command
+    with_test_commands_project("lib/a.rb" => 1, "lib/b.rb" => 2, "lib/c.rb" => 1, "lib/other.rb" => 1) do |dir|
+      # a and c share a command; b, which comes between them, does not.
+      durations = {"test ac" => 2.0, "test b" => 10.0, "test all" => 20.0}
+      runner_stub = SourceAwareCommandRunner.new do |call|
+        duration = durations.fetch(call[:command])
+        durations["test b"] = 12.0 if call[:command] == "test b"
+        cmd_result(exit_status: (call[:mutated] && call[:command] != "test b") ? 1 : 0, duration: duration)
+      end
+      File.write(File.join(dir, ".rbymtnts.yml"), <<~YAML)
+        test_command: test all
+        test_commands:
+          - {path: "lib/[ac].rb", test_command: test ac}
+          - {path: lib/b.rb, test_command: test b}
+      YAML
+      err_io = StringIO.new
+      jsonl_io = StringIO.new
+      run_result = Rbymtnts::Runner.new(
+        config: Rbymtnts::Config.load(root: dir),
+        root: dir,
+        command_runner: runner_stub,
+        progress: Rbymtnts::Reporter::Progress.new(err_io),
+        jsonl: Rbymtnts::Reporter::Jsonl.new(jsonl_io)
+      ).run
+
+      assert_equal(
+        [
+          ["test all", nil, false], ["test b", nil, false], ["test ac", nil, false],
+          ["test ac", 30.0, true], ["test ac", 30.0, true],
+          ["test b", 100.0, false], ["test b", 60.0, true], ["test b", 60.0, true],
+          ["test all", 100.0, false], ["test all", 100.0, true]
+        ],
+        runner_stub.calls.map { |call| call.values_at(:command, :timeout, :mutated) }
+      )
+      assert_equal(
+        [["lib/a.rb", :killed], ["lib/b.rb", :survived], ["lib/b.rb", :survived], ["lib/c.rb", :killed], ["lib/other.rb", :killed]],
+        run_result.results.map { |result| [result.mutation.file_path, result.status] }
+      )
+      assert_equal %w[1/5 2/5 3/5 4/5 5/5], err_io.string.scan(/^\[(\d\/\d)\]/).flatten
+      assert_equal(
+        "Baseline passed for 3 test commands (slowest: 20.00s, longest timeout: 100.00s). Running 5 mutations with 1 worker...",
+        err_io.string.lines[1].chomp
+      )
+
+      expected = [
+        {"test_command" => "test ac", "file_paths" => %w[lib/a.rb lib/c.rb], "baseline_duration" => 2.0, "timeout_seconds" => 30.0},
+        {"test_command" => "test b", "file_paths" => %w[lib/b.rb], "baseline_duration" => 12.0, "timeout_seconds" => 60.0},
+        {"test_command" => "test all", "file_paths" => %w[lib/other.rb], "baseline_duration" => 20.0, "timeout_seconds" => 100.0}
+      ]
+      json = JSON.parse(Rbymtnts::Reporter::Json.new.format(run_result))
+      summary = JSON.parse(jsonl_io.string.lines.last)
+      [json, summary].each do |payload|
+        assert_equal expected, payload.fetch("test_commands")
+        assert_equal 20.0, payload.fetch("baseline_duration")
+        assert_equal 100.0, payload.fetch("timeout_seconds")
+      end
+    end
+  end
+
+  def test_test_commands_split_baselines_and_keep_separate_timeouts_across_workers
+    with_test_commands_project("lib/a.rb" => 1, "lib/b.rb" => 1, "lib/c.rb" => 1) do |dir|
+      durations = {"test a" => 8.0, "test b" => 20.0, "test c" => 1.0}
+      runner_stub = SourceAwareCommandRunner.new do |call|
+        cmd_result(exit_status: call[:mutated] ? 1 : 0, duration: durations.fetch(call[:command]))
+      end
+      run_result = run_with_name_rule(dir, runner_stub, jobs: 2)
+
+      upfront = runner_stub.calls.take_while { |call| !call[:mutated] }.first(3)
+      assert_equal [["test a", "1", nil], ["test b", "2", nil], ["test c", "1", nil]], upfront.map { |call| call.values_at(:command, :worker, :timeout) }.sort_by(&:first)
+      mutants = runner_stub.calls.select { |call| call[:mutated] }
+      assert_equal({"test a" => 40.0, "test b" => 100.0, "test c" => 30.0}, mutants.to_h { |call| call.values_at(:command, :timeout) })
+      assert_equal %w[lib/a.rb lib/b.rb lib/c.rb], run_result.results.map { |result| result.mutation.file_path }
+    end
+  end
+
+  def test_worker_runs_its_own_baseline_before_sharing_another_command
+    [
+      {helper: "1", helped: "2", command: "test b", counts: {"lib/a.rb" => 1, "lib/b.rb" => 4}},
+      {helper: "2", helped: "1", command: "test a", counts: {"lib/a.rb" => 4, "lib/b.rb" => 1}}
+    ].product([[20.0, 100.0], [6.0, 40.0]]).each do |scenario, (shared_duration, timeout)|
+      with_test_commands_project(scenario[:counts]) do |dir|
+        runner_stub = sharing_command_runner(scenario) do |call, shared_baseline|
+          cmd_result(exit_status: call[:mutated] ? 1 : 0, duration: shared_baseline ? shared_duration : 8.0)
+        end
+        run_result = run_with_name_rule(dir, runner_stub, jobs: 2)
+
+        helper_calls = runner_stub.calls.select { |call| call[:worker] == scenario[:helper] && call[:command] == scenario[:command] }
+        assert_equal [false] + [true] * (helper_calls.size - 1), helper_calls.map { |call| call[:mutated] }
+        assert_operator helper_calls.size, :>, 1
+        # A slower baseline on this worker must leave its mutations the same margin as elsewhere.
+        assert_equal [40.0] + [timeout] * (helper_calls.size - 1), helper_calls.map { |call| call[:timeout] }
+        assert_equal 3, runner_stub.calls.count { |call| !call[:mutated] }
+        assert_equal [40.0, timeout], run_result.test_commands.map(&:timeout).sort
+        assert_equal [[shared_duration, 8.0].max, timeout], [run_result.baseline_duration, run_result.timeout]
+        assert_equal [:killed] * 5, run_result.results.map(&:status)
+      end
+    end
+  end
+
+  def test_repeated_baseline_is_limited_by_the_longest_timeout_of_all_commands
+    scenario = {helper: "1", helped: "2", command: "test b"}
+    with_test_commands_project("lib/a.rb" => 1, "lib/b.rb" => 4) do |dir|
+      runner_stub = sharing_command_runner(scenario) do |call, _shared_baseline|
+        cmd_result(exit_status: call[:mutated] ? 1 : 0, duration: (call[:command] == "test a") ? 34.0 : 0.5)
+      end
+      run_with_name_rule(dir, runner_stub, jobs: 2)
+
+      repeated = runner_stub.calls.find { |call| call[:worker] == "1" && call[:command] == "test b" }
+      assert_equal [false, 170.0], repeated.values_at(:mutated, :timeout)
+    end
+  end
+
+  def test_state_left_by_mutations_of_another_command_stops_the_run_instead_of_killing_mutations
+    with_test_commands_project("lib/a.rb" => 1, "lib/b.rb" => 1, "lib/c.rb" => 1) do |dir|
+      {
+        1 => ["", ["test c", "test b", "test a", "test a", "test b"]],
+        2 => [" on worker 1", ["test c", "test a", "test a", "test c"]]
+      }.each do |jobs, (worker_label, commands)|
+        dirty_workers = []
+        switched = Thread::Queue.new
+        runner_stub = SourceAwareCommandRunner.new do |call|
+          dirty = dirty_workers.include?(call[:worker])
+          dirty_workers << call[:worker] if call[:mutated] && call[:command] == "test a"
+          # Keeps worker 2 from taking over the command that worker 1 must switch to.
+          switched.close if dirty
+          switched.pop(timeout: 10) if call[:mutated] && call[:worker] == "2"
+          cmd_result(exit_status: (dirty || call[:mutated]) ? 1 : 0, duration: 0.1)
+        end
+
+        error = assert_raises(Rbymtnts::BaselineError) { run_with_name_rule(dir, runner_stub, jobs: jobs) }
+        assert_equal(
+          "Baseline test command failed#{worker_label} after running other test commands (exited with status 1): #{commands.last}",
+          error.message
+        )
+        assert_equal commands, runner_stub.calls.select { |call| call[:worker] == "1" }.map { |call| call[:command] }
+      end
+    end
+  end
+
+  def test_state_left_by_another_baseline_stops_the_run_instead_of_killing_mutations
+    with_test_commands_project("lib/a.rb" => 1, "lib/b.rb" => 1, "lib/c.rb" => 1) do |dir|
+      {1 => "", 2 => " on worker 1"}.each do |jobs, worker_label|
+        dirty_workers = []
+        runner_stub = SourceAwareCommandRunner.new do |call|
+          dirty = call[:command] == "test a" && dirty_workers.include?(call[:worker])
+          dirty_workers << call[:worker] if call[:command] == "test c"
+          cmd_result(exit_status: (dirty || call[:mutated]) ? 1 : 0, duration: 0.1)
+        end
+
+        error = assert_raises(Rbymtnts::BaselineError) { run_with_name_rule(dir, runner_stub, jobs: jobs) }
+        assert_equal "Baseline test command failed#{worker_label} (exited with status 1): test a", error.message
+        refute runner_stub.calls.any? { |call| call[:mutated] }
+      end
+    end
+  end
+
+  def test_parallel_baselines_use_the_configured_timeout_and_each_workers_own_workspace
+    with_test_commands_project("lib/a.rb" => 2) do |dir|
+      runner_stub = SourceAwareCommandRunner.new { |call| cmd_result(exit_status: call[:mutated] ? 1 : 0, duration: 0.1) }
+      run_with_name_rule(dir, runner_stub, jobs: 2, timeout: 7.0)
+
+      baselines = runner_stub.calls.reject { |call| call[:mutated] }
+      assert_equal [["1", 7.0], ["2", 7.0]], baselines.map { |call| call.values_at(:worker, :timeout) }.sort
+      assert_equal 2, baselines.map { |call| call[:chdir] }.uniq.size
+    end
+  end
+
+  def test_baseline_failure_while_sharing_a_command_stops_the_run
+    scenario = {helper: "1", helped: "2", command: "test b"}
+    [
+      [cmd_result(exit_status: 1, duration: 0.1), nil, "exited with status 1"],
+      [cmd_result(exit_status: nil, timed_out: true, duration: 30.0), nil, "timed out after 30.0s"],
+      [cmd_result(exit_status: nil, timed_out: true, duration: 7.0), 7.0, "timed out after 7.0s"]
+    ].each do |failure, timeout, reason|
+      with_test_commands_project("lib/a.rb" => 1, "lib/b.rb" => 4) do |dir|
+        runner_stub = sharing_command_runner(scenario) do |call, shared_baseline|
+          if shared_baseline
+            failure
+          else
+            cmd_result(exit_status: call[:mutated] ? 1 : 0, duration: 0.1)
+          end
+        end
+        jsonl_path = File.join(dir, "out.jsonl")
+
+        error = assert_raises(Rbymtnts::BaselineError) do
+          run_with_name_rule(dir, runner_stub, jobs: 2, timeout: timeout, output_jsonl: jsonl_path)
+        end
+        assert_equal "Baseline test command failed on worker 1 after running other test commands (#{reason}): test b", error.message
+        refute runner_stub.calls.any? { |call| call[:worker] == "1" && call[:command] == "test b" && call[:mutated] }
+        runner_stub.calls.each { |call| refute Dir.exist?(call[:chdir]) }
+        records = File.readlines(jsonl_path).map { |line| JSON.parse(line) }
+        assert_equal ["header", "mutation"], records.map { |record| record["type"] }.uniq
+        assert_includes records.map { |record| record["file_path"] }, "lib/a.rb"
+      end
+    end
+  end
+
+  def test_failing_baseline_of_one_test_command_stops_before_any_mutation
+    with_test_commands_project("lib/a.rb" => 1, "lib/b.rb" => 1, "lib/c.rb" => 1, "lib/d.rb" => 1) do |dir|
+      [1, 2].each do |jobs|
+        runner_stub = SourceAwareCommandRunner.new do |call|
+          cmd_result(exit_status: (call[:command] == "test c") ? 1 : 0, duration: 0.1)
+        end
+        error = assert_raises(Rbymtnts::BaselineError) { run_with_name_rule(dir, runner_stub, jobs: jobs) }
+
+        assert_match(/exited with status 1\): test c\z/, error.message)
+        refute runner_stub.calls.any? { |call| call[:mutated] }
+        refute_includes runner_stub.calls.map { |call| call[:command] }, "test a"
+      end
+    end
+  end
+
+  def test_files_without_an_applicable_test_command_stop_the_run_before_the_baseline
+    with_test_commands_project("lib/a.rb" => 1, "lib/b.rb" => 1, "lib/c.rb" => 1, "lib/empty.rb" => 0) do |dir|
+      runner_stub = SourceAwareCommandRunner.new { flunk "must not run tests" }
+      jsonl_path = File.join(dir, "out.jsonl")
+      File.write(File.join(dir, ".rbymtnts.yml"), "test_commands: [{path: lib/b.rb, test_command: test b}]")
+      config = Rbymtnts::Config.load(root: dir, output_jsonl: jsonl_path)
+
+      error = assert_raises(Rbymtnts::ConfigError) { Rbymtnts::Runner.new(config: config, root: dir, command_runner: runner_stub).run }
+      assert_equal(
+        "No test_commands rule applies to these files (add a rule, set test_command as the fallback, or exclude them):\n" \
+        "  lib/a.rb\n  lib/c.rb",
+        error.message
+      )
+      assert_equal ["header"], File.readlines(jsonl_path).map { |line| JSON.parse(line).fetch("type") }
+    end
+  end
+
+  def test_json_reporter_scrubs_invalid_bytes_in_test_commands
+    run_result = Rbymtnts::RunResult.new(
+      results: [],
+      test_commands: [
+        Rbymtnts::TestCommandResult.new(test_command: "test 'a\xFF'", file_paths: ["lib/a\xFF.rb"], baseline_duration: 1.0, timeout: 30.0)
+      ]
+    )
+
+    item = JSON.parse(Rbymtnts::Reporter::Json.new.format(run_result)).fetch("test_commands").first
+    assert_equal ["test 'a\uFFFD'", ["lib/a\uFFFD.rb"]], item.values_at("test_command", "file_paths")
+  end
+
+  def test_test_commands_are_reported_only_when_configured
+    with_test_commands_project("lib/empty.rb" => 0) do |dir|
+      runner_stub = SourceAwareCommandRunner.new { flunk "must not run tests" }
+      assert_equal [], run_with_name_rule(dir, runner_stub, jobs: 1).test_commands
+
+      config = Rbymtnts::Config.load(root: dir, test_command: "rake")
+      run_result = Rbymtnts::Runner.new(config: config, root: dir, command_runner: runner_stub).run
+      assert_nil run_result.test_commands
+      refute_includes JSON.parse(Rbymtnts::Reporter::Json.new.format(run_result)), "test_commands"
+    end
+  end
+
   private
 
   def create_sample_file(dir)
     FileUtils.mkdir_p(File.join(dir, "lib"))
     File.write(File.join(dir, "lib/sample.rb"), "def flag\n  true\nend\n")
+  end
+
+  # Creates files with the given number of mutations each.
+  def with_test_commands_project(mutation_counts)
+    Dir.mktmpdir do |dir|
+      FileUtils.mkdir_p(File.join(dir, "lib"))
+      mutation_counts.each { |path, count| File.write(File.join(dir, path), "true\n" * count) }
+      yield dir
+    end
+  end
+
+  # Makes the helper worker take over mutations of the helped worker's command:
+  # the helper starts its own mutation once the helped worker is busy, and the
+  # helped worker stays busy until the helper has run the shared command.
+  def sharing_command_runner(scenario)
+    helped_busy = Thread::Queue.new
+    shared = Thread::Queue.new
+    SourceAwareCommandRunner.new do |call|
+      sharing = call[:worker] == scenario[:helper] && call[:command] == scenario[:command]
+      if sharing
+        shared.close if call[:mutated]
+      elsif call[:mutated] && call[:worker] == scenario[:helper]
+        helped_busy.pop(timeout: 10)
+      elsif call[:mutated]
+        helped_busy.close
+        shared.pop(timeout: 10)
+      end
+      result = yield(call, sharing && !call[:mutated])
+      shared.close unless !sharing || result.success?
+      result
+    end
+  end
+
+  def run_with_name_rule(dir, command_runner, jobs:, **options)
+    File.write(File.join(dir, ".rbymtnts.yml"), "test_commands: [{path: lib/*.rb, test_command: 'test %{name}'}]")
+    config = Rbymtnts::Config.load(root: dir, jobs: jobs, **options)
+    Rbymtnts::Runner.new(config: config, root: dir, command_runner: command_runner).run
   end
 
   def cmd_result(exit_status:, duration:, timed_out: false, stdout: "", stderr: "", termsig: nil)

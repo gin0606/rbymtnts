@@ -10,7 +10,7 @@ module Rbymtnts
 
       def initialize: (_Output io) -> void
       def baseline_started: () -> void
-      def baseline_finished: (duration: Float, timeout: Float, total_mutations: Integer, workers: Integer) -> void
+      def baseline_finished: (duration: Float, timeout: Float, total_mutations: Integer, workers: Integer, test_commands: Integer) -> void
       def mutation_finished: (completed: Integer, total: Integer, result: MutationResult) -> void
       def interrupted: (String signal_name) -> void
 

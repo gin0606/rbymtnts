@@ -13,6 +13,7 @@ module Rbymtnts
     end
 
     attr_reader test_command: String?
+    attr_reader test_commands: Array[TestCommandRule]
     attr_reader paths: Array[String]
     attr_reader exclude: Array[String]
     attr_reader jobs: Integer
@@ -67,7 +68,8 @@ module Rbymtnts
       format: String,
       show_ignored: bool
     ) -> void
-    def self.validate_test_command: (untyped value, list: bool) -> String?
+    def self.validate_test_command: (untyped value, required: bool) -> String?
+    def self.validate_test_commands: (untyped value, ?default: Array[TestCommandRule]?) -> Array[TestCommandRule]
     def self.validate_timeout: (untyped value) -> Float?
     def self.validate_jobs: (untyped value) -> Integer
     def self.validate_format: (untyped value) -> String
@@ -89,6 +91,7 @@ module Rbymtnts
       jobs: Integer,
       timeout: Float?,
       copy_exclude: Array[String],
+      ?test_commands: Array[TestCommandRule],
       ?enabled_mutators: Array[String],
       ?disabled_mutators: Array[String],
       ?rails_controller_superclasses: Array[String],
@@ -103,6 +106,7 @@ module Rbymtnts
       ?only_ids: Array[String]?
     ) -> void
 
+    def test_command_for: (String file_path, root: String) -> String?
     def list?: () -> bool
     def uncommitted?: () -> bool
     def diff_mode?: () -> bool

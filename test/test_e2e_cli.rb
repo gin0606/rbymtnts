@@ -5705,6 +5705,50 @@ class TestE2ECLI < Minitest::Test
     end
   end
 
+  def test_test_commands_run_the_matching_test_file_for_each_source_file
+    Dir.mktmpdir do |dir|
+      write_file(dir, "lib/alpha.rb", "def alpha = true\n")
+      write_file(dir, "lib/nested/two words.rb", "def beta = true\n")
+      write_file(dir, "lib/untested.rb", "def gamma = true\n")
+      write_file(dir, "checks/alpha_check.rb", "require './lib/alpha'\nabort('alpha') unless alpha == true\n")
+      write_file(dir, "checks/nested/two words_check.rb", "require './lib/nested/two words'\nabort('beta') unless beta == true\n")
+      write_file(dir, "checks/all.rb", "Dir['./lib/**/*.rb'].each { |f| require f }\n")
+      ruby = Shellwords.escape(RbConfig.ruby)
+      rules = <<~YAML
+        test_commands:
+          - path: lib/**/*.rb
+            test_file: checks/%{name}_check.rb
+            test_command: #{ruby} %{test_file}
+      YAML
+      write_file(dir, ".rbymtnts.yml", "jobs: 2\ntest_command: #{ruby} checks/all.rb\n#{rules}")
+
+      stdout, stderr, status = run_cli(["--format", "json"], chdir: dir)
+      assert_equal 1, status.exitstatus, "stderr: #{stderr}\nstdout: #{stdout}"
+      report = JSON.parse(stdout)
+      statuses = report.fetch("mutations").group_by { |m| m["file_path"] }.transform_values { |ms| ms.map { |m| m["status"] }.uniq }
+      assert_equal(
+        {"lib/alpha.rb" => ["killed"], "lib/nested/two words.rb" => ["killed"], "lib/untested.rb" => ["survived"]},
+        statuses
+      )
+      assert_equal(
+        ["#{ruby} checks/alpha_check.rb", "#{ruby} checks/nested/two\\ words_check.rb", "#{ruby} checks/all.rb"],
+        report.fetch("test_commands").map { |item| item["test_command"] }
+      )
+      assert_includes stderr, "Baseline passed for 3 test commands (slowest: "
+
+      write_file(dir, ".rbymtnts.yml", rules)
+      stdout, stderr, status = run_cli([], chdir: dir)
+      assert_equal 2, status.exitstatus
+      assert_empty stdout
+      assert_match(/\AError: No test_commands rule applies to these files .*:\n  lib\/untested\.rb\n\z/, stderr)
+
+      write_file(dir, "checks/alpha_check.rb", "abort('broken spec')\n")
+      _stdout, stderr, status = run_cli(["lib/alpha.rb"], chdir: dir)
+      assert_equal 2, status.exitstatus
+      assert_includes stderr, "Baseline test command failed (exited with status 1): #{ruby} checks/alpha_check.rb\nbroken spec"
+    end
+  end
+
   def test_closed_stdout_pipe_exits_141_with_empty_stderr
     Dir.mktmpdir do |dir|
       body = (1..250).map { |i| "  def m#{i}; true; end" }.join("\n")

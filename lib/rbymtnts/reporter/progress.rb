@@ -12,11 +12,16 @@ module Rbymtnts
         emit("Running baseline...")
       end
 
-      def baseline_finished(duration:, timeout:, total_mutations:, workers:)
+      def baseline_finished(duration:, timeout:, total_mutations:, workers:, test_commands:)
         mutation_label = (total_mutations == 1) ? "1 mutation" : "#{total_mutations} mutations"
         worker_label = (workers == 1) ? "1 worker" : "#{workers} workers"
+        template = if test_commands == 1
+          "Baseline passed in %.2fs (timeout: %.2fs). Running %s with %s..."
+        else
+          "Baseline passed for #{test_commands} test commands (slowest: %.2fs, longest timeout: %.2fs). Running %s with %s..."
+        end
         emit(sprintf(
-          "Baseline passed in %.2fs (timeout: %.2fs). Running %s with %s...",
+          template,
           duration,
           timeout,
           mutation_label,

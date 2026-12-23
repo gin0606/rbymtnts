@@ -49,6 +49,7 @@ module Rbymtnts
               "baseline_duration" => run_result.baseline_duration,
               "timeout_seconds" => run_result.timeout
             )
+            .merge(Json.serialize_test_commands(run_result))
         )
       end
 

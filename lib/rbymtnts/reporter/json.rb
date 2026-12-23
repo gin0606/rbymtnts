@@ -50,6 +50,23 @@ module Rbymtnts
         data
       end
 
+      # Empty unless the run used test_commands rules.
+      def self.serialize_test_commands(run_result)
+        test_commands = run_result.test_commands
+        return {} if test_commands.nil?
+
+        {
+          "test_commands" => test_commands.map do |item|
+            {
+              "test_command" => Mutation.utf8_display(item.test_command),
+              "file_paths" => item.file_paths.map { |path| Mutation.utf8_display(path) },
+              "baseline_duration" => item.baseline_duration,
+              "timeout_seconds" => item.timeout
+            }
+          end
+        }
+      end
+
       def self.serialize_mutation(mutation)
         {
           "id" => mutation.id,
@@ -71,6 +88,7 @@ module Rbymtnts
           "summary" => self.class.serialize_summary(run_result.summary),
           "baseline_duration" => run_result.baseline_duration,
           "timeout_seconds" => run_result.timeout,
+          **self.class.serialize_test_commands(run_result),
           "file_digests" => self.class.serialize_file_digests(run_result.file_digests),
           "mutations" => run_result.results.map { |result| self.class.serialize_result(result) }
         }

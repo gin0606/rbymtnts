@@ -1,0 +1,12 @@
+module Rbymtnts
+  class BaselineDurations
+    @mutex: Thread::Mutex
+    @durations: Hash[String, Float]
+
+    def initialize: () -> void
+    def record: (String test_command, Float duration) -> void
+    def fetch: (String test_command) -> Float
+    def longest: () -> Float
+    def size: () -> Integer
+  end
+end

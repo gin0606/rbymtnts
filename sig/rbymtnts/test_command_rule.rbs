@@ -1,0 +1,26 @@
+module Rbymtnts
+  class TestCommandRule
+    ALLOWED_KEYS: Array[String]
+    PLACEHOLDER_PATTERN: Regexp
+    FILE_PLACEHOLDERS: Array[String]
+    GLOB_CHARACTERS: Regexp
+
+    @path_matcher: PathMatcher
+
+    @path: String
+    @test_command: String
+    @test_file: String?
+
+    def self.from_hash: (untyped raw, index: Integer) -> TestCommandRule
+
+    def initialize: (path: untyped, test_command: untyped, test_file: untyped, label: String) -> void
+    def resolve: (String file_path, root: String) -> String?
+
+    private
+
+    def validate_placeholders!: (String? template, Array[String] allowed, String name) -> void
+    def name_for: (String file_path) -> String
+    def expand: (String template, Hash[String, String] values) -> String
+    def shell_escape: (String value) -> String
+  end
+end

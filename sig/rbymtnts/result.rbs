@@ -89,7 +89,22 @@ module Rbymtnts
     ) -> void
   end
 
+  class TestCommandResult
+    attr_reader test_command: String
+    attr_reader file_paths: Array[String]
+    attr_reader baseline_duration: Float
+    attr_reader timeout: Float
+
+    def initialize: (
+      test_command: String,
+      file_paths: Array[String],
+      baseline_duration: Float,
+      timeout: Float
+    ) -> void
+  end
+
   class RunResult
+    attr_reader test_commands: Array[TestCommandResult]?
     attr_reader results: Array[MutationResult]
     attr_reader ignored_count: Integer
     attr_reader baseline_duration: Float?
@@ -105,7 +120,8 @@ module Rbymtnts
       ?timeout: Float?,
       ?file_digests: Hash[String, String],
       ?unmatched_id_count: Integer,
-      ?ignored_mutations: Array[IgnoredMutation]?
+      ?ignored_mutations: Array[IgnoredMutation]?,
+      ?test_commands: Array[TestCommandResult]?
     ) -> void
 
     def summary: () -> Summary
