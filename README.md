@@ -40,7 +40,12 @@ bundle exec rbymtnts --test-command "bundle exec rspec" app/models/user.rb
 
 Each worker runs `test_command` in a clean Bundler environment (`Bundler.with_unbundled_env`), so include `bundle exec` when your project uses Bundler. Before testing mutations, `rbymtnts` runs a baseline test pass on every worker; if any baseline fails or times out, execution stops with exit code `2`.
 
-If your project installs gems into local `vendor/bundle` or reads assets from `node_modules`, see [Projects Using Local `vendor/bundle`](#projects-using-local-vendorbundle-bundleconfig) and [Tests Depending on `node_modules`](#tests-depending-on-node_modules).
+Some projects need extra setup:
+
+- Bundler settings in `.bundle/config`, such as `BUNDLE_WITHOUT`: [Local Bundler Settings](#local-bundler-settings-bundle_without)
+- Gems installed into local `vendor/bundle`: [Projects Using Local `vendor/bundle`](#projects-using-local-vendorbundle-bundleconfig)
+- Assets read from `node_modules`: [Tests Depending on `node_modules`](#tests-depending-on-node_modules)
+- Slow baseline in an app using Bootsnap: [Sharing the Bootsnap Cache](#sharing-the-bootsnap-cache-bootsnap_cache_dir)
 
 ## Usage
 
@@ -249,6 +254,34 @@ For a Rails app using separate test databases per worker:
 
 3. Set `jobs: 2` in `.rbymtnts.yml`.
 
+### Sharing the Bootsnap Cache (`BOOTSNAP_CACHE_DIR`)
+
+Because `tmp` is excluded from temporary workspaces, apps using [Bootsnap](https://github.com/rails/bootsnap) rebuild its cache in every worker's baseline on every run. To reuse the cache across workers and runs, set both variables to **absolute** paths when launching `rbymtnts`:
+
+```bash
+BOOTSNAP_APP_ROOT="$PWD" BOOTSNAP_CACHE_DIR="$PWD/tmp/rbymtnts-bootsnap" bundle exec rbymtnts
+```
+
+Notes:
+
+- **Do not omit `BOOTSNAP_APP_ROOT`.** On Ruby 4.1+ with Bootsnap 1.27+, app files are otherwise cached by path relative to each workspace, so parallel workers can load each other's mutations and report wrong results without any error.
+- Do not move these assignments into `test_command` as is: `$PWD` there is the temporary workspace, so nothing is shared.
+- This works only when the app loads `bootsnap/setup` (the Rails default in `config/boot.rb`). Apps that call `Bootsnap.setup(cache_dir: ...)` directly ignore `BOOTSNAP_CACHE_DIR`.
+- Do not use this with `Bootsnap.enable_frozen_string_literal(app_only: true)` on Bootsnap 1.27+: it uses `BOOTSNAP_APP_ROOT` to find app files, so it would skip the files in the workspaces.
+- The cache keeps growing: app files are cached by absolute path, and workspace paths change on every run. Delete the directory from time to time while `rbymtnts` is not running.
+
+### Local Bundler Settings (`BUNDLE_WITHOUT`)
+
+Settings in the project's `.bundle/config` do not reach `test_command`: `.bundle` is excluded from temporary workspaces, and `Bundler.with_unbundled_env` strips outer `BUNDLE_*` variables. For example, with `bundle config set --local without production`, the baseline fails with `Bundler::GemNotFound` for the gems you did not install.
+
+Set the required variables (such as `BUNDLE_WITHOUT` or `BUNDLE_FROZEN=true`) inside `test_command`:
+
+```yaml
+test_command: BUNDLE_WITHOUT=production bundle exec rspec
+```
+
+`BUNDLE_DEPLOYMENT=true` makes Bundler look for gems in `vendor/bundle`, so it also needs `BUNDLE_PATH` as described in the next section.
+
 ### Projects Using Local `vendor/bundle` (`.bundle/config`)
 
 Because `.bundle` and `vendor/bundle` are excluded from temporary workspaces and `test_command` runs under `Bundler.with_unbundled_env` (which strips outer `BUNDLE_*` variables), projects using `bundle config set --local path vendor/bundle` (including `ruby/setup-ruby` with `bundler-cache: true`) fail on the baseline pass with `Bundler::GemNotFound`.
@@ -273,7 +306,7 @@ Pass an **absolute** `BUNDLE_PATH` inside `test_command` (evaluated after `Bundl
 
 Notes:
 
-- Pass any other required local Bundler settings (such as `BUNDLE_WITHOUT=production`, `BUNDLE_DEPLOYMENT=true`, or `BUNDLE_FROZEN=true`) alongside `BUNDLE_PATH` in `test_command`.
+- Pass any other required [local Bundler settings](#local-bundler-settings-bundle_without) alongside `BUNDLE_PATH` in `test_command`.
 - **Do not set `BUNDLE_APP_CONFIG`** to the original `.bundle` directory: local `.bundle/config` overrides `ENV["BUNDLE_PATH"]` with a relative `"vendor/bundle"` path (which fails in the temporary workspace) and exposes the original `.bundle/config` to writes.
 - `BUNDLE_PATH` points directly to the original `vendor/bundle` (not a read-only copy). Normal test runs do not write there, but any test that modifies `vendor/bundle` (e.g. `bundle install` or gem-internal caches) affects the original tree and other parallel workers. Relative `path:` gems inside the project still load from each worker's mutated workspace.
 
