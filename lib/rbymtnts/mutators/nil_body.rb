@@ -5,6 +5,8 @@ require "prism"
 module Rbymtnts
   module Mutators
     module NilBody
+      include HeredocGuard
+
       TRAILING_SEPARATOR = /(?:\r?\n[ \t]*|[ \t]*;[ \t]*|[ \t]+)\z/
 
       private
@@ -64,23 +66,16 @@ module Rbymtnts
       end
 
       def statements_nil_span(owner_node, body, closing_loc)
-        start_offset = body.location.start_offset
         end_offset = body.location.end_offset
-
         max_heredoc_end = max_heredoc_closing_offset(body)
-        return nil if max_heredoc_end == :unclosed # rbymtnts:disable conditional -- unclosed heredoc is unreachable on valid AST
 
-        if max_heredoc_end.is_a?(Integer) && max_heredoc_end > end_offset # rbymtnts:disable comparison -- heredoc closing offset never equals body end_offset
+        if max_heredoc_end && max_heredoc_end > end_offset # rbymtnts:disable comparison -- heredoc closing offset never equals body end_offset
           return nil unless closing_loc && max_heredoc_end <= closing_loc.start_offset
 
           end_offset = trim_trailing_line_break(owner_node, max_heredoc_end)
         end
 
-        if end_offset == body.location.end_offset # rbymtnts:disable conditional -- fast path equivalent to location.copy
-          body.location
-        else
-          body.location.copy(start_offset: start_offset, length: end_offset - start_offset)
-        end
+        body.location.copy(length: end_offset - body.location.start_offset)
       end
 
       def implicit_begin_span(body)
@@ -95,8 +90,7 @@ module Rbymtnts
         return nil if start_offset.nil? || start_offset >= end_kw_start # rbymtnts:disable conditional, logical, logical_side_removal, comparison -- defensive guard (non-empty children always start before end_keyword_loc)
 
         max_heredoc_end = max_heredoc_closing_offset(body)
-        return nil if max_heredoc_end == :unclosed # rbymtnts:disable conditional -- unclosed heredoc is unreachable on valid AST
-        return nil if max_heredoc_end.is_a?(Integer) && max_heredoc_end > end_kw_start
+        return nil if max_heredoc_end && max_heredoc_end > end_kw_start
 
         rel_start = start_offset - body.location.start_offset
         span_bytes = body.slice.b.byteslice(rel_start, end_kw_start - start_offset) || "".b # rbymtnts:disable logical_side_removal -- Steep type narrowing (valid offset range never returns nil)
@@ -106,33 +100,7 @@ module Rbymtnts
       end
 
       def max_heredoc_closing_offset(root)
-        max_end = nil #: Integer?
-        stack = [root] #: Array[Prism::Node]
-        while (current = stack.pop)
-          locs = heredoc_locations(current)
-          return :unclosed if locs == :unclosed # rbymtnts:disable conditional -- unclosed heredoc is unreachable on valid AST
-          if locs.is_a?(Array)
-            closing_end = locs[1].end_offset
-            max_end = closing_end if max_end.nil? || closing_end > max_end # rbymtnts:disable comparison -- assigning equal max_end is equivalent
-          end
-
-          stack.concat(current.compact_child_nodes)
-        end
-        max_end
-      end
-
-      def heredoc_locations(node)
-        case node
-        when Prism::StringNode, Prism::InterpolatedStringNode,
-             Prism::XStringNode, Prism::InterpolatedXStringNode
-          opening = node.opening_loc
-          return nil if opening.nil? || !opening.slice.start_with?("<<")
-
-          closing = node.closing_loc
-          return :unclosed if closing.nil? # rbymtnts:disable conditional -- unclosed heredoc is unreachable on valid AST
-
-          [opening, closing]
-        end
+        collect_heredocs(root).map { |_, _, close_end| close_end }.max
       end
 
       def trim_trailing_line_break(owner_node, end_offset)

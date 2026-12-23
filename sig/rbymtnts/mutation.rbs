@@ -87,10 +87,30 @@ module Rbymtnts
     end
 
     module HeredocGuard
+      # Byte offsets of the start of the opening, and the start and end of the closing.
+      type heredoc_span = [Integer, Integer, Integer]
+
       private
 
+      def collect_heredocs: (Prism::Node root) -> Array[heredoc_span]
+      def subtree_nodes: (Prism::Node root) -> Array[Prism::Node]
+      def heredoc_spans: (Array[Prism::Node] nodes) -> Array[heredoc_span]
+      def deletes_heredoc_closing?: (Prism::Location location, Array[heredoc_span] heredocs) -> bool
       def contains_heredoc?: (Prism::Node root) -> bool
       def heredoc_node?: (Prism::Node node) -> bool
+      def heredoc_locations: (Prism::Node node) -> [Prism::Location, Prism::Location]?
+    end
+
+    module ProgramHeredocs
+      include HeredocGuard
+
+      @heredocs: Array[HeredocGuard::heredoc_span]?
+      @program_nodes: Set[Prism::Node]?
+
+      private
+
+      def record_program_heredocs: (Prism::ProgramNode program, Class node_class) -> void
+      def program_heredocs_for: (Prism::Node node) -> Array[HeredocGuard::heredoc_span]?
     end
 
     module LexicalScope
@@ -354,6 +374,8 @@ module Rbymtnts
     end
 
     module NilBody
+      include HeredocGuard
+
       TRAILING_SEPARATOR: Regexp
 
       private
@@ -364,8 +386,7 @@ module Rbymtnts
       def body_nil_span: (Prism::Node owner_node, Prism::Node body, Prism::Location? closing_loc) -> Prism::Location?
       def statements_nil_span: (Prism::Node owner_node, Prism::StatementsNode body, Prism::Location? closing_loc) -> Prism::Location?
       def implicit_begin_span: (Prism::BeginNode body) -> Prism::Location?
-      def max_heredoc_closing_offset: (Prism::Node root) -> (Integer | :unclosed | nil)
-      def heredoc_locations: (Prism::Node node) -> ([Prism::Location, Prism::Location] | :unclosed | nil)
+      def max_heredoc_closing_offset: (Prism::Node root) -> Integer?
       def trim_trailing_line_break: (Prism::Node owner_node, Integer end_offset) -> Integer
     end
 
@@ -380,70 +401,57 @@ module Rbymtnts
 
     class BlockBody
       include NilBody
+      include ProgramHeredocs
 
       NAME: String
 
-      @heredocs: Array[[Integer, Integer, Integer]]
-      @program_defs: Set[Prism::DefNode]?
-
-      def initialize: () -> void
       def name: () -> String
       def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
 
       private
 
-      def record_program: (Prism::ProgramNode program) -> void
-      def mutate_block: ((Prism::BlockNode | Prism::LambdaNode) node, Array[[Integer, Integer, Integer]] heredocs) -> [Prism::Location, String]?
+      def mutate_block: ((Prism::BlockNode | Prism::LambdaNode) node, Array[HeredocGuard::heredoc_span] heredocs) -> [Prism::Location, String]?
       def implicit_parameters?: ((Prism::BlockNode | Prism::LambdaNode) node) -> bool
       def format_replacement: ((Prism::BlockNode | Prism::LambdaNode) node, Prism::Location location) -> String
-      def collect_heredocs: (Prism::Node root, ?defs: Set[Prism::DefNode]?) -> Array[[Integer, Integer, Integer]]
-      def crosses_outer_heredoc?: (Prism::Location location, Array[[Integer, Integer, Integer]] heredocs) -> bool
+      def crosses_outer_heredoc?: (Prism::Location location, Array[HeredocGuard::heredoc_span] heredocs) -> bool
     end
 
     class DefaultArgument
-      include HeredocGuard
       include LexicalScope
+      include ProgramHeredocs
 
       NAME: String
       TRAILING_COMMA: Regexp
       LINE_BREAK: Regexp
 
-      @heredocs: Array[[Integer, Integer]]
-      @program_defs: Set[Prism::DefNode]?
-
-      def initialize: () -> void
       def name: () -> String
       def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
 
       private
 
-      def record_program: (Prism::ProgramNode program) -> void
       def collect_optional_mutations: (
         Prism::DefNode def_node,
         Prism::ParametersNode parameters,
         LexicalScope::Index index,
-        Array[[Integer, Integer]] heredocs,
+        Array[HeredocGuard::heredoc_span] heredocs,
         Array[[Prism::Location, String]] mutations
       ) -> void
       def collect_keyword_mutations: (
         Prism::DefNode def_node,
         Prism::ParametersNode parameters,
         LexicalScope::Index index,
-        Array[[Integer, Integer]] heredocs,
+        Array[HeredocGuard::heredoc_span] heredocs,
         Array[[Prism::Location, String]] mutations
       ) -> void
       def mutate_parameter: (
         Prism::DefNode def_node,
         (Prism::OptionalParameterNode | Prism::OptionalKeywordParameterNode) param,
         LexicalScope::Index index,
-        Array[[Integer, Integer]] heredocs,
+        Array[HeredocGuard::heredoc_span] heredocs,
         keyword: bool
       ) -> [Prism::Location, String]?
       def following_comma_offset: (Prism::Location def_location, Integer from_offset, Integer limit_offset) -> Integer?
       def line_breaks: (Prism::Location location) -> String
-      def collect_heredocs: (Prism::Node root, ?defs: Set[Prism::DefNode]?) -> Array[[Integer, Integer]]
-      def heredoc_span: (Prism::Node node) -> [Integer, Integer]?
-      def crosses_outer_heredoc?: (Prism::Location location, Array[[Integer, Integer]] heredocs) -> bool
     end
 
     class MethodCall
@@ -687,6 +695,7 @@ module Rbymtnts
     end
 
     class StatementRemoval
+      include HeredocGuard
       include LexicalScope
 
       NAME: String
@@ -724,8 +733,7 @@ module Rbymtnts
       ) -> void
       def removable_statement?: (Prism::Node node) -> bool
       def outer_heredoc_line: (Prism::DefNode def_node) -> Integer?
-      def collect_heredocs: (Prism::Node root) -> Array[[Integer, Integer?, Integer?]]
-      def heredoc_safe?: (Prism::Location location, Array[[Integer, Integer?, Integer?]] heredocs, Integer? outer_line) -> bool
+      def heredoc_safe?: (Prism::Location location, Array[HeredocGuard::heredoc_span] heredocs, Integer? outer_line) -> bool
     end
 
     class AliasSwap
@@ -1085,19 +1093,14 @@ module Rbymtnts
 
     module RescueRemoval
       include LayoutKeeping
-
-      @heredocs: Array[[Integer, Integer]]?
-      @program_nodes: Set[Prism::Node]?
+      include ProgramHeredocs
 
       private
 
-      def record_program_heredocs: (Prism::ProgramNode program, Class node_class) -> void
-      def program_heredocs_for: (Prism::Node node) -> Array[[Integer, Integer]]?
-      def heredoc_closing_span: (Prism::Node node) -> [Integer, Integer]?
       def crosses_heredoc?: (
         Prism::Location del_loc,
         Prism::Location owner_loc,
-        Array[[Integer, Integer]]? heredocs
+        Array[HeredocGuard::heredoc_span]? heredocs
       ) -> bool
     end
 
@@ -1117,7 +1120,7 @@ module Rbymtnts
         Prism::RescueNode node,
         Integer idx,
         String source_bytes,
-        Array[[Integer, Integer]]? heredocs
+        Array[HeredocGuard::heredoc_span]? heredocs
       ) -> [Prism::Location, String]?
       def removal_candidates: (Prism::RescueNode node, Integer idx) -> Array[[Prism::Location, String]]
       def first_exception_candidates: (
@@ -1166,7 +1169,7 @@ module Rbymtnts
       def remove_clause: (
         Prism::RescueNode clause,
         LexicalScope::Index index,
-        Array[[Integer, Integer]]? heredocs,
+        Array[HeredocGuard::heredoc_span]? heredocs,
         Prism::Node? return_scope
       ) -> [Prism::Location, String]?
       def rescue_body_non_target?: (Prism::RescueNode clause, Prism::Node? return_scope) -> bool

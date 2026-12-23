@@ -6,13 +6,9 @@ module Rbymtnts
   module Mutators
     class BlockBody
       include NilBody
+      include ProgramHeredocs
 
       NAME = "block_body"
-
-      def initialize
-        @heredocs = [] #: Array[[Integer, Integer, Integer]]
-        @program_defs = nil #: Set[Prism::DefNode]?
-      end
 
       def name
         NAME
@@ -20,12 +16,12 @@ module Rbymtnts
 
       def mutate(node)
         if node.is_a?(Prism::ProgramNode)
-          record_program(node)
+          record_program_heredocs(node, Prism::DefNode)
           return []
         end
         return [] unless node.is_a?(Prism::DefNode)
 
-        heredocs = @program_defs&.include?(node) ? @heredocs : collect_heredocs(node)
+        heredocs = program_heredocs_for(node) || collect_heredocs(node)
         mutations = [] #: Array[[Prism::Location, String]]
         stack = [] #: Array[Prism::Node]
         body = node.body
@@ -51,12 +47,6 @@ module Rbymtnts
 
       private
 
-      def record_program(program)
-        defs = Set.new.compare_by_identity #: Set[Prism::DefNode]
-        @heredocs = collect_heredocs(program, defs: defs)
-        @program_defs = defs
-      end
-
       def mutate_block(node, heredocs)
         return nil if implicit_parameters?(node)
 
@@ -78,20 +68,6 @@ module Rbymtnts
         leading = (node.opening_loc.slice == "do" && location.start_offset == node.opening_loc.end_offset) ? " " : ""
         trailing = (node.closing_loc.slice == "end" && location.end_offset == node.closing_loc.start_offset) ? "; " : ""
         "#{leading}nil#{trailing}"
-      end
-
-      def collect_heredocs(root, defs: nil)
-        spans = [] #: Array[[Integer, Integer, Integer]]
-        stack = [root] #: Array[Prism::Node]
-        while (current = stack.pop)
-          defs.add(current) if defs && current.is_a?(Prism::DefNode)
-          locs = heredoc_locations(current)
-          if locs.is_a?(Array)
-            spans << [locs[0].start_offset, locs[1].start_offset, locs[1].end_offset]
-          end
-          stack.concat(current.compact_child_nodes)
-        end
-        spans
       end
 
       def crosses_outer_heredoc?(location, heredocs)
