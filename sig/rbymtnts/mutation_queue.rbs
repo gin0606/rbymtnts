@@ -8,7 +8,6 @@ module Rbymtnts
 
     def initialize: (Array[Mutation] mutations, Hash[String, String] command_by_file, Array[Array[String]] assignments) -> void
     def pop: (Integer worker_index) -> [Integer, Mutation, String]?
-    def clear: () -> void
 
     private
 

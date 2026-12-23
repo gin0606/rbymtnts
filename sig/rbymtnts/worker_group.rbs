@@ -1,0 +1,19 @@
+module Rbymtnts
+  class WorkerGroup
+    @on_abort: ^() -> void
+    @mutex: Thread::Mutex
+    @error: Exception?
+    @interruption: InterruptedError?
+    @aborted: bool
+
+    def initialize: (on_abort: ^() -> void) -> void
+    def run: (Integer worker_count) { (Integer index) -> void } -> void
+    def stopping?: () -> bool
+    def raise_failure: () -> void
+
+    private
+
+    def work: () { () -> void } -> void
+    def abort_workers: () -> void
+  end
+end

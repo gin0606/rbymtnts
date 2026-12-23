@@ -66,6 +66,7 @@ module Rbymtnts
     def collect_git_diff: (?target_paths: GitDiff::target_paths_input?) -> GitDiff::Changes?
     def build_file_digests: (Hash[String, String] sources) -> Hash[String, String]
     def run_baselines: (Array[Array[String]] assignments, Array[Workspace] workspaces) -> BaselineDurations
+    def run_workers: (Array[Workspace] workspaces) { (WorkerGroup group, Workspace workspace, Integer idx) -> void } -> void
     def run_baseline: (String test_command, Workspace workspace, worker_number: Integer, timeout: Float?, ?failure_context: String) -> CommandRunner::Result
     def rerun_baseline: (String test_command, Workspace workspace, BaselineDurations durations, worker_number: Integer, multi_worker: bool) -> void
     def compute_timeout: (Float baseline_duration) -> Float
@@ -103,7 +104,6 @@ module Rbymtnts
       BaselineDurations durations,
       ?_JsonlWriter? jsonl
     ) -> Array[MutationResult]
-    def cleanup_aborted_threads: (Array[Thread] threads, ?queue: MutationQueue?) -> void
     def run_mutation: (
       Mutation mutation,
       String source_bytes,

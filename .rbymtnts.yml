@@ -2,11 +2,3 @@ test_command: bundle exec ruby test/unit_suite.rb
 jobs: 4
 copy_exclude:
   - .gem_rbs_collection
-ignore:
-  # Defensive abort cleanup: worker ensure already cancels siblings on non-StandardError, and main-thread join aborts / thread-drain races are fallback paths.
-  - path: lib/rbymtnts/runner.rb
-    method: Rbymtnts::Runner#cleanup_aborted_threads
-    mutators:
-      - method_body
-      - boolean
-      - string_literal

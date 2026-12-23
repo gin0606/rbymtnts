@@ -34,10 +34,6 @@ module Rbymtnts
       end
     end
 
-    def clear
-      @mutex.synchronize { @pending.each_value(&:clear) }
-    end
-
     private
 
     # The very last mutation is left to a worker that has already run its command:
