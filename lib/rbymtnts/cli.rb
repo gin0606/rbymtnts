@@ -65,7 +65,7 @@ module Rbymtnts
         output_jsonl: parsed.output_jsonl,
         only_ids_file: parsed.only_ids_file,
         stdin: @stdin,
-        paths: parsed.paths.empty? ? nil : parsed.paths, # rbymtnts:disable conditional -- false branch equivalent: Config.resolve_paths treats [] and nil identically
+        paths: parsed.paths,
         list: parsed.list,
         base: parsed.base,
         uncommitted: parsed.uncommitted
@@ -83,12 +83,10 @@ module Rbymtnts
     private
 
     def execute(config)
-      progress = config.list? ? nil : Reporter::Progress.new(@stderr) # rbymtnts:disable conditional -- false branch equivalent: Runner#list never emits progress
-      runner = Runner.new(config: config, root: @root, progress: progress)
       reporter = build_reporter(config.format)
 
       if config.list?
-        list_result = runner.list
+        list_result = Runner.new(config: config, root: @root).list
         emit_unmatched_ids_warning(list_result.unmatched_id_count)
         write_stdout(
           reporter.format_list(
@@ -100,6 +98,7 @@ module Rbymtnts
         return EXIT_OK
       end
 
+      runner = Runner.new(config: config, root: @root, progress: Reporter::Progress.new(@stderr))
       run_result = runner.run { |unmatched_count| emit_unmatched_ids_warning(unmatched_count) }
       write_stdout(reporter.format(run_result))
       emit_timeout_warning(run_result.summary.timeout)

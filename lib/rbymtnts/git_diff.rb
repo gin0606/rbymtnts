@@ -202,9 +202,7 @@ module Rbymtnts
         elsif (hunk = parse_hunk_header(line))
           new_start, new_count = hunk
           new_line = new_start
-          has_new_lines = new_start > 0 &&
-            new_count > 0 # rbymtnts:disable comparison -- new_count >= 0 still yields 0 when new_count == 0
-          new_remaining = has_new_lines ? new_count : 0
+          new_remaining = new_count if new_start > 0
           run_start = nil
         end
       end

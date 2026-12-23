@@ -253,7 +253,7 @@ module Rbymtnts
       loop do
         if File.exist?(current)
           resolved_base = File.realpath(current)
-          return trailing.empty? ? resolved_base : File.join(resolved_base, *trailing.reverse) # rbymtnts:disable conditional -- false branch equivalent: File.join(base, *[]) equals base
+          return File.join(resolved_base, *trailing.reverse)
         end
 
         parent = File.dirname(current)
