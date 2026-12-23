@@ -5198,6 +5198,8 @@ class TestMutators < Minitest::Test
         included do
           validates :concern_note, presence: true
           validate { errors.add(:concern_flag, "set") if concern_flag }
+        rescue NameError
+          validates :concern_in_rescue, presence: true
         end
       end
 
@@ -5240,7 +5242,8 @@ class TestMutators < Minitest::Test
       [44, "validates :legacy, presence: true"],
       [51, "validates :concern_note, presence: true"],
       [52, "validate { errors.add(:concern_flag, \"set\") if concern_flag }"],
-      [58, "validates_presence_of :braced"]
+      [54, "validates :concern_in_rescue, presence: true"],
+      [60, "validates_presence_of :braced"]
     ]
     assert_equal expected, mutations.map { |m| [m.start_line, m.original] }
     # Each declaration is removed whole, once, so options such as if:/on: are never removed on their own.
@@ -12629,6 +12632,8 @@ class TestMutators < Minitest::Test
             (relation.where).not(a: 1),
             relation.where.or(relation),
             relation.having.not(a: 1),
+            relation.having
+              .not(a: 1),
             relation.where.not,
             relation.where(a: 1).not(b: 2),
             relation.unscoped(true),
