@@ -6,6 +6,7 @@ module Rbymtnts
   module Mutators
     module NilBody
       include HeredocGuard
+      include NodeUnwrapping
 
       TRAILING_SEPARATOR = /(?:\r?\n[ \t]*|[ \t]*;[ \t]*|[ \t]+)\z/
 
@@ -38,10 +39,9 @@ module Rbymtnts
       def push_exit_nil_target(exit_node, stack)
         arguments = exit_node.arguments
         return true if arguments.nil?
-        return false unless arguments.arguments.size == 1
 
-        arg = arguments.arguments.first # rbymtnts:disable method_call -- size == 1 makes first and last identical
-        return false if arg.nil? || arg.is_a?(Prism::SplatNode) # rbymtnts:disable conditional, logical, logical_side_removal -- SplatNode is already rejected by nil_only_body?
+        arg = sole_element(arguments.arguments)
+        return false unless arg
 
         stack << arg
         true

@@ -9,6 +9,8 @@ module Rbymtnts
     # A lexical position while walking the tree. The subclasses are its possible states, and each
     # overrides only the lookups it can answer statically. The defaults answer nil (unknown).
     class Scope
+      include Mutators::NodeUnwrapping
+
       attr_reader :method_scope
 
       def self.root
@@ -32,8 +34,7 @@ module Rbymtnts
       end
 
       def enter_singleton(expression)
-        target = unwrap_parens(expression)
-        resolved = target ? resolve_singleton_namespace(target) : nil # rbymtnts:disable conditional -- Steep type narrowing (resolve_singleton_namespace returns nil for nil)
+        resolved = resolve_singleton_namespace(unwrap_parentheses(expression))
         resolved ? Singleton.new(resolved, @method_scope) : Unresolvable.new(@method_scope)
       end
 
@@ -77,8 +78,7 @@ module Rbymtnts
         receiver = def_node.receiver
         return own_method_scope(method_name) if receiver.nil?
 
-        target = unwrap_parens(receiver)
-        resolved = target ? resolve_singleton_namespace(target) : nil # rbymtnts:disable conditional -- Steep type narrowing (resolve_singleton_namespace returns nil for nil)
+        resolved = resolve_singleton_namespace(unwrap_parentheses(receiver))
         resolved ? format_scope(resolved, ".", method_name) : nil
       end
 
@@ -124,21 +124,6 @@ module Rbymtnts
         else
           [:dynamic, []]
         end
-      end
-
-      def unwrap_parens(node)
-        current = node #: Prism::Node?
-        while current.is_a?(Prism::ParenthesesNode)
-          body = current.body
-          if body.is_a?(Prism::StatementsNode)
-            return nil unless body.body.size == 1
-
-            current = body.body.first # rbymtnts:disable method_call -- size == 1 makes first and last identical
-          else
-            current = body
-          end
-        end
-        current
       end
     end
 

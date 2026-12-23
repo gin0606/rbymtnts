@@ -3,6 +3,8 @@ module Rbymtnts
     extend Mutators::RailsContext
 
     class Scope
+      include Mutators::NodeUnwrapping
+
       @method_scope: String?
 
       attr_reader method_scope: String?
@@ -31,7 +33,6 @@ module Rbymtnts
       def format_scope: (Array[String] namespace, String separator, String method_name) -> String
       def resolve_constant_target: (Prism::Node node) -> Array[String]?
       def extract_constant_segments: (Prism::Node node) -> [Symbol, Array[String]]
-      def unwrap_parens: (Prism::Node node) -> Prism::Node?
     end
 
     class Unresolvable < Scope

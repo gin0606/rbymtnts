@@ -62,6 +62,8 @@ module Rbymtnts
     def self.build: (Array[String] names, ?rails_controller_superclasses: Array[String]) -> Array[_Mutator]
 
     module BinaryOperator
+      include NodeUnwrapping
+
       private
 
       def mutate_binary_call: (
@@ -86,6 +88,15 @@ module Rbymtnts
       def shadowable_call?: (Prism::CallNode node) -> bool
     end
 
+    module NodeUnwrapping
+      private
+
+      def unwrap_parentheses: (Prism::Node node) -> Prism::Node
+                            | (nil node) -> nil
+                            | (Prism::Node? node) -> Prism::Node?
+      def sole_element: (Array[Prism::Node] nodes) -> Prism::Node?
+    end
+
     module HeredocGuard
       # Byte offsets of the start of the opening, and the start and end of the closing.
       type heredoc_span = [Integer, Integer, Integer]
@@ -97,8 +108,8 @@ module Rbymtnts
       def heredoc_spans: (Array[Prism::Node] nodes) -> Array[heredoc_span]
       def deletes_heredoc_closing?: (Prism::Location location, Array[heredoc_span] heredocs) -> bool
       def contains_heredoc?: (Prism::Node root) -> bool
-      def heredoc_node?: (Prism::Node node) -> bool
-      def heredoc_locations: (Prism::Node node) -> [Prism::Location, Prism::Location]?
+      def heredoc_node?: (Prism::Node? node) -> bool
+      def heredoc_locations: (Prism::Node? node) -> [Prism::Location, Prism::Location]?
     end
 
     module ProgramHeredocs
@@ -304,6 +315,7 @@ module Rbymtnts
 
     module ClassDeclaration
       include HeredocGuard
+      include NodeUnwrapping
       include RailsContext
 
       private
@@ -312,7 +324,6 @@ module Rbymtnts
       def declaration_statements: (Prism::Node node) -> Array[Prism::Node]
       def declaration_call?: (Prism::CallNode node, Array[Symbol] names) -> bool
       def mutate_declaration_removals: (Prism::Node node, Array[Symbol] names) -> Array[[Prism::Location, String]]
-      def unwrap_parentheses: (Prism::Node? node) -> Prism::Node?
     end
 
     class Boolean
@@ -324,6 +335,7 @@ module Rbymtnts
 
     class Conditional
       include HeredocGuard
+      include NodeUnwrapping
 
       NAME: String
       PRECEDING_ADJACENT_BYTE: Regexp
@@ -375,6 +387,7 @@ module Rbymtnts
 
     module NilBody
       include HeredocGuard
+      include NodeUnwrapping
 
       TRAILING_SEPARATOR: Regexp
 
@@ -1334,6 +1347,7 @@ module Rbymtnts
 
     class RailsArOrder
       include HeredocGuard
+      include NodeUnwrapping
 
       type sql_token = Symbol | SqlWordToken
       type sql_span = [Prism::StringNode, Integer, Integer]
@@ -1367,7 +1381,6 @@ module Rbymtnts
 
       private
 
-      def unwrap_parens: (Prism::Node node) -> Prism::Node
       def mutate_order_argument: (Prism::Node argument) -> Array[[Prism::Location, String]]
       def mutate_arel_sql_call: (Prism::CallNode call) -> Array[[Prism::Location, String]]
       def mutate_hash_elements: (Prism::KeywordHashNode | Prism::HashNode hash_node) -> Array[[Prism::Location, String]]
@@ -1475,6 +1488,7 @@ module Rbymtnts
 
     class RailsArQuery
       include ChainRemoval
+      include NodeUnwrapping
 
       NAME: String
 
@@ -1501,6 +1515,7 @@ module Rbymtnts
 
     class MethodChainRemoval
       include ChainRemoval
+      include NodeUnwrapping
 
       NAME: String
       TARGET_NAMES: Array[Symbol]
@@ -1511,7 +1526,6 @@ module Rbymtnts
       private
 
       def target_call?: (Prism::CallNode call) -> bool
-      def heredoc_receiver?: (Prism::Node? node) -> bool
     end
 
     module RailsOptionMutation : Object, ClassDeclaration
@@ -1640,6 +1654,7 @@ module Rbymtnts
     end
 
     class RailsHttpStatus
+      include NodeUnwrapping
       include RailsContext
 
       NAME: String
@@ -1675,7 +1690,6 @@ module Rbymtnts
       def mutate_head_pair_arguments: (Prism::Node? first, Prism::Node? second) -> Array[[Prism::Location, String]]
       def mutate_status_hash: (Prism::Node? node) -> Array[[Prism::Location, String]]
       def mutate_status_symbol: (Prism::SymbolNode symbol_node) -> Array[[Prism::Location, String]]
-      def unwrap_parentheses: (Prism::Node? node) -> Prism::Node?
     end
   end
 

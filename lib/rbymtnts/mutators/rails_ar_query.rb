@@ -6,6 +6,7 @@ module Rbymtnts
   module Mutators
     class RailsArQuery
       include ChainRemoval
+      include NodeUnwrapping
 
       NAME = "rails_ar_query"
 
@@ -58,13 +59,8 @@ module Rbymtnts
       def single_positional_argument?(arguments)
         return false if arguments.nil?
 
-        items = arguments.arguments
-        return false unless items.size == 1
-
-        first = items.first # rbymtnts:disable method_call -- size == 1 makes first and last identical
-        return false if first.nil? # rbymtnts:disable conditional, boolean -- Steep type narrowing (size == 1 guarantees non-nil element)
-
-        positional_argument?(first)
+        argument = sole_element(arguments.arguments)
+        !argument.nil? && positional_argument?(argument)
       end
 
       def positional_argument?(node)

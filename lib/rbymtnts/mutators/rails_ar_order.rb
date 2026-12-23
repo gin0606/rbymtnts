@@ -6,6 +6,7 @@ module Rbymtnts
   module Mutators
     class RailsArOrder
       include HeredocGuard
+      include NodeUnwrapping
 
       NAME = "rails_ar_order"
       TARGET_NAMES = %i[order reorder].freeze
@@ -56,22 +57,12 @@ module Rbymtnts
 
         mutations = [] #: Array[[Prism::Location, String]]
         arguments.each do |argument|
-          mutations.concat(mutate_order_argument(unwrap_parens(argument)))
+          mutations.concat(mutate_order_argument(unwrap_parentheses(argument)))
         end
         mutations
       end
 
       private
-
-      def unwrap_parens(node)
-        while node.is_a?(Prism::ParenthesesNode)
-          body = node.body
-          return node unless body.is_a?(Prism::StatementsNode) && body.body.size == 1
-
-          node = body.body.first # rbymtnts:disable method_call -- size == 1 makes first and last identical
-        end
-        node
-      end
 
       def mutate_order_argument(argument)
         case argument
@@ -93,7 +84,7 @@ module Rbymtnts
         args = call.arguments&.arguments
         return [] if args.nil? || args.empty?
 
-        first = unwrap_parens(args.fetch(0))
+        first = unwrap_parentheses(args.fetch(0))
         case first
         when Prism::StringNode, Prism::InterpolatedStringNode
           mutate_sql_string(first)
@@ -107,7 +98,7 @@ module Rbymtnts
         hash_node.elements.each do |element|
           next unless element.is_a?(Prism::AssocNode)
 
-          mutations.concat(mutate_hash_value(unwrap_parens(element.value)))
+          mutations.concat(mutate_hash_value(unwrap_parentheses(element.value)))
         end
         mutations
       end

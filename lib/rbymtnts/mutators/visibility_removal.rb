@@ -46,7 +46,7 @@ module Rbymtnts
           return MODIFIER_NAMES.include?(call.name) ? [[call.location, ""]] : []
         end
 
-        sole = arguments.first if arguments.size == 1 # rbymtnts:disable method_call -- size == 1 makes first and last identical
+        sole = sole_element(arguments)
         case (target = unwrap_parentheses(sole))
         when Prism::DefNode
           [modifier_removal(call, sole || target)]
