@@ -3370,6 +3370,18 @@ class TestMutators < Minitest::Test
       outer_mutations.first.apply(outer_heredoc_source)
   end
 
+  def test_statement_removal_skips_calls_whose_interpolated_heredoc_body_would_be_left_behind
+    generator = Rbymtnts::Generator.for_mutators(["statement_removal"])
+
+    # Without the call, the interpolation line reads as a comment and the terminator as a constant,
+    # so the result still parses and only the heredoc check rejects it.
+    ["log.push(<<~TXT)", "log.push(<<~`TXT`)", "log.push <<~TXT"].each do |call|
+      source = "def f(log, x)\n  #{call}\n    \#{x}\n  TXT\n  log.flush\n  x\nend\n"
+      assert Prism.parse_success?(source.sub(call, ""), version: Rbymtnts::Generator::PRISM_VERSION)
+      assert_equal ["log.flush"], generator.generate("lib/interpolated_heredoc.rb", source).map(&:original), call
+    end
+  end
+
   def test_statement_removal_visits_nested_expressions_in_control_positions_and_skips_modifier_loops_directly
     source = <<~RUBY
       class ControlPositions
