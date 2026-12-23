@@ -9208,6 +9208,8 @@ class TestMutators < Minitest::Test
       class User < ApplicationRecord
         include ActiveModel::Model
         include ActiveModel::Validations::Callbacks
+        include ActiveModel::Attributes
+        include ActiveModel::Attributes::Normalization
         before_save :n1
         scope :n2, -> { all }
       end
@@ -9215,17 +9217,25 @@ class TestMutators < Minitest::Test
       class PostsController < ApplicationController
         include ActiveModel::Model
         include ActiveModel::Validations::Callbacks
+        include ActiveModel::Attributes
+        include ActiveModel::Attributes::Normalization
         before_action :n3
         layout :n4
         validates :n5
         before_validation :n6
+        attribute :n9
+        normalizes :n10
       end
 
       class SignupForm
         include ActiveModel::Model
         include ActiveModel::Validations::Callbacks
+        include ActiveModel::Attributes
+        include ActiveModel::Attributes::Normalization
         validates :n7
         before_validation :n8
+        attribute :n11
+        normalizes :n12
         before_save :v1
         scope :v2, -> { all }
       end
@@ -10747,6 +10757,42 @@ class TestMutators < Minitest::Test
       assert_equal "", mutation.replacement
       assert_nil mutation.method_scope
       assert Prism.parse(mutation.apply(source), version: Rbymtnts::Generator::PRISM_VERSION).success?
+    end
+  end
+
+  # Which declaration each ActiveModel module defines was checked against activemodel 8.1.
+  def test_rails_normalizes_removal_and_symbol_literal_recognize_attributes_and_normalizes_by_the_included_active_model_modules
+    normalization = "normalizes :email, (:phone), %i[fax], with: :strip.to_proc"
+    removal = Rbymtnts::Generator.for_mutators(["rails_normalizes_removal"])
+    symbols = Rbymtnts::Generator.for_mutators(["symbol_literal"])
+
+    {
+      "ActiveModel::Attributes" => %w[attribute],
+      "::ActiveModel::Attributes" => %w[attribute],
+      "ActiveModel::Attributes::Normalization" => %w[normalizes],
+      "::ActiveModel::Attributes::Normalization" => %w[normalizes],
+      "ActiveModel::Attributes, ActiveModel::Attributes::Normalization" => %w[attribute normalizes],
+      "ActiveModel::Model" => [],
+      "ActiveModel::Validations::Callbacks" => [],
+      "Attributes::Normalization" => [],
+      "Lib::ActiveModel::Attributes" => [],
+      "Comparable" => []
+    }.each do |modules, provided|
+      source = <<~RUBY
+        class SignupForm < BaseForm
+          include #{modules}
+          attribute :age, :integer, default: :unknown
+          #{normalization}
+          normalizes :without_with
+        end
+      RUBY
+
+      removed = removal.generate("app/forms/signup_form.rb", source).map { |m| [m.original, m.replacement] }
+      assert_equal provided.include?("normalizes") ? [[normalization, ""]] : [], removed, modules
+
+      names = {"attribute" => %w[:age], "normalizes" => %w[:email :phone fax :without_with]}
+      expected = %w[:age :integer :unknown :email :phone fax :strip :without_with] - names.values_at(*provided).flatten
+      assert_equal expected, symbols.generate("app/forms/signup_form.rb", source).map(&:original), modules
     end
   end
 

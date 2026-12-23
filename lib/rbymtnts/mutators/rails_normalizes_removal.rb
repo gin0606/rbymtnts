@@ -15,13 +15,17 @@ module Rbymtnts
       end
 
       def mutate(node)
-        mutate_rails_declarations(model_declaration_statements(node)) { |call| normalizes_call?(call) }
+        statements = rails_declaration_statements(node) do |klass|
+          rails_model_class?(klass) || active_model_normalization?(klass)
+        end
+        mutate_rails_declarations(statements) { |call| normalizes_call?(call) }
       end
 
       private
 
-      # ActiveRecord::Normalization#normalizes(*names, with:, apply_to_nil: false) requires `with:`
-      # and registers nothing without attribute names, so calls without both are other DSLs or no-ops.
+      # `normalizes(*names, with:, apply_to_nil: false)` of Active Record and ActiveModel requires
+      # `with:` and registers nothing without attribute names, so calls without both are other DSLs
+      # or no-ops.
       def normalizes_call?(call)
         return false unless call.receiver.nil? && call.name == :normalizes
 

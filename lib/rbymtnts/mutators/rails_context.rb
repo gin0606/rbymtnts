@@ -4,10 +4,10 @@ require "prism"
 
 module Rbymtnts
   module Mutators
-    # Recognizes Rails models, controllers, classes that include ActiveModel's validations or
-    # callbacks, and ActiveSupport::Concern modules from a single class or module node and its file
-    # path, without reading other files or following constant aliases. Nested classes and modules are
-    # judged on their own.
+    # Recognizes Rails models, controllers, classes that include ActiveModel's validations,
+    # callbacks, attributes or normalization, and ActiveSupport::Concern modules from a single class
+    # or module node and its file path, without reading other files or following constant aliases.
+    # Nested classes and modules are judged on their own.
     module RailsContext
       include BodyStatements
 
@@ -22,6 +22,9 @@ module Rbymtnts
       ACTIVE_MODEL_CALLBACK_MODULES = [
         %i[ActiveModel Validations Callbacks], %i[ActiveModel Attributes Normalization]
       ].freeze
+      # Those that give it `attribute` and `normalizes`. Neither module includes the other.
+      ACTIVE_MODEL_ATTRIBUTE_MODULES = [%i[ActiveModel Attributes]].freeze
+      ACTIVE_MODEL_NORMALIZATION_MODULES = [%i[ActiveModel Attributes Normalization]].freeze
       CONTROLLER_PATH_PREFIX = "app/controllers/"
       CONCERN_MODULE = %i[ActiveSupport Concern].freeze
 
@@ -110,6 +113,14 @@ module Rbymtnts
 
       def active_model_callbacks?(node)
         includes_module?(node, ACTIVE_MODEL_CALLBACK_MODULES)
+      end
+
+      def active_model_attributes?(node)
+        includes_module?(node, ACTIVE_MODEL_ATTRIBUTE_MODULES)
+      end
+
+      def active_model_normalization?(node)
+        includes_module?(node, ACTIVE_MODEL_NORMALIZATION_MODULES)
       end
 
       # Whether a class includes one of the modules by a receiverless `include` directly in its body.

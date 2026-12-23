@@ -275,6 +275,8 @@ module Rbymtnts
       CONTROLLER_SUPERCLASSES: Array[Array[Symbol]]
       ACTIVE_MODEL_VALIDATION_MODULES: Array[Array[Symbol]]
       ACTIVE_MODEL_CALLBACK_MODULES: Array[Array[Symbol]]
+      ACTIVE_MODEL_ATTRIBUTE_MODULES: Array[Array[Symbol]]
+      ACTIVE_MODEL_NORMALIZATION_MODULES: Array[Array[Symbol]]
       CONTROLLER_PATH_PREFIX: String
       CONCERN_MODULE: Array[Symbol]
       type concern_block = [Prism::BlockNode, :included | :class_methods]
@@ -300,6 +302,8 @@ module Rbymtnts
       def rails_model_class?: (Prism::Node node) -> bool
       def active_model_validations?: (Prism::Node node) -> bool
       def active_model_callbacks?: (Prism::Node node) -> bool
+      def active_model_attributes?: (Prism::Node node) -> bool
+      def active_model_normalization?: (Prism::Node node) -> bool
       def includes_module?: (Prism::Node node, Array[Array[Symbol]] modules) -> bool
       def rails_controller_class?: (Prism::Node node) -> bool
       def rails_concern?: (Prism::Node node) -> bool

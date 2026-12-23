@@ -59,7 +59,7 @@ module Rbymtnts
 
       # Receiverless declarations written directly in the body of a Rails model (or a concern's
       # `included` block) that name an attribute, association or method. A class that includes
-      # ActiveModel's validations or callbacks has only those declarations.
+      # ActiveModel modules has only the declarations those modules provide.
       MODEL_FIRST_NAME_CALLS = %i[
         scope belongs_to has_one has_many has_and_belongs_to_many has_one_attached has_many_attached
         has_rich_text attribute enum serialize store composed_of delegated_type
@@ -168,6 +168,8 @@ module Rbymtnts
         end
         alls += RailsValidationRemoval::ACTIVE_MODEL_VALIDATION_NAMES if active_model_validations?(node)
         alls += RailsCallbackRemoval::ACTIVE_MODEL_CALLBACK_NAMES if active_model_callbacks?(node)
+        firsts += %i[attribute] if active_model_attributes?(node)
+        alls += %i[normalizes] if active_model_normalization?(node)
 
         rails_declaration_statements(node) { true }.flat_map do |statement|
           next [] unless statement.is_a?(Prism::CallNode) && statement.receiver.nil?
