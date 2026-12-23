@@ -583,13 +583,7 @@ class TestMethodScopeResolver < Minitest::Test
     assert_equal "Foo漢字#テスト", mutations.first.method_scope
 
     caller_ns = [+"Foo"]
-    scope = Rbymtnts::MethodScopeResolver::Scope.new(
-      namespace: caller_ns,
-      singleton: false,
-      resolvable: true,
-      in_def: false,
-      method_scope: nil
-    )
+    scope = Rbymtnts::MethodScopeResolver::Namespace.new(caller_ns, nil)
     refute caller_ns.frozen?
     assert scope.namespace.frozen?
     assert scope.namespace.first.frozen?
