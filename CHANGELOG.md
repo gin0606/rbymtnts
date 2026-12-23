@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `rails_validation_removal`, `rails_validation_option`, `rails_callback_removal`, and `rails_callback_option` now also target classes that include ActiveModel modules, such as form objects with `include ActiveModel::Model`. Only the validations and callbacks provided by the included modules are mutated. `symbol_literal` no longer mutates the attribute and method names in those declarations.
+
 ### Changed
 
 - **Breaking (exit code and score):** Mutant `timeout` results are now counted as detected while remaining distinct from `killed` in per-mutation results, counts, `text` diffs, and `json` output:

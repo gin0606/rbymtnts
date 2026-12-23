@@ -5240,6 +5240,117 @@ class TestMutators < Minitest::Test
     assert_equal ["   # trailing"], mutations.find { |m| m.start_line == 34 }.after_lines
   end
 
+  ACTIVE_MODEL_VALIDATION_NAMES = %w[
+    validates validates! validate validates_with validates_each validates_absence_of validates_acceptance_of
+    validates_comparison_of validates_confirmation_of validates_exclusion_of validates_format_of
+    validates_inclusion_of validates_length_of validates_size_of validates_numericality_of validates_presence_of
+  ].freeze
+
+  # Which declarations each ActiveModel module defines was checked against activemodel 8.1.
+  def test_rails_validation_and_callback_mutators_target_only_the_declarations_of_the_included_active_model_modules
+    validations = ACTIVE_MODEL_VALIDATION_NAMES
+    callbacks = %w[before_validation after_validation]
+    active_record_only = %w[validates_associated validates_uniqueness_of before_save after_commit after_initialize]
+    declarations = (validations + callbacks + active_record_only).map { |name| "#{name} :name, if: :flag?" }
+    generators = %w[rails_validation_removal rails_validation_option rails_callback_removal rails_callback_option symbol_literal]
+      .to_h { |name| [name, Rbymtnts::Generator.for_mutators([name])] }
+
+    {
+      "ActiveModel::Validations" => validations,
+      "ActiveModel::API" => validations,
+      "ActiveModel::Model" => validations,
+      "::ActiveModel::Model" => validations,
+      "ActiveModel::Validations::Callbacks" => callbacks,
+      "ActiveModel::Attributes::Normalization" => callbacks,
+      "ActiveModel::Attributes, ActiveModel::Model, ::ActiveModel::Validations::Callbacks" => validations + callbacks,
+      "ActiveModel::Attributes" => [],
+      "ActiveModel::Callbacks" => [],
+      "Validations" => [],
+      "Lib::ActiveModel::Model" => []
+    }.each do |modules, targets|
+      source = "class SignupForm < BaseForm\n  include #{modules}\n#{declarations.map { |line| "  #{line}\n" }.join}end\n"
+      generate = ->(name) { generators.fetch(name).generate("app/forms/signup_form.rb", source) }
+      declared = ->(names) { declarations.select { |line| names.include?(line.split.first) } }
+
+      assert_equal declared.call(targets & validations), generate.call("rails_validation_removal").map(&:original), modules
+      assert_equal declared.call(targets & callbacks), generate.call("rails_callback_removal").map(&:original), modules
+      {"rails_validation_option" => validations, "rails_callback_option" => callbacks}.each do |name, names|
+        changed = generate.call(name).map { |m| [m.start_line, m.original, m.replacement] }
+        expected = declarations.each_index.select { |index| (targets & names).include?(declarations[index].split.first) }
+        assert_equal expected.map { |index| [index + 3, ", if: :flag?", ""] }, changed, "#{name} #{modules}"
+      end
+      # The attribute is a name only in the declarations the class has
+      named = generate.call("symbol_literal").select { |m| m.original == ":name" }.map(&:start_line)
+      assert_equal declarations.each_index.reject { |index| targets.include?(declarations[index].split.first) }.map { |index| index + 3 },
+        named, modules
+    end
+  end
+
+  def test_rails_validation_and_callback_removal_find_active_model_only_in_direct_receiverless_includes_of_the_same_class
+    source = <<~RUBY
+      class SignupForm
+        include ActiveModel::Model
+        include ActiveModel::Validations::Callbacks
+        validates :form_control, presence: true
+        before_validation :form_control
+        scope :active, -> { all }
+
+        class Row
+          validates :nested, presence: true
+          before_validation :nested
+        end
+      end
+
+      class Extended
+        extend ActiveModel::Model
+        prepend ActiveModel::Validations::Callbacks
+        validates :extended, presence: true
+        before_validation :extended
+      end
+
+      class Indirect
+        Other.include ActiveModel::Model
+        include ActiveModel::Model if ENV["FORM"]
+        include
+        def self.setup = include(ActiveModel::Validations::Callbacks)
+        validates :indirect, presence: true
+        before_validation :indirect
+      end
+
+      module Validatable
+        include ActiveModel::Model
+        include ActiveModel::Validations::Callbacks
+        validates :plain_module, presence: true
+        before_validation :plain_module
+      end
+
+      class User < ApplicationRecord
+        include ActiveModel::Model
+        include ActiveModel::Validations::Callbacks
+        validates_uniqueness_of :model_control
+        before_save :model_control
+      end
+
+      class PostsController < ApplicationController
+        include ActiveModel::Validations::Callbacks
+        before_action :controller_control
+        before_validation :controller_control
+        before_save :controller_model_callback
+      end
+    RUBY
+
+    mutations = Rbymtnts::Generator.for_mutators(%w[rails_validation_removal rails_callback_removal rails_scope_removal])
+      .generate("app/forms/signup_form.rb", source)
+    assert_equal(
+      [
+        "validates :form_control, presence: true", "before_validation :form_control",
+        "validates_uniqueness_of :model_control", "before_save :model_control",
+        "before_action :controller_control", "before_validation :controller_control"
+      ],
+      mutations.map(&:original)
+    )
+  end
+
   def test_rails_validation_removal_skips_non_standard_names_nested_dsl_and_non_rails_classes
     source = <<~RUBY
       class User < ApplicationRecord
@@ -5281,8 +5392,8 @@ class TestMutators < Minitest::Test
       end
 
       class SignupForm
-        include ActiveModel::Model
-        validates :plain_active_model, presence: true
+        include ActiveModel::Attributes
+        validates :active_model_without_validations, presence: true
       end
 
       class Widget < BaseRecord
@@ -5754,8 +5865,8 @@ class TestMutators < Minitest::Test
       end
 
       class SignupForm
-        include ActiveModel::Validations::Callbacks
-        before_validation :active_model_form
+        include ActiveModel::Model
+        before_validation :active_model_without_callbacks
       end
 
       class Admin < User
@@ -9060,6 +9171,37 @@ class TestMutators < Minitest::Test
       end
     RUBY
     assert_equal %w[:v1 :v2 :v3 :v4 :v5 :v6 :v7 :v8 :v9 :v10 :v11], generator.generate("app/a.rb", source).map(&:original)
+  end
+
+  def test_symbol_literal_adds_active_model_declarations_to_those_of_models_and_controllers_only
+    source = <<~RUBY
+      class User < ApplicationRecord
+        include ActiveModel::Model
+        include ActiveModel::Validations::Callbacks
+        before_save :n1
+        scope :n2, -> { all }
+      end
+
+      class PostsController < ApplicationController
+        include ActiveModel::Model
+        include ActiveModel::Validations::Callbacks
+        before_action :n3
+        layout :n4
+        validates :n5
+        before_validation :n6
+      end
+
+      class SignupForm
+        include ActiveModel::Model
+        include ActiveModel::Validations::Callbacks
+        validates :n7
+        before_validation :n8
+        before_save :v1
+        scope :v2, -> { all }
+      end
+    RUBY
+    generator = Rbymtnts::Generator.for_mutators(["symbol_literal"])
+    assert_equal %w[:v1 :v2], generator.generate("app/a.rb", source).map(&:original)
   end
 
   def test_symbol_literal_protects_controller_declaration_names_in_custom_base_controllers
@@ -12919,8 +13061,8 @@ class TestMutators < Minitest::Test
       end
 
       class SignupForm
-        include ActiveModel::Model
-        validates :in_active_model, presence: true, if: :a?
+        include ActiveModel::Attributes
+        validates :active_model_without_validations, presence: true, if: :a?
       end
 
       class SubAccount < Account
@@ -13365,7 +13507,7 @@ class TestMutators < Minitest::Test
       end
 
       class SignupForm
-        include ActiveModel::Validations::Callbacks
+        include ActiveModel::Model
         before_validation :clean_fields, on: :create, if: :submitted?
       end
 

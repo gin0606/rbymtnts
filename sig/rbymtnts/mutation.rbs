@@ -242,6 +242,8 @@ module Rbymtnts
 
       MODEL_SUPERCLASSES: Array[Array[Symbol]]
       CONTROLLER_SUPERCLASSES: Array[Array[Symbol]]
+      ACTIVE_MODEL_VALIDATION_MODULES: Array[Array[Symbol]]
+      ACTIVE_MODEL_CALLBACK_MODULES: Array[Array[Symbol]]
       CONTROLLER_PATH_PREFIX: String
       CONCERN_MODULE: Array[Symbol]
       CONCERN_BLOCK_NAMES: Array[Symbol]
@@ -264,11 +266,13 @@ module Rbymtnts
       def configured_controller_superclasses: () -> Array[Array[Symbol]]
       def rails_controller_file?: () -> bool
       def rails_model_class?: (Prism::Node node) -> bool
+      def active_model_validations?: (Prism::Node node) -> bool
+      def active_model_callbacks?: (Prism::Node node) -> bool
+      def includes_module?: (Prism::Node node, Array[Array[Symbol]] modules) -> bool
       def rails_controller_class?: (Prism::Node node) -> bool
       def rails_concern?: (Prism::Node node) -> bool
       def rails_controller_concern?: (Prism::Node node) -> bool
       def model_declaration_statements: (Prism::Node node) -> Array[Prism::Node]
-      def controller_declaration_statements: (Prism::Node node) -> Array[Prism::Node]
       def rails_declaration_statements: (Prism::Node node) { (Prism::ClassNode klass) -> bool } -> Array[Prism::Node]
       def concern_block_calls: (Prism::Node node) -> Array[Prism::CallNode]
       def block_statements: (Prism::CallNode call) -> Array[Prism::Node]
@@ -772,10 +776,12 @@ module Rbymtnts
       include RailsDeclarationRemoval
 
       TARGET_NAMES: Array[Symbol]
+      ACTIVE_MODEL_VALIDATION_NAMES: Array[Symbol]
 
       private
 
-      def validation_call?: (Prism::CallNode call) -> bool
+      def validation_declaration_target: (Prism::Node node) -> [Array[Prism::Node], Array[Symbol]]
+      def validation_call?: (Prism::CallNode call, Array[Symbol] names) -> bool
     end
 
     class RailsValidationRemoval
@@ -793,6 +799,7 @@ module Rbymtnts
       SKIP_ACTION_NAMES: Array[Symbol]
       CONTROLLER_NAMES: Array[Symbol]
       MODEL_NAMES: Array[Symbol]
+      ACTIVE_MODEL_CALLBACK_NAMES: Array[Symbol]
       CONCERN_NAMES: Array[Symbol]
 
       private

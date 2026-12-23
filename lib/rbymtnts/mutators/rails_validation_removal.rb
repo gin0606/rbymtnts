@@ -15,14 +15,28 @@ module Rbymtnts
         validates_exclusion_of validates_format_of validates_inclusion_of validates_length_of
         validates_size_of validates_numericality_of validates_presence_of validates_uniqueness_of
       ].freeze
+      # Those that ActiveModel::Validations defines; the others need Active Record.
+      ACTIVE_MODEL_VALIDATION_NAMES = (TARGET_NAMES - %i[validates_associated validates_uniqueness_of]).freeze
 
       private
 
+      # Returns the statements that may declare validations and the names that do so there.
+      def validation_declaration_target(node)
+        names = if !node.is_a?(Prism::ClassNode) || rails_model_class?(node)
+          TARGET_NAMES
+        elsif active_model_validations?(node)
+          ACTIVE_MODEL_VALIDATION_NAMES
+        else
+          [] #: Array[Symbol]
+        end
+        [rails_declaration_statements(node) { true }, names]
+      end
+
       # Rails rejects these calls without an attribute or validator, and `validate` without a
       # method or a block registers nothing, so other shapes are same-name DSLs or no-ops.
-      def validation_call?(call)
+      def validation_call?(call, names)
         return false unless call.receiver.nil?
-        return false unless TARGET_NAMES.include?(call.name)
+        return false unless names.include?(call.name)
         return true if call.name == :validate && !call.block.nil?
 
         non_option_arguments?(call)
@@ -39,7 +53,8 @@ module Rbymtnts
       end
 
       def mutate(node)
-        mutate_rails_declarations(model_declaration_statements(node)) { |call| validation_call?(call) }
+        statements, names = validation_declaration_target(node)
+        mutate_rails_declarations(statements) { |call| validation_call?(call, names) }
       end
     end
   end

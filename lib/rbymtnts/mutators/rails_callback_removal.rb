@@ -22,19 +22,27 @@ module Rbymtnts
         after_commit after_rollback after_create_commit after_update_commit after_destroy_commit after_save_commit
         after_initialize after_find after_touch
       ].freeze
+      # The callbacks of ActiveModel::Validations::Callbacks in Rails 8.1.
+      ACTIVE_MODEL_CALLBACK_NAMES = %i[before_validation after_validation].freeze
       CONCERN_NAMES = (CONTROLLER_NAMES + MODEL_NAMES).freeze
 
       private
 
-      # A concern's included blocks declare on the classes that include it, which are not looked
-      # up, so they may hold the callbacks of either models or controllers.
+      # Returns the statements that may declare callbacks and the names that do so there. A concern's
+      # included blocks declare on the classes that include it, which are not looked up, so they may
+      # hold the callbacks of either models or controllers.
       def callback_declaration_target(node)
-        if rails_model_class?(node)
-          [model_declaration_statements(node), MODEL_NAMES]
+        names = if !node.is_a?(Prism::ClassNode)
+          CONCERN_NAMES
+        elsif rails_model_class?(node)
+          MODEL_NAMES
+        elsif rails_controller_class?(node)
+          CONTROLLER_NAMES
         else
-          names = rails_controller_class?(node) ? CONTROLLER_NAMES : CONCERN_NAMES
-          [controller_declaration_statements(node), names]
+          [] #: Array[Symbol]
         end
+        names += ACTIVE_MODEL_CALLBACK_NAMES if active_model_callbacks?(node)
+        [rails_declaration_statements(node) { true }, names]
       end
 
       # Rails registers nothing without a method name, object or block, and the skip_*_action

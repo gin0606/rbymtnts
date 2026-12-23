@@ -21,9 +21,10 @@ module Rbymtnts
 
       def mutate(node)
         record_lexical_scope(node)
+        statements, names = validation_declaration_target(node)
         mutations = [] #: Array[[Prism::Location, String]]
-        model_declaration_statements(node).each do |stmt|
-          next unless stmt.is_a?(Prism::CallNode) && validation_call?(stmt)
+        statements.each do |stmt|
+          next unless stmt.is_a?(Prism::CallNode) && validation_call?(stmt, names)
 
           mutations.concat(mutate_validation_call(stmt, node))
         end

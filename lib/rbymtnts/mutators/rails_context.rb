@@ -4,14 +4,24 @@ require "prism"
 
 module Rbymtnts
   module Mutators
-    # Recognizes Rails models, controllers and ActiveSupport::Concern modules from a single
-    # class or module node and its file path, without reading other files or following constant
-    # aliases. Nested classes and modules are judged on their own.
+    # Recognizes Rails models, controllers, classes that include ActiveModel's validations or
+    # callbacks, and ActiveSupport::Concern modules from a single class or module node and its file
+    # path, without reading other files or following constant aliases. Nested classes and modules are
+    # judged on their own.
     module RailsContext
       include BodyStatements
 
       MODEL_SUPERCLASSES = [%i[ApplicationRecord], %i[ActiveRecord Base]].freeze
       CONTROLLER_SUPERCLASSES = [%i[ApplicationController], %i[ActionController Base], %i[ActionController API]].freeze
+      # The ActiveModel modules that give the including class the validation class methods, and those
+      # that give it before_validation and after_validation, in Rails 8.1. ActiveModel::Model and
+      # ActiveModel::API do not include the callbacks.
+      ACTIVE_MODEL_VALIDATION_MODULES = [
+        %i[ActiveModel Validations], %i[ActiveModel API], %i[ActiveModel Model]
+      ].freeze
+      ACTIVE_MODEL_CALLBACK_MODULES = [
+        %i[ActiveModel Validations Callbacks], %i[ActiveModel Attributes Normalization]
+      ].freeze
       CONTROLLER_PATH_PREFIX = "app/controllers/"
       CONCERN_MODULE = %i[ActiveSupport Concern].freeze
       CONCERN_BLOCK_NAMES = %i[included class_methods].freeze
@@ -95,6 +105,25 @@ module Rbymtnts
         node.is_a?(Prism::ClassNode) && MODEL_SUPERCLASSES.any? { |path| constant_path?(node.superclass, path) }
       end
 
+      def active_model_validations?(node)
+        includes_module?(node, ACTIVE_MODEL_VALIDATION_MODULES)
+      end
+
+      def active_model_callbacks?(node)
+        includes_module?(node, ACTIVE_MODEL_CALLBACK_MODULES)
+      end
+
+      # Whether a class includes one of the modules by a receiverless `include` directly in its body.
+      def includes_module?(node, modules)
+        return false unless node.is_a?(Prism::ClassNode) # rbymtnts:disable boolean -- modules already have all these names and other nodes have no declarations
+
+        extract_body_statements(node.body).any? do |stmt|
+          next false unless stmt.is_a?(Prism::CallNode) && stmt.receiver.nil? && stmt.name == :include
+
+          (stmt.arguments&.arguments || []).any? { |argument| modules.include?(constant_path_segments(argument)) }
+        end
+      end
+
       def rails_controller_class?(node)
         return false unless node.is_a?(Prism::ClassNode)
 
@@ -120,10 +149,6 @@ module Rbymtnts
 
       def model_declaration_statements(node)
         rails_declaration_statements(node) { |klass| rails_model_class?(klass) }
-      end
-
-      def controller_declaration_statements(node)
-        rails_declaration_statements(node) { |klass| rails_controller_class?(klass) }
       end
 
       # Returns the statements written directly in the body of a class the block recognizes and

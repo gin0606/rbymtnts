@@ -58,7 +58,8 @@ module Rbymtnts
       MEMBER_CALLS = {new: %i[Struct], define: %i[Data]}.freeze
 
       # Receiverless declarations written directly in the body of a Rails model (or a concern's
-      # `included` block) that name an attribute, association or method.
+      # `included` block) that name an attribute, association or method. A class that includes
+      # ActiveModel's validations or callbacks has only those declarations.
       MODEL_FIRST_NAME_CALLS = %i[
         scope belongs_to has_one has_many has_and_belongs_to_many has_one_attached has_many_attached
         has_rich_text attribute enum serialize store composed_of delegated_type
@@ -163,8 +164,10 @@ module Rbymtnts
         elsif node.is_a?(Prism::ModuleNode)
           [MODEL_FIRST_NAME_CALLS + CONTROLLER_FIRST_NAME_CALLS, MODEL_ALL_NAME_CALLS + CONTROLLER_ALL_NAME_CALLS]
         else
-          return []
+          [[], []] #: [Array[Symbol], Array[Symbol]]
         end
+        alls += RailsValidationRemoval::ACTIVE_MODEL_VALIDATION_NAMES if active_model_validations?(node)
+        alls += RailsCallbackRemoval::ACTIVE_MODEL_CALLBACK_NAMES if active_model_callbacks?(node)
 
         rails_declaration_statements(node) { true }.flat_map do |statement|
           next [] unless statement.is_a?(Prism::CallNode) && statement.receiver.nil?
