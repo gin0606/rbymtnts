@@ -17,7 +17,7 @@ module Rbymtnts
         return [] unless node.is_a?(Prism::DefNode)
 
         body = node.body
-        return [] if body.nil? || nil_only_body?(body, allow_return: true) # rbymtnts:disable logical_side_removal -- Steep type narrowing (nil_only_body?(nil) is true)
+        return [] if nil_only_body?(body, allow_return: true)
 
         end_keyword_loc = node.end_keyword_loc
         location = body_nil_span(node, body, end_keyword_loc)

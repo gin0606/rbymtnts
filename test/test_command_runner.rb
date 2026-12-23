@@ -313,7 +313,7 @@ class TestCommandRunner < Minitest::Test
 
       thread = Thread.new do
         runner.run(
-          "#{RbConfig.ruby} -e 'trap(\"TERM\") {}; File.write(#{"#{pid_file}.tmp".inspect}, Process.pid.to_s); File.rename(#{"#{pid_file}.tmp".inspect}, #{pid_file.inspect}); sleep 4'",
+          "exec #{RbConfig.ruby} -e 'trap(\"TERM\") {}; File.write(#{"#{pid_file}.tmp".inspect}, Process.pid.to_s); File.rename(#{"#{pid_file}.tmp".inspect}, #{pid_file.inspect}); sleep 4'",
           chdir: dir,
           timeout: 10.0
         )
@@ -338,6 +338,15 @@ class TestCommandRunner < Minitest::Test
       assert_operator elapsed, :<, 2.0, "Second force cancel should bypass 5s kill_grace"
       assert wait_until_process_exits(Integer(File.read(pid_file).strip)), "Force-cancelled process must be terminated"
     end
+  end
+
+  def test_repeated_cancel_keeps_first_signal
+    runner = Rbymtnts::CommandRunner.new
+    runner.cancel(signal_name: "INT")
+    runner.cancel(signal_name: "TERM", force: true)
+
+    err = assert_raises(Rbymtnts::InterruptedError) { runner.run("exit 0", chdir: Dir.pwd) }
+    assert_equal "INT", err.signal_name
   end
 
   def test_default_cancel_allows_graceful_sigterm_cleanup_across_mixed_processes
@@ -729,6 +738,74 @@ class TestCommandRunner < Minitest::Test
         assert_predicate result, :success?
         assert seen_kill, "Expected transient EPERM to trigger SIGKILL escalation"
         assert_equal 3, eperm_probes, "Expected SIGKILL wait to continue polling through transient EPERM until ESRCH"
+      end
+    end
+  end
+
+  def test_timeout_terminates_group_only_once_when_group_remains_alive
+    Dir.mktmpdir do |dir|
+      runner = Rbymtnts::CommandRunner.new(kill_grace: 0.05, kill_wait: 0.05)
+      sent_signals = []
+
+      with_process_kill_override(lambda { |original_kill, signal, *pids|
+        next 0 if signal == 0
+
+        sent_signals << signal
+        original_kill.call(signal, *pids)
+      }) do
+        result = runner.run("#{RbConfig.ruby} -e 'sleep 4'", chdir: dir, timeout: 0.1)
+        assert_predicate result, :timed_out?
+      end
+
+      assert_equal %w[TERM KILL], sent_signals
+    end
+  end
+
+  # The OS may reuse the ID of a group that has already exited.
+  def test_finished_process_group_is_never_signaled
+    Dir.mktmpdir do |dir|
+      runner = Rbymtnts::CommandRunner.new
+      sent_signals = []
+
+      with_process_kill_override(lambda { |original_kill, signal, *pids|
+        sent_signals << signal unless signal == 0
+        original_kill.call(signal, *pids)
+      }) do
+        assert_predicate runner.run("exit 0", chdir: dir, timeout: 5.0), :success?
+        runner.cancel
+      end
+
+      assert_empty sent_signals
+    end
+  end
+
+  def test_aborted_run_waits_for_direct_child_that_left_its_process_group
+    Dir.mktmpdir do |dir|
+      pid_file = File.join(dir, "left_group.pid")
+      pid_tmp = "#{pid_file}.tmp"
+      script = File.join(dir, "leave_group.rb")
+      File.write(script, <<~RUBY)
+        Process.setpgid(0, #{Process.getpgrp})
+        File.write(#{pid_tmp.inspect}, Process.pid.to_s)
+        File.rename(#{pid_tmp.inspect}, #{pid_file.inspect})
+        sleep 0.5
+      RUBY
+
+      runner = Rbymtnts::CommandRunner.new(kill_grace: 0.01, kill_wait: 0.01)
+      run_thread = Thread.new { runner.run("exec #{RbConfig.ruby} #{script}", chdir: dir, timeout: 10.0) }
+      begin
+        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5.0
+        sleep 0.01 until File.file?(pid_file) || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+        assert File.file?(pid_file), "Expected direct child to leave its process group"
+        child_pid = Integer(File.read(pid_file))
+        refute process_group_alive?(child_pid), "Expected the original process group to be empty"
+
+        run_thread.kill
+        run_thread.join
+        refute process_alive?(child_pid), "Aborted run must not return while the direct child is running"
+      ensure
+        run_thread.kill
+        run_thread.join
       end
     end
   end

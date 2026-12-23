@@ -5,6 +5,7 @@ require "prism"
 module Rbymtnts
   module Mutators
     class StatementRemoval
+      include HeredocGuard
       include LexicalScope
 
       NAME = "statement_removal"
@@ -184,24 +185,6 @@ module Rbymtnts
         prefix.include?("<<".b) ? loc.start_line : nil
       end
 
-      def collect_heredocs(root)
-        spans = [] #: Array[[Integer, Integer?, Integer?]]
-        stack = [root] #: Array[Prism::Node]
-        while (current = stack.pop)
-          case current
-          when Prism::StringNode, Prism::InterpolatedStringNode,
-               Prism::XStringNode, Prism::InterpolatedXStringNode
-            opening = current.opening_loc
-            if opening&.slice&.start_with?("<<")
-              closing = current.closing_loc
-              spans << [opening.start_offset, closing&.start_offset, closing&.end_offset]
-            end
-          end
-          stack.concat(current.compact_child_nodes)
-        end
-        spans
-      end
-
       def heredoc_safe?(location, heredocs, outer_line)
         if outer_line && location.start_line == outer_line && location.end_line > outer_line
           return false
@@ -212,9 +195,7 @@ module Rbymtnts
         end_offset = location.end_offset
 
         heredocs.none? do |open_start, close_start, close_end|
-          if close_start.nil? || close_end.nil?
-            true
-          elsif open_start < start_offset
+          if open_start < start_offset
             start_offset < close_end && end_offset > close_start
           else
             open_start < end_offset && close_end > end_offset

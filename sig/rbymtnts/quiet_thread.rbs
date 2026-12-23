@@ -1,0 +1,5 @@
+module Rbymtnts
+  module QuietThread
+    def self.start: () { () -> void } -> Thread
+  end
+end

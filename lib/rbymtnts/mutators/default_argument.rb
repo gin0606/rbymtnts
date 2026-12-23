@@ -5,17 +5,12 @@ require "prism"
 module Rbymtnts
   module Mutators
     class DefaultArgument
-      include HeredocGuard
       include LexicalScope
+      include ProgramHeredocs
 
       NAME = "default_argument"
       TRAILING_COMMA = /\A(?:[ \t]|\\\r?\n)*,/n
       LINE_BREAK = /\r?\n/n
-
-      def initialize
-        @heredocs = [] #: Array[[Integer, Integer]]
-        @program_defs = nil #: Set[Prism::DefNode]?
-      end
 
       def name
         NAME
@@ -24,7 +19,7 @@ module Rbymtnts
       def mutate(node)
         if node.is_a?(Prism::ProgramNode)
           record_lexical_scope(node)
-          record_program(node)
+          record_program_heredocs(node, Prism::DefNode)
           return []
         end
         return [] unless node.is_a?(Prism::DefNode)
@@ -33,7 +28,7 @@ module Rbymtnts
         return [] unless parameters
 
         index = lexical_index_for(node)
-        heredocs = @program_defs&.include?(node) ? @heredocs : collect_heredocs(node)
+        heredocs = program_heredocs_for(node) || collect_heredocs(node)
         mutations = [] #: Array[[Prism::Location, String]]
 
         collect_optional_mutations(node, parameters, index, heredocs, mutations)
@@ -43,12 +38,6 @@ module Rbymtnts
       end
 
       private
-
-      def record_program(program)
-        defs = Set.new.compare_by_identity #: Set[Prism::DefNode]
-        @heredocs = collect_heredocs(program, defs: defs)
-        @program_defs = defs
-      end
 
       def collect_optional_mutations(def_node, parameters, index, heredocs, mutations)
         optionals = parameters.optionals
@@ -80,7 +69,7 @@ module Rbymtnts
         start_offset = param.name_loc.end_offset
         end_offset = value.location.end_offset
         location = def_node.location.copy(start_offset: start_offset, length: end_offset - start_offset)
-        return nil if crosses_outer_heredoc?(location, heredocs)
+        return nil if deletes_heredoc_closing?(location, heredocs)
 
         rparen_loc = def_node.rparen_loc
         return [location, ""] unless rparen_loc
@@ -104,41 +93,6 @@ module Rbymtnts
 
       def line_breaks(location)
         location.slice.b.scan(LINE_BREAK).join.force_encoding(Encoding::UTF_8)
-      end
-
-      def collect_heredocs(root, defs: nil)
-        spans = [] #: Array[[Integer, Integer]]
-        stack = [root] #: Array[Prism::Node]
-        while (current = stack.pop)
-          defs.add(current) if defs && current.is_a?(Prism::DefNode)
-          span = heredoc_span(current)
-          spans << span if span
-          stack.concat(current.compact_child_nodes)
-        end
-        spans
-      end
-
-      def heredoc_span(node)
-        case node
-        when Prism::StringNode, Prism::InterpolatedStringNode,
-             Prism::XStringNode, Prism::InterpolatedXStringNode
-          opening = node.opening_loc
-          return nil if opening.nil? || !opening.slice.start_with?("<<")
-
-          closing = node.closing_loc
-          return nil if closing.nil? # rbymtnts:disable conditional -- unclosed heredoc is unreachable on valid AST
-
-          [closing.start_offset, closing.end_offset]
-        end
-      end
-
-      def crosses_outer_heredoc?(location, heredocs)
-        start_offset = location.start_offset
-        end_offset = location.end_offset
-
-        heredocs.any? do |close_start, close_end|
-          start_offset < close_end && end_offset > close_start
-        end
       end
     end
   end

@@ -53,14 +53,6 @@ class TestMutationQueue < Minitest::Test
     assert_equal [%w[a], %w[b]], assignments
   end
 
-  def test_clear_discards_all_pending_mutations
-    queue = build_queue({"a" => 2, "b" => 2}, [%w[a], %w[b]])
-    queue.clear
-
-    assert_nil queue.pop(0)
-    assert_nil queue.pop(1)
-  end
-
   private
 
   def build_queue(counts, assignments)

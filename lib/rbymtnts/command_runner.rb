@@ -53,11 +53,9 @@ module Rbymtnts
       snapshot = @mutex.synchronize do
         @cancelled = true
         @cancel_signal ||= signal_name
-        @force_kill = true if force # rbymtnts:disable conditional, boolean -- concurrent double-cancel optimization flag
+        @force_kill = true if force
         @active_processes.dup
       end
-      return if snapshot.empty? # rbymtnts:disable conditional -- false branch equivalent: empty hash iteration is a no-op
-
       terminate_process_groups(snapshot, force: force)
     end
 
@@ -88,11 +86,11 @@ module Rbymtnts
         if finished.nil?
           timed_out = true
           terminate_process_group(pid, wait_thread)
-          terminated = true # rbymtnts:disable boolean -- ensure checks alive?/group_alive? which are already false
+          terminated = true
         end
         status = wait_thread.value
       ensure
-        if !terminated && (wait_thread.alive? || group_alive?(pid)) # rbymtnts:disable conditional, logical -- true/|| branch equivalent: terminating already-dead group is a no-op
+        if !terminated && (wait_thread.alive? || group_alive?(pid))
           terminate_process_group(pid, wait_thread)
         end
         @mutex.synchronize { @active_processes.delete(pid) }

@@ -6,6 +6,7 @@ module Rbymtnts
   module Mutators
     class MethodChainRemoval
       include ChainRemoval
+      include NodeUnwrapping
 
       NAME = "method_chain_removal"
       TARGET_NAMES = %i[
@@ -34,19 +35,7 @@ module Rbymtnts
         return false unless CALL_OPERATORS.include?(call.call_operator_loc&.slice)
         return false unless call.arguments.nil? && call.block.nil? && TARGET_NAMES.include?(call.name)
 
-        !(call.name == :squish && heredoc_receiver?(call.receiver))
-      end
-
-      def heredoc_receiver?(node)
-        while node.is_a?(Prism::ParenthesesNode)
-          body = node.body
-          return false unless body.is_a?(Prism::StatementsNode) && body.body.size == 1
-
-          node = body.body.first # rbymtnts:disable method_call -- size == 1 makes first and last identical
-        end
-        return false if node.nil? # rbymtnts:disable conditional, boolean -- Steep type narrowing (receiver is present for . / &. calls and size == 1 guarantees non-nil)
-
-        heredoc_node?(node)
+        !(call.name == :squish && heredoc_node?(unwrap_parentheses(call.receiver)))
       end
     end
   end

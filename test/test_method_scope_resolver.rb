@@ -116,6 +116,16 @@ class TestMethodScopeResolver < Minitest::Test
         true
       end
 
+      def ((Foo)).nested_paren_path
+        true
+      end
+
+      class << ()
+        def empty_paren_sclass
+          true
+        end
+      end
+
       class << Foo
         def top_sclass_const
           true
@@ -188,6 +198,8 @@ class TestMethodScopeResolver < Minitest::Test
       [
         "Foo.direct",
         "Foo::Bar.paren_path",
+        "Foo.nested_paren_path",
+        nil,
         "Foo.top_sclass_const",
         "Root.abs_const",
         "Root.sclass_abs",
@@ -429,6 +441,151 @@ class TestMethodScopeResolver < Minitest::Test
     )
   end
 
+  def test_resolves_self_and_relative_constant_receivers_only_where_their_target_is_known
+    source = <<~RUBY
+      def top
+        def Foo.in_top_def
+          true
+        end
+
+        def self.self_in_top_def
+          true
+        end
+      end
+
+      class << self
+        def Foo.in_top_sclass
+          true
+        end
+
+        class << Foo
+          def sclass_in_top_sclass
+            true
+          end
+        end
+      end
+
+      class self::Dynamic
+        def self.self_in_dynamic
+          true
+        end
+
+        class << self
+          def sclass_self_in_dynamic
+            true
+          end
+        end
+
+        def (::Root).absolute_in_dynamic
+          true
+        end
+      end
+
+      module Trackable
+        extend ActiveSupport::Concern
+
+        included do
+          def Foo.in_included
+            true
+          end
+        end
+      end
+    RUBY
+
+    assert_equal(
+      ["Foo.in_top_def", nil, nil, nil, nil, nil, "Root.absolute_in_dynamic", nil],
+      boolean_method_scopes(source)
+    )
+  end
+
+  def test_keeps_enclosing_method_scope_in_singleton_class_bodies_but_not_in_class_bodies
+    source = <<~RUBY
+      def top
+        class << Foo
+          true
+        end
+      end
+
+      class Outer
+        def build(obj)
+          class << ::Root
+            true
+          end
+
+          class << obj
+            class ::Inner
+              true
+            end
+          end
+        end
+      end
+    RUBY
+
+    assert_equal ["#top", "Outer#build", nil], boolean_method_scopes(source)
+  end
+
+  def test_keeps_receiver_kind_for_defs_nested_in_defs
+    source = <<~RUBY
+      module Outer
+        extend ActiveSupport::Concern
+
+        class << self
+          def sclass_outer
+            def sclass_inner
+              true
+            end
+
+            def self.sclass_self_inner
+              true
+            end
+            true
+          end
+        end
+
+        included do
+          def included_outer
+            def included_inner
+              true
+            end
+
+            def self.included_self_inner
+              true
+            end
+            true
+          end
+        end
+
+        class_methods do
+          def class_methods_outer
+            def class_methods_inner
+              true
+            end
+            true
+          end
+        end
+
+        items.each do
+          def (::Root).block_outer
+            def block_inner
+              true
+            end
+            true
+          end
+        end
+      end
+    RUBY
+
+    assert_equal(
+      [
+        "Outer.sclass_inner", nil, "Outer.sclass_outer",
+        "Outer#included_inner", nil, "Outer#included_outer",
+        "Outer.class_methods_inner", "Outer.class_methods_outer",
+        nil, "Root.block_outer"
+      ],
+      boolean_method_scopes(source)
+    )
+  end
+
   def test_normalizes_non_utf8_method_scopes_to_utf8_and_freezes_scope_namespace
     euc_source = "# encoding: euc-jp\nclass Foo漢字\n  def テスト\n    true\n  end\nend\n".encode("EUC-JP")
     mutations = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::Boolean.new]).generate("lib/euc.rb", euc_source)
@@ -438,13 +595,7 @@ class TestMethodScopeResolver < Minitest::Test
     assert_equal "Foo漢字#テスト", mutations.first.method_scope
 
     caller_ns = [+"Foo"]
-    scope = Rbymtnts::MethodScopeResolver::Scope.new(
-      namespace: caller_ns,
-      singleton: false,
-      resolvable: true,
-      in_def: false,
-      method_scope: nil
-    )
+    scope = Rbymtnts::MethodScopeResolver::Namespace.new(caller_ns, nil)
     refute caller_ns.frozen?
     assert scope.namespace.frozen?
     assert scope.namespace.first.frozen?
@@ -1134,5 +1285,11 @@ class TestMethodScopeResolver < Minitest::Test
         ignored.map { |m| [m["mutator"], m["method_scope"], m["ignore_source"], m["ignore_rule_index"]] }
       )
     end
+  end
+
+  private
+
+  def boolean_method_scopes(source)
+    Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::Boolean.new]).generate("lib/sample.rb", source).map(&:method_scope)
   end
 end

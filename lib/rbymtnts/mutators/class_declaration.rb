@@ -6,6 +6,7 @@ module Rbymtnts
   module Mutators
     module ClassDeclaration
       include HeredocGuard
+      include NodeUnwrapping
       include RailsContext
 
       private
@@ -31,10 +32,10 @@ module Rbymtnts
           node.body
         end
 
-        concern_blocks = concern_block_calls(node)
+        concern_blocks = extract_concern_blocks(node)
         extract_body_statements(body).flat_map do |stmt|
-          concern_block = concern_blocks.find { |call| call.equal?(stmt) }
-          concern_block ? block_statements(concern_block) : [stmt]
+          block, _kind = concern_blocks[stmt]
+          block ? extract_body_statements(block.body) : [stmt]
         end
       end
 
@@ -55,17 +56,6 @@ module Rbymtnts
           mutations << [stmt.location, ""]
         end
         mutations
-      end
-
-      # Returns the expression inside parentheses that hold a single statement.
-      def unwrap_parentheses(node)
-        while node.is_a?(Prism::ParenthesesNode)
-          body = node.body
-          return node unless body.is_a?(Prism::StatementsNode) && body.body.size == 1
-
-          node = body.body.first # rbymtnts:disable method_call -- size == 1 makes first and last identical
-        end
-        node
       end
     end
   end

@@ -48,6 +48,39 @@ class TestRunner < Minitest::Test
     end
   end
 
+  # Lets a test script what each worker does and records how the runner cancels running commands.
+  class ScriptedCommandRunner < Rbymtnts::CommandRunner
+    attr_reader :cancellations, :cancel_requested
+
+    def initialize(&respond)
+      super()
+      @source_aware = SourceAwareCommandRunner.new(&respond)
+      @cancellations = Thread::Queue.new
+      @cancel_requested = Thread::Queue.new
+      @running = {"1" => Thread::Queue.new, "2" => Thread::Queue.new}
+    end
+
+    # Blocks until both of two workers are running a command.
+    def wait_for_both_workers(call)
+      @running.fetch(call[:worker]).close
+      @running.each_value { |queue| queue.pop(timeout: 10) }
+    end
+
+    def calls
+      @source_aware.calls
+    end
+
+    def run(...)
+      @source_aware.run(...)
+    end
+
+    def cancel(signal_name: "INT", force: false)
+      @cancellations << [signal_name, force]
+      super
+      @cancel_requested.close
+    end
+  end
+
   def test_raises_baseline_error_when_baseline_fails
     Dir.mktmpdir do |dir|
       create_sample_file(dir)
@@ -1851,6 +1884,220 @@ class TestRunner < Minitest::Test
     end
   end
 
+  def test_only_the_first_of_several_worker_errors_cancels_siblings_and_is_raised
+    [false, true].each do |mutated|
+      failing_thread = Thread::Queue.new
+      command_runner = ScriptedCommandRunner.new do |call|
+        next passing_result if call[:mutated] != mutated
+
+        command_runner.wait_for_both_workers(call)
+        if call[:worker] == "2"
+          failing_thread << Thread.current
+          raise Errno::EIO, "first"
+        else
+          wait_until_ended(failing_thread)
+          raise Errno::ENOSPC, "second"
+        end
+      end
+
+      assert_raises(Errno::EIO) { run_two_workers(command_runner) }
+      assert_equal [["TERM", false]], drain(command_runner.cancellations)
+      assert_equal [mutated ? 2 : 0, 2], count_calls(command_runner)
+    end
+  end
+
+  def test_an_interrupted_worker_stops_siblings_without_cancelling_their_running_commands
+    interrupted_thread = Thread::Queue.new
+    command_runner = ScriptedCommandRunner.new do |call|
+      next passing_result unless call[:mutated]
+
+      command_runner.wait_for_both_workers(call)
+      if call[:worker] == "2"
+        interrupted_thread << Thread.current
+        raise Rbymtnts::InterruptedError.new("TERM")
+      else
+        wait_until_ended(interrupted_thread)
+        passing_result
+      end
+    end
+
+    error = assert_raises(Rbymtnts::InterruptedError) { run_two_workers(command_runner) }
+    assert_equal "TERM", error.signal_name
+    assert_empty drain(command_runner.cancellations)
+    assert_equal [2, 2], count_calls(command_runner)
+  end
+
+  def test_a_worker_error_takes_precedence_over_an_earlier_interruption_of_a_sibling
+    [false, true].each do |mutated|
+      interrupted_thread = Thread::Queue.new
+      command_runner = ScriptedCommandRunner.new do |call|
+        next passing_result if call[:mutated] != mutated
+
+        command_runner.wait_for_both_workers(call)
+        if call[:worker] == "2"
+          interrupted_thread << Thread.current
+          raise Rbymtnts::InterruptedError.new("TERM")
+        else
+          wait_until_ended(interrupted_thread)
+          raise Errno::EIO, "failed after the interruption"
+        end
+      end
+
+      assert_raises(Errno::EIO) { run_two_workers(command_runner) }
+      assert_equal [["TERM", false]], drain(command_runner.cancellations)
+    end
+  end
+
+  def test_a_signal_takes_precedence_over_worker_script_errors
+    [false, true].each do |mutated|
+      progress, interrupted = progress_with_interruption_queue
+      command_runner = ScriptedCommandRunner.new do |call|
+        next passing_result if call[:mutated] != mutated
+
+        command_runner.wait_for_both_workers(call)
+        Process.kill("INT", Process.pid) if call[:worker] == "1"
+        interrupted.pop(timeout: 10)
+        raise NotImplementedError, "failed after the signal"
+      end
+
+      error = assert_raises(Rbymtnts::InterruptedError) { run_two_workers(command_runner, progress: progress) }
+      assert_equal "INT", error.signal_name
+    end
+  end
+
+  def test_workers_take_no_more_mutations_after_a_signal
+    progress, interrupted = progress_with_interruption_queue
+    command_runner = ScriptedCommandRunner.new do |call|
+      if call[:mutated]
+        command_runner.wait_for_both_workers(call)
+        Process.kill("INT", Process.pid) if call[:worker] == "1"
+        interrupted.pop(timeout: 10)
+      end
+      passing_result
+    end
+
+    assert_raises(Rbymtnts::InterruptedError) { run_two_workers(command_runner, progress: progress) }
+    assert_equal [2, 2], count_calls(command_runner)
+  end
+
+  def test_a_dying_worker_thread_waits_for_cancelled_siblings_without_reporting_to_stderr
+    [false, true].each do |mutated|
+      workspace_present = Thread::Queue.new
+      command_runner = ScriptedCommandRunner.new do |call|
+        next passing_result if call[:mutated] != mutated
+
+        command_runner.wait_for_both_workers(call)
+        if call[:worker] == "1"
+          raise SecurityError, "worker thread dies"
+        else
+          command_runner.cancel_requested.pop(timeout: 10)
+          sleep 0.05
+          workspace_present << Dir.exist?(call[:chdir])
+          passing_result
+        end
+      end
+
+      _out, err = capture_io do
+        assert_raises(SecurityError) { run_two_workers(command_runner) }
+      end
+      assert_empty err
+      assert_equal [true], drain(workspace_present)
+      assert_equal [["TERM", false]], drain(command_runner.cancellations).uniq
+      assert_equal [mutated ? 2 : 0, 2], count_calls(command_runner)
+    end
+  end
+
+  def test_failing_to_start_a_worker_thread_cancels_and_waits_for_the_started_worker
+    # The signal monitor takes the first thread, then each phase starts one thread per worker.
+    {false => 3, true => 5}.each do |mutated, failing_thread_number|
+      worker_running = Thread::Queue.new
+      workspace_present = Thread::Queue.new
+      command_runner = ScriptedCommandRunner.new do |call|
+        if call[:mutated] == mutated
+          worker_running.close
+          command_runner.cancel_requested.pop(timeout: 10)
+          sleep 0.05
+          workspace_present << Dir.exist?(call[:chdir])
+        end
+        passing_result
+      end
+      started = 0
+      fail_to_start = ->(original, *args, **kwargs, &block) {
+        started += 1
+        if started == failing_thread_number
+          worker_running.pop(timeout: 10)
+          raise ThreadError, "cannot start worker thread"
+        end
+        original.call(*args, **kwargs, &block)
+      }
+
+      with_singleton_override(Thread, :new, fail_to_start) do
+        error = assert_raises(ThreadError) { run_two_workers(command_runner) }
+        assert_equal "cannot start worker thread", error.message
+      end
+      assert_equal [["TERM", false]], drain(command_runner.cancellations)
+      assert_equal [true], drain(workspace_present)
+      assert_equal (mutated ? 1 : 0), count_calls(command_runner).first
+    end
+  end
+
+  def test_run_returns_only_after_the_interruption_was_reported
+    reported = false
+    progress = Rbymtnts::Reporter::Progress.new(StringIO.new)
+    progress.define_singleton_method(:interrupted) do |_signal_name|
+      sleep 0.1
+      reported = true
+    end
+    command_runner = ScriptedCommandRunner.new do
+      Process.kill("INT", Process.pid)
+      command_runner.cancel_requested.pop(timeout: 10)
+      passing_result
+    end
+
+    assert_raises(Rbymtnts::InterruptedError) { run_two_workers(command_runner, progress: progress) }
+    assert reported
+  end
+
+  def test_a_failure_to_report_the_interruption_does_not_replace_it
+    progress = Rbymtnts::Reporter::Progress.new(StringIO.new)
+    progress.define_singleton_method(:interrupted) { |_signal_name| raise "cannot report" }
+    command_runner = ScriptedCommandRunner.new do
+      Process.kill("INT", Process.pid)
+      command_runner.cancel_requested.pop(timeout: 10)
+      passing_result
+    end
+
+    _out, err = capture_io do
+      assert_raises(Rbymtnts::InterruptedError) { run_two_workers(command_runner, progress: progress) }
+    end
+    assert_empty err
+  end
+
+  def test_a_failure_to_cancel_running_commands_does_not_replace_the_interruption
+    command_runner = ScriptedCommandRunner.new do
+      Process.kill("INT", Process.pid)
+      command_runner.cancel_requested.pop(timeout: 10)
+      passing_result
+    end
+    command_runner.define_singleton_method(:cancel) do |signal_name:, force:|
+      super(signal_name: signal_name, force: force)
+      raise "cannot cancel"
+    end
+
+    _out, err = capture_io do
+      assert_raises(Rbymtnts::InterruptedError) { run_two_workers(command_runner) }
+    end
+    assert_empty err
+  end
+
+  def test_run_leaves_no_open_io
+    before = ObjectSpace.each_object(IO).to_a
+    run_two_workers(ScriptedCommandRunner.new { passing_result })
+    opened = ObjectSpace.each_object(IO).to_a - before
+
+    assert_empty opened.reject(&:closed?)
+  end
+
   def test_cancels_before_opening_additional_worker_workspaces
     Dir.mktmpdir do |parent|
       dir = File.join(parent, "project")
@@ -3325,6 +3572,42 @@ class TestRunner < Minitest::Test
       shared.close unless !sharing || result.success?
       result
     end
+  end
+
+  # Six mutations leave work in the queue after each worker has taken one.
+  def run_two_workers(command_runner, progress: nil)
+    with_test_commands_project("lib/a.rb" => 6) do |dir|
+      config = Rbymtnts::Config.load(root: dir, test_command: "test", jobs: 2)
+      Rbymtnts::Runner.new(config: config, root: dir, command_runner: command_runner, progress: progress).run
+    end
+  end
+
+  # The queue is closed once the runner has registered the signal.
+  def progress_with_interruption_queue
+    interrupted = Thread::Queue.new
+    progress = Rbymtnts::Reporter::Progress.new(StringIO.new)
+    progress.define_singleton_method(:interrupted) { |_signal_name| interrupted.close }
+    [progress, interrupted]
+  end
+
+  # Leaves the thread in the queue so that unexpected further calls do not block.
+  def wait_until_ended(thread_queue)
+    thread = thread_queue.pop(timeout: 10)
+    thread_queue << thread
+    thread.join(10)
+  end
+
+  # Returns the numbers of mutation and baseline runs.
+  def count_calls(command_runner)
+    command_runner.calls.partition { |call| call[:mutated] }.map(&:size)
+  end
+
+  def drain(queue)
+    Array.new(queue.size) { queue.pop }
+  end
+
+  def passing_result
+    cmd_result(exit_status: 0, duration: 0.01)
   end
 
   def run_with_name_rule(dir, command_runner, jobs:, **options)

@@ -6,39 +6,18 @@ module Rbymtnts
   class MethodScopeResolver
     extend Mutators::RailsContext
 
+    # A lexical position while walking the tree. The subclasses are its possible states, and each
+    # overrides only the lookups it can answer statically. The defaults answer nil (unknown).
     class Scope
-      attr_reader :namespace, :method_scope
+      include Mutators::NodeUnwrapping
+
+      attr_reader :method_scope
 
       def self.root
-        @root ||= new(namespace: [], singleton: false, resolvable: true, in_def: false, method_scope: nil)
+        @root ||= Namespace.new([], nil)
       end
 
-      def self.unresolvable(method_scope: nil, in_def: false) # rbymtnts:disable boolean -- resolvable: false makes singleton/in_def unused
-        if method_scope.nil? && !in_def # rbymtnts:disable conditional, logical -- memoization fast path for equivalent immutable Scope
-          @unresolvable ||= new(
-            namespace: [],
-            singleton: false, # rbymtnts:disable boolean -- resolvable: false makes singleton unused
-            resolvable: false,
-            in_def: false, # rbymtnts:disable boolean -- resolvable: false makes in_def unused
-            method_scope: nil
-          )
-        else
-          new(
-            namespace: [],
-            singleton: false, # rbymtnts:disable boolean -- resolvable: false makes singleton unused
-            resolvable: false,
-            in_def: in_def,
-            method_scope: method_scope
-          )
-        end
-      end
-
-      def initialize(namespace:, singleton:, resolvable:, in_def:, method_scope:, concern_included: false)
-        @namespace = namespace.map { |segment| Mutation.utf8_display(segment).freeze }.freeze
-        @singleton = singleton
-        @resolvable = resolvable
-        @in_def = in_def
-        @concern_included = concern_included
+      def initialize(method_scope)
         @method_scope = method_scope ? Mutation.utf8_display(method_scope).freeze : nil
       end
 
@@ -48,79 +27,64 @@ module Rbymtnts
         when :absolute
           segments
         when :relative
-          (@resolvable && !@singleton && !@concern_included) ? (@namespace + segments) : nil
+          nested_namespace(segments)
         end
 
-        if resolved
-          Scope.new(namespace: resolved, singleton: false, resolvable: true, in_def: false, method_scope: nil)
-        else
-          Scope.unresolvable
-        end
+        resolved ? Namespace.new(resolved, nil) : Unresolvable.new(nil)
       end
 
       def enter_singleton(expression)
-        target = unwrap_parens(expression)
-        resolved = target ? resolve_singleton_namespace(target) : nil # rbymtnts:disable conditional -- Steep type narrowing (resolve_singleton_namespace returns nil for nil)
-        return Scope.unresolvable(method_scope: @method_scope) unless resolved
-
-        Scope.new(
-          namespace: resolved,
-          singleton: true,
-          resolvable: true,
-          in_def: false, # rbymtnts:disable boolean -- singleton: true makes in_def unused
-          method_scope: @method_scope
-        )
+        resolved = resolve_singleton_namespace(unwrap_parentheses(expression))
+        resolved ? Singleton.new(resolved, @method_scope) : Unresolvable.new(@method_scope)
       end
 
       def enter_block
-        Scope.unresolvable(method_scope: @method_scope, in_def: true) # rbymtnts:disable boolean -- resolvable: false makes in_def unused
+        Unresolvable.new(@method_scope)
       end
 
-      def enter_concern_block(kind)
-        return Scope.unresolvable(method_scope: @method_scope) unless @resolvable
-
-        included = kind == :included
-        Scope.new(
-          namespace: @namespace,
-          singleton: !included,
-          resolvable: true,
-          in_def: false, # rbymtnts:disable boolean -- singleton/concern_included makes in_def unused
-          concern_included: included,
-          method_scope: @method_scope
-        )
+      def enter_concern_block(_kind)
+        Unresolvable.new(@method_scope)
       end
 
       def enter_def(def_node)
-        resolved_method = resolve_def_scope(def_node)
-        Scope.new(
-          namespace: @namespace,
-          singleton: @singleton,
-          resolvable: @resolvable,
-          in_def: true,
-          concern_included: @concern_included,
-          method_scope: resolved_method
-        )
+        def_body(resolve_def_scope(def_node))
       end
 
       private
 
+      # The state inside a def whose method scope is the given one.
+      def def_body(method_scope)
+        self.class.new(method_scope)
+      end
+
+      # The method scope of a def without a receiver.
+      def own_method_scope(_method_name)
+      end
+
+      # The namespace that `self` refers to.
+      def self_namespace
+      end
+
+      # The namespace that a relative constant refers to.
+      def relative_constant_namespace(_segments)
+      end
+
+      # The namespace that a class or module with a relative name opens.
+      def nested_namespace(_segments)
+      end
+
       def resolve_def_scope(def_node)
         method_name = Mutation.utf8_display(def_node.name.to_s)
         receiver = def_node.receiver
-        if receiver.nil?
-          return nil unless @resolvable
+        return own_method_scope(method_name) if receiver.nil?
 
-          return format_scope(@namespace, @singleton ? "." : "#", method_name)
-        end
-
-        target = unwrap_parens(receiver)
-        resolved = target ? resolve_singleton_namespace(target) : nil # rbymtnts:disable conditional -- Steep type narrowing (resolve_singleton_namespace returns nil for nil)
+        resolved = resolve_singleton_namespace(unwrap_parentheses(receiver))
         resolved ? format_scope(resolved, ".", method_name) : nil
       end
 
       def resolve_singleton_namespace(target)
         if target.is_a?(Prism::SelfNode)
-          (@resolvable && !@singleton && !@in_def && !@concern_included) ? @namespace : nil
+          self_namespace
         else
           resolve_constant_target(target)
         end
@@ -137,14 +101,11 @@ module Rbymtnts
         when :absolute
           segments
         when :relative
-          (@resolvable && !@singleton && @namespace.empty?) ? segments : nil
+          relative_constant_namespace(segments)
         end
       end
 
       def extract_constant_segments(node)
-        return [:relative, [Mutation.utf8_display(node.name.to_s)]] if node.is_a?(Prism::ConstantReadNode)
-        return [:dynamic, []] unless node.is_a?(Prism::ConstantPathNode) # rbymtnts:disable conditional -- early return equivalent to else branch returning [:dynamic, []]
-
         segments = [] #: Array[String]
         current = node #: Prism::Node?
         while current.is_a?(Prism::ConstantPathNode)
@@ -164,21 +125,77 @@ module Rbymtnts
           [:dynamic, []]
         end
       end
+    end
 
-      def unwrap_parens(node)
-        current = node #: Prism::Node?
-        while current.is_a?(Prism::ParenthesesNode)
-          body = current.body
-          if body.is_a?(Prism::StatementsNode)
-            return nil unless body.body.size == 1
+    # Inside a block, or a class or singleton class whose target is unknown.
+    class Unresolvable < Scope
+    end
 
-            current = body.body.first # rbymtnts:disable method_call -- size == 1 makes first and last identical
-          else
-            current = body
-          end
-        end
-        current
+    # Base of the states where a def without a receiver belongs to a known namespace.
+    class MethodOwner < Scope
+      attr_reader :namespace
+
+      def initialize(namespace, method_scope)
+        super(method_scope)
+        @namespace = namespace.map { |segment| Mutation.utf8_display(segment).freeze }.freeze
       end
+
+      private
+
+      def def_body(method_scope)
+        self.class.new(@namespace, method_scope)
+      end
+
+      def own_method_scope(method_name)
+        format_scope(@namespace, "#", method_name)
+      end
+    end
+
+    # The body of a class or module, or the top level.
+    class Namespace < MethodOwner
+      def enter_concern_block(kind)
+        (kind == :included) ? ConcernIncluded.new(@namespace, @method_scope) : Singleton.new(@namespace, @method_scope)
+      end
+
+      private
+
+      def def_body(method_scope)
+        InDef.new(@namespace, method_scope)
+      end
+
+      def self_namespace
+        @namespace
+      end
+
+      # Inside a namespace, the lookup could find the constant in any enclosing one.
+      def relative_constant_namespace(segments)
+        @namespace.empty? ? segments : nil
+      end
+
+      def nested_namespace(segments)
+        @namespace + segments
+      end
+    end
+
+    # The body of a def, where `self` is not taken to be the namespace.
+    class InDef < Namespace
+      private
+
+      def self_namespace
+      end
+    end
+
+    # The body of `class << target`, or of a concern's `class_methods` block.
+    class Singleton < MethodOwner
+      private
+
+      def own_method_scope(method_name)
+        format_scope(@namespace, ".", method_name)
+      end
+    end
+
+    # The body of a concern's `included` block, where `self` is the including class.
+    class ConcernIncluded < MethodOwner
     end
 
     def self.each_node_with_scope(root)
@@ -233,11 +250,7 @@ module Rbymtnts
     end
 
     def self.register_concern_blocks(module_node, concern_blocks)
-      concern_block_calls(module_node).each do |call|
-        block = call.block
-        kind = (call.name == :included) ? :included : :class_methods #: :included | :class_methods
-        concern_blocks[block] = kind if block.is_a?(Prism::BlockNode) # rbymtnts:disable conditional -- Steep type narrowing (concern_block_call? already requires Prism::BlockNode)
-      end
+      extract_concern_blocks(module_node).each_value { |block, kind| concern_blocks[block] = kind }
     end
     private_class_method :register_concern_blocks
 

@@ -248,72 +248,28 @@ module Rbymtnts
         return durations
       end
 
-      worker_error = nil #: Exception?
-      interrupted_error = nil #: InterruptedError?
-      aborted = false
-      state_mutex = Mutex.new
-      threads = [] #: Array[Thread]
-      joined = false # rbymtnts:disable boolean -- abort cleanup guard when worker raises non-StandardError or main thread aborts
-
-      begin
-        workspaces.each_with_index do |workspace, idx|
-          thread = Thread.new do
-            handled = false
-            begin
-              assignments.fetch(idx).reverse_each do |test_command|
-                result = run_baseline(
-                  test_command,
-                  workspace,
-                  worker_number: idx + 1,
-                  timeout: @config.timeout,
-                  failure_context: " on worker #{idx + 1}"
-                )
-                durations.record(test_command, result.duration)
-              end
-              handled = true
-            rescue InterruptedError => e
-              state_mutex.synchronize { interrupted_error ||= e }
-              handled = true # rbymtnts:disable boolean -- concurrent non-StandardError worker abort coordination
-            rescue StandardError, ScriptError => e
-              first_error = state_mutex.synchronize do
-                if worker_error.nil? # rbymtnts:disable conditional -- dedup concurrent worker errors
-                  worker_error = e
-                  true
-                else
-                  false # rbymtnts:disable boolean -- dedup concurrent worker errors
-                end
-              end
-              cancel_command_runner(signal_name: "TERM", force: false) if first_error # rbymtnts:disable conditional, boolean, string_literal -- dedup concurrent cancellation; graceful TERM before KILL; signal_name is internal while worker_error takes precedence
-              handled = true # rbymtnts:disable boolean -- concurrent non-StandardError worker abort coordination
-            ensure
-              unless handled
-                first_abort = state_mutex.synchronize do
-                  if !aborted && worker_error.nil? # rbymtnts:disable conditional, logical -- true/|| branch dedups concurrent worker aborts
-                    aborted = true # rbymtnts:disable boolean -- dedup concurrent worker aborts
-                    true
-                  else
-                    false # rbymtnts:disable boolean -- dedup concurrent worker aborts
-                  end
-                end
-                cancel_command_runner(signal_name: "TERM", force: false) if first_abort # rbymtnts:disable conditional, boolean, string_literal -- true branch dedups concurrent cancellation; graceful TERM before KILL; signal_name is internal during abort
-              end
-            end
-          end
-          thread.report_on_exception = false # rbymtnts:disable boolean -- stderr hygiene only
-          threads << thread
+      run_workers(workspaces) do |_group, workspace, idx|
+        assignments.fetch(idx).reverse_each do |test_command|
+          result = run_baseline(
+            test_command,
+            workspace,
+            worker_number: idx + 1,
+            timeout: @config.timeout,
+            failure_context: " on worker #{idx + 1}"
+          )
+          durations.record(test_command, result.duration)
         end
-
-        threads.each(&:join)
-        joined = true
-      ensure
-        cleanup_aborted_threads(threads) unless joined # rbymtnts:disable conditional -- abort cleanup guard when worker raises non-StandardError or main thread aborts
       end
 
-      check_cancelled!
-      raise worker_error if worker_error
-      raise interrupted_error if interrupted_error
-
       durations
+    end
+
+    def run_workers(workspaces)
+      group = WorkerGroup.new(on_abort: -> { cancel_command_runner(signal_name: "TERM", force: false) })
+      group.run(workspaces.size) { |idx| yield group, workspaces.fetch(idx), idx }
+
+      check_cancelled!
+      group.raise_failure
     end
 
     def run_baseline(test_command, workspace, worker_number:, timeout:, failure_context: "")
@@ -405,7 +361,7 @@ module Rbymtnts
 
       begin
         count.times do |idx|
-          thread = Thread.new do
+          threads << QuietThread.start do
             handled = false
             begin
               ws = Workspace.clone_from(source_dir, check_cancelled: clone_check_cancelled)
@@ -429,8 +385,6 @@ module Rbymtnts
               state_mutex.synchronize { aborted = true } unless handled
             end
           end
-          thread.report_on_exception = false # rbymtnts:disable boolean -- stderr hygiene only
-          threads << thread
         end
 
         threads.each(&:join)
@@ -470,13 +424,12 @@ module Rbymtnts
 
       begin
         workspaces.each do |workspace|
-          thread = Thread.new(workspace) do |ws|
-            ws.cleanup
+          thread = QuietThread.start do
+            workspace.cleanup
           rescue StandardError, ScriptError => e
             state_mutex.synchronize { first_error ||= e }
           end
           started_count += 1
-          thread.report_on_exception = false # rbymtnts:disable boolean -- stderr hygiene only
           threads << thread
         rescue ThreadError
           started_count += 1
@@ -556,97 +509,31 @@ module Rbymtnts
       queue = MutationQueue.new(mutations, command_by_file, assignments)
 
       total = mutations.size
-      results = Array.new(total) #: Array[MutationResult?]
-      completed = 0
-      worker_error = nil #: Exception?
-      interrupted_error = nil #: InterruptedError?
-      aborted = false
-      state_mutex = Mutex.new
-      threads = [] #: Array[Thread]
-      joined = false # rbymtnts:disable boolean -- abort cleanup guard when worker raises non-StandardError or main thread aborts
+      results = {} #: Hash[Integer, MutationResult]
+      results_mutex = Mutex.new
 
-      begin
-        workspaces.each_with_index do |workspace, idx|
-          env = worker_env(idx + 1)
-          last_command = assignments.fetch(idx).first
-          thread = Thread.new do
-            handled = false
-            begin
-              while (item = queue.pop(idx))
-                break if cancelled? || state_mutex.synchronize { aborted || !worker_error.nil? || !interrupted_error.nil? } # rbymtnts:disable conditional, logical -- concurrent early-stop race check (queue.clear also drains)
+      run_workers(workspaces) do |group, workspace, idx|
+        env = worker_env(idx + 1)
+        last_command = assignments.fetch(idx).first
+        while (item = queue.pop(idx))
+          break if cancelled? || group.stopping?
 
-                index, mutation, test_command = item
-                if test_command != last_command
-                  rerun_baseline(test_command, workspace, durations, worker_number: idx + 1, multi_worker: true)
-                end
-                last_command = test_command
-                timeout = compute_timeout(durations.fetch(test_command))
-                result = run_mutation(mutation, sources.fetch(mutation.file_path), test_command, workspace, timeout, env)
-                jsonl&.write_mutation(result)
-                state_mutex.synchronize do
-                  results[index] = result
-                  completed += 1
-                  @progress&.mutation_finished(completed: completed, total: total, result: result)
-                end
-              end
-              handled = true
-            rescue InterruptedError => e
-              state_mutex.synchronize { interrupted_error ||= e }
-              handled = true # rbymtnts:disable boolean -- concurrent non-StandardError worker abort coordination
-            rescue StandardError, ScriptError => e
-              first_error = state_mutex.synchronize do
-                if worker_error.nil? # rbymtnts:disable conditional -- dedup concurrent worker errors
-                  worker_error = e
-                  true
-                else
-                  false # rbymtnts:disable boolean -- dedup concurrent worker errors
-                end
-              end
-              if first_error # rbymtnts:disable conditional -- dedup concurrent worker errors
-                queue.clear
-                cancel_command_runner(signal_name: "TERM", force: false) # rbymtnts:disable boolean, string_literal -- graceful TERM before KILL; signal_name is internal while worker_error takes precedence
-              end
-              handled = true # rbymtnts:disable boolean -- concurrent non-StandardError worker abort coordination
-            ensure
-              unless handled
-                first_abort = state_mutex.synchronize do
-                  if !aborted && worker_error.nil? # rbymtnts:disable conditional, logical -- true/|| branch dedups concurrent worker aborts
-                    aborted = true # rbymtnts:disable boolean -- dedup concurrent worker aborts
-                    true
-                  else
-                    false # rbymtnts:disable boolean -- dedup concurrent worker aborts
-                  end
-                end
-                if first_abort # rbymtnts:disable conditional -- true branch dedups concurrent worker aborts
-                  queue.clear
-                  cancel_command_runner(signal_name: "TERM", force: false) # rbymtnts:disable boolean, string_literal -- graceful TERM before KILL; signal_name is internal during abort
-                end
-              end
-            end
+          index, mutation, test_command = item
+          if test_command != last_command
+            rerun_baseline(test_command, workspace, durations, worker_number: idx + 1, multi_worker: true)
           end
-          thread.report_on_exception = false # rbymtnts:disable boolean -- stderr hygiene only
-          threads << thread
+          last_command = test_command
+          timeout = compute_timeout(durations.fetch(test_command))
+          result = run_mutation(mutation, sources.fetch(mutation.file_path), test_command, workspace, timeout, env)
+          jsonl&.write_mutation(result)
+          results_mutex.synchronize do
+            results[index] = result
+            @progress&.mutation_finished(completed: results.size, total: total, result: result)
+          end
         end
-
-        threads.each(&:join)
-        joined = true # rbymtnts:disable boolean -- abort cleanup guard when worker raises non-StandardError or main thread aborts
-      ensure
-        cleanup_aborted_threads(threads, queue: queue) unless joined # rbymtnts:disable conditional -- abort cleanup guard when worker raises non-StandardError or main thread aborts
       end
 
-      check_cancelled!
-      raise worker_error if worker_error
-      raise interrupted_error if interrupted_error
-
-      results.map { |result| result || raise(ExecutionError, "Missing mutation result") } # rbymtnts:disable method_call, string_literal -- Steep narrowing from Array[MutationResult?] after all workers complete
-    end
-
-    def cleanup_aborted_threads(threads, queue: nil)
-      queue&.clear
-      cancel_command_runner(signal_name: "TERM", force: false)
-      threads.each do |thread|
-        sleep(CommandRunner::POLL_INTERVAL) while thread.alive?
-      end
+      Array.new(total) { |index| results.fetch(index) }
     end
 
     def run_mutation(mutation, source_bytes, test_command, workspace, timeout, env)
@@ -673,10 +560,9 @@ module Rbymtnts
       reset_signal_state
       reset_command_runner_cancellation
 
-      read_io, write_io = IO.pipe
-      monitor = nil #: Thread?
-      previous_handlers = {} #: Hash[String, untyped]
-      begin
+      IO.pipe do |read_io, write_io|
+        monitor = nil #: Thread?
+        previous_handlers = {} #: Hash[String, untyped]
         monitor = start_signal_monitor(read_io)
         committing_summary = false
         SIGNAL_BYTES.each do |sig_name, byte|
@@ -713,24 +599,22 @@ module Rbymtnts
             Signal.trap(sig_name, handler)
           end
         ensure
+          # The monitor ends when it reads EOF.
+          write_io.close
           begin
-            write_io.close unless write_io.closed? # rbymtnts:disable conditional -- false branch equivalent (double-close guard; true branch deadlocks monitor.join)
-            begin
-              monitor&.join # rbymtnts:disable safe_navigation -- Steep/ThreadError nil-monitor guard
-            rescue
-              nil
-            end
-          ensure
-            read_io.close unless read_io.closed? # rbymtnts:disable conditional -- false branch equivalent (double-close guard)
-            reset_signal_state
-            reset_command_runner_cancellation
+            monitor&.join # rbymtnts:disable safe_navigation -- Steep/ThreadError nil-monitor guard
+          rescue
+            nil
           end
         end
       end
+    ensure
+      reset_signal_state
+      reset_command_runner_cancellation
     end
 
     def start_signal_monitor(read_io)
-      thread = Thread.new do
+      QuietThread.start do
         cancel_thread = nil #: Thread?
         first = true
         while (byte = read_io.getc)
@@ -739,9 +623,7 @@ module Rbymtnts
             first = false
             @signal_mutex.synchronize { @interrupted_signal ||= sig }
             cancel_thread = begin
-              t = Thread.new { cancel_command_runner(signal_name: sig, force: false) }
-              t.report_on_exception = false # rbymtnts:disable boolean -- stderr hygiene only
-              t
+              QuietThread.start { cancel_command_runner(signal_name: sig, force: false) }
             rescue ThreadError
               cancel_command_runner(signal_name: sig, force: false) # rbymtnts:disable boolean -- ThreadError fallback
               nil
@@ -758,8 +640,6 @@ module Rbymtnts
           nil
         end
       end
-      thread.report_on_exception = false # rbymtnts:disable boolean -- stderr hygiene only
-      thread
     end
 
     def notify_interrupted(sig)

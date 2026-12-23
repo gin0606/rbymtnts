@@ -62,6 +62,8 @@ module Rbymtnts
     def self.build: (Array[String] names, ?rails_controller_superclasses: Array[String]) -> Array[_Mutator]
 
     module BinaryOperator
+      include NodeUnwrapping
+
       private
 
       def mutate_binary_call: (
@@ -86,11 +88,40 @@ module Rbymtnts
       def shadowable_call?: (Prism::CallNode node) -> bool
     end
 
-    module HeredocGuard
+    module NodeUnwrapping
       private
 
+      def unwrap_parentheses: (Prism::Node node) -> Prism::Node
+                            | (nil node) -> nil
+                            | (Prism::Node? node) -> Prism::Node?
+      def sole_element: (Array[Prism::Node] nodes) -> Prism::Node?
+    end
+
+    module HeredocGuard
+      # Byte offsets of the start of the opening, and the start and end of the closing.
+      type heredoc_span = [Integer, Integer, Integer]
+
+      private
+
+      def collect_heredocs: (Prism::Node root) -> Array[heredoc_span]
+      def subtree_nodes: (Prism::Node root) -> Array[Prism::Node]
+      def heredoc_spans: (Array[Prism::Node] nodes) -> Array[heredoc_span]
+      def deletes_heredoc_closing?: (Prism::Location location, Array[heredoc_span] heredocs) -> bool
       def contains_heredoc?: (Prism::Node root) -> bool
-      def heredoc_node?: (Prism::Node node) -> bool
+      def heredoc_node?: (Prism::Node? node) -> bool
+      def heredoc_locations: (Prism::Node? node) -> [Prism::Location, Prism::Location]?
+    end
+
+    module ProgramHeredocs
+      include HeredocGuard
+
+      @heredocs: Array[HeredocGuard::heredoc_span]?
+      @program_nodes: Set[Prism::Node]?
+
+      private
+
+      def record_program_heredocs: (Prism::ProgramNode program, Class node_class) -> void
+      def program_heredocs_for: (Prism::Node node) -> Array[HeredocGuard::heredoc_span]?
     end
 
     module LexicalScope
@@ -246,7 +277,8 @@ module Rbymtnts
       ACTIVE_MODEL_CALLBACK_MODULES: Array[Array[Symbol]]
       CONTROLLER_PATH_PREFIX: String
       CONCERN_MODULE: Array[Symbol]
-      CONCERN_BLOCK_NAMES: Array[Symbol]
+      type concern_block = [Prism::BlockNode, :included | :class_methods]
+
 
       @rails_controller_superclasses: Array[Array[Symbol]]?
       @rails_file_path: String?
@@ -274,16 +306,17 @@ module Rbymtnts
       def rails_controller_concern?: (Prism::Node node) -> bool
       def model_declaration_statements: (Prism::Node node) -> Array[Prism::Node]
       def rails_declaration_statements: (Prism::Node node) { (Prism::ClassNode klass) -> bool } -> Array[Prism::Node]
-      def concern_block_calls: (Prism::Node node) -> Array[Prism::CallNode]
-      def block_statements: (Prism::CallNode call) -> Array[Prism::Node]
+      def included_blocks: (Prism::Node node) -> Array[Prism::BlockNode]
+      def extract_concern_blocks: (Prism::Node node) -> Hash[Prism::Node, concern_block]
       def concern_extend?: (Prism::CallNode call) -> bool
-      def concern_block_call?: (Prism::CallNode call) -> bool
+      def extract_concern_block: (Prism::CallNode call) -> concern_block?
       def constant_path_segments: (Prism::Node? node) -> Array[Symbol]?
       def constant_path?: (Prism::Node? node, Array[Symbol] segments) -> bool
     end
 
     module ClassDeclaration
       include HeredocGuard
+      include NodeUnwrapping
       include RailsContext
 
       private
@@ -292,7 +325,6 @@ module Rbymtnts
       def declaration_statements: (Prism::Node node) -> Array[Prism::Node]
       def declaration_call?: (Prism::CallNode node, Array[Symbol] names) -> bool
       def mutate_declaration_removals: (Prism::Node node, Array[Symbol] names) -> Array[[Prism::Location, String]]
-      def unwrap_parentheses: (Prism::Node? node) -> Prism::Node?
     end
 
     class Boolean
@@ -304,6 +336,7 @@ module Rbymtnts
 
     class Conditional
       include HeredocGuard
+      include NodeUnwrapping
 
       NAME: String
       PRECEDING_ADJACENT_BYTE: Regexp
@@ -354,18 +387,20 @@ module Rbymtnts
     end
 
     module NilBody
+      include HeredocGuard
+      include NodeUnwrapping
+
       TRAILING_SEPARATOR: Regexp
 
       private
 
-      def nil_only_body?: (Prism::Node root, allow_return: bool) -> bool
-      def push_exit_nil_target: ((Prism::ReturnNode | Prism::NextNode) exit_node, Array[Prism::Node] stack) -> bool
-      def push_begin_nil_targets: (Prism::BeginNode begin_node, Array[Prism::Node] stack) -> void
-      def body_nil_span: (Prism::Node owner_node, Prism::Node body, Prism::Location? closing_loc) -> Prism::Location?
+      def nil_only_body?: (Prism::Node? root, allow_return: bool) -> bool
+      def push_exit_nil_target: ((Prism::ReturnNode | Prism::NextNode) exit_node, Array[Prism::Node?] stack) -> bool
+      def push_begin_nil_targets: (Prism::BeginNode begin_node, Array[Prism::Node?] stack) -> void
+      def body_nil_span: (Prism::Node owner_node, Prism::Node? body, Prism::Location? closing_loc) -> Prism::Location?
       def statements_nil_span: (Prism::Node owner_node, Prism::StatementsNode body, Prism::Location? closing_loc) -> Prism::Location?
       def implicit_begin_span: (Prism::BeginNode body) -> Prism::Location?
-      def max_heredoc_closing_offset: (Prism::Node root) -> (Integer | :unclosed | nil)
-      def heredoc_locations: (Prism::Node node) -> ([Prism::Location, Prism::Location] | :unclosed | nil)
+      def max_heredoc_closing_offset: (Prism::Node root) -> Integer?
       def trim_trailing_line_break: (Prism::Node owner_node, Integer end_offset) -> Integer
     end
 
@@ -380,70 +415,57 @@ module Rbymtnts
 
     class BlockBody
       include NilBody
+      include ProgramHeredocs
 
       NAME: String
 
-      @heredocs: Array[[Integer, Integer, Integer]]
-      @program_defs: Set[Prism::DefNode]?
-
-      def initialize: () -> void
       def name: () -> String
       def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
 
       private
 
-      def record_program: (Prism::ProgramNode program) -> void
-      def mutate_block: ((Prism::BlockNode | Prism::LambdaNode) node, Array[[Integer, Integer, Integer]] heredocs) -> [Prism::Location, String]?
+      def mutate_block: ((Prism::BlockNode | Prism::LambdaNode) node, Array[HeredocGuard::heredoc_span] heredocs) -> [Prism::Location, String]?
       def implicit_parameters?: ((Prism::BlockNode | Prism::LambdaNode) node) -> bool
       def format_replacement: ((Prism::BlockNode | Prism::LambdaNode) node, Prism::Location location) -> String
-      def collect_heredocs: (Prism::Node root, ?defs: Set[Prism::DefNode]?) -> Array[[Integer, Integer, Integer]]
-      def crosses_outer_heredoc?: (Prism::Location location, Array[[Integer, Integer, Integer]] heredocs) -> bool
+      def crosses_outer_heredoc?: (Prism::Location location, Array[HeredocGuard::heredoc_span] heredocs) -> bool
     end
 
     class DefaultArgument
-      include HeredocGuard
       include LexicalScope
+      include ProgramHeredocs
 
       NAME: String
       TRAILING_COMMA: Regexp
       LINE_BREAK: Regexp
 
-      @heredocs: Array[[Integer, Integer]]
-      @program_defs: Set[Prism::DefNode]?
-
-      def initialize: () -> void
       def name: () -> String
       def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
 
       private
 
-      def record_program: (Prism::ProgramNode program) -> void
       def collect_optional_mutations: (
         Prism::DefNode def_node,
         Prism::ParametersNode parameters,
         LexicalScope::Index index,
-        Array[[Integer, Integer]] heredocs,
+        Array[HeredocGuard::heredoc_span] heredocs,
         Array[[Prism::Location, String]] mutations
       ) -> void
       def collect_keyword_mutations: (
         Prism::DefNode def_node,
         Prism::ParametersNode parameters,
         LexicalScope::Index index,
-        Array[[Integer, Integer]] heredocs,
+        Array[HeredocGuard::heredoc_span] heredocs,
         Array[[Prism::Location, String]] mutations
       ) -> void
       def mutate_parameter: (
         Prism::DefNode def_node,
         (Prism::OptionalParameterNode | Prism::OptionalKeywordParameterNode) param,
         LexicalScope::Index index,
-        Array[[Integer, Integer]] heredocs,
+        Array[HeredocGuard::heredoc_span] heredocs,
         keyword: bool
       ) -> [Prism::Location, String]?
       def following_comma_offset: (Prism::Location def_location, Integer from_offset, Integer limit_offset) -> Integer?
       def line_breaks: (Prism::Location location) -> String
-      def collect_heredocs: (Prism::Node root, ?defs: Set[Prism::DefNode]?) -> Array[[Integer, Integer]]
-      def heredoc_span: (Prism::Node node) -> [Integer, Integer]?
-      def crosses_outer_heredoc?: (Prism::Location location, Array[[Integer, Integer]] heredocs) -> bool
     end
 
     class MethodCall
@@ -687,6 +709,7 @@ module Rbymtnts
     end
 
     class StatementRemoval
+      include HeredocGuard
       include LexicalScope
 
       NAME: String
@@ -724,8 +747,7 @@ module Rbymtnts
       ) -> void
       def removable_statement?: (Prism::Node node) -> bool
       def outer_heredoc_line: (Prism::DefNode def_node) -> Integer?
-      def collect_heredocs: (Prism::Node root) -> Array[[Integer, Integer?, Integer?]]
-      def heredoc_safe?: (Prism::Location location, Array[[Integer, Integer?, Integer?]] heredocs, Integer? outer_line) -> bool
+      def heredoc_safe?: (Prism::Location location, Array[HeredocGuard::heredoc_span] heredocs, Integer? outer_line) -> bool
     end
 
     class AliasSwap
@@ -1085,19 +1107,14 @@ module Rbymtnts
 
     module RescueRemoval
       include LayoutKeeping
-
-      @heredocs: Array[[Integer, Integer]]?
-      @program_nodes: Set[Prism::Node]?
+      include ProgramHeredocs
 
       private
 
-      def record_program_heredocs: (Prism::ProgramNode program, Class node_class) -> void
-      def program_heredocs_for: (Prism::Node node) -> Array[[Integer, Integer]]?
-      def heredoc_closing_span: (Prism::Node node) -> [Integer, Integer]?
       def crosses_heredoc?: (
         Prism::Location del_loc,
         Prism::Location owner_loc,
-        Array[[Integer, Integer]]? heredocs
+        Array[HeredocGuard::heredoc_span]? heredocs
       ) -> bool
     end
 
@@ -1117,7 +1134,7 @@ module Rbymtnts
         Prism::RescueNode node,
         Integer idx,
         String source_bytes,
-        Array[[Integer, Integer]]? heredocs
+        Array[HeredocGuard::heredoc_span]? heredocs
       ) -> [Prism::Location, String]?
       def removal_candidates: (Prism::RescueNode node, Integer idx) -> Array[[Prism::Location, String]]
       def first_exception_candidates: (
@@ -1166,7 +1183,7 @@ module Rbymtnts
       def remove_clause: (
         Prism::RescueNode clause,
         LexicalScope::Index index,
-        Array[[Integer, Integer]]? heredocs,
+        Array[HeredocGuard::heredoc_span]? heredocs,
         Prism::Node? return_scope
       ) -> [Prism::Location, String]?
       def rescue_body_non_target?: (Prism::RescueNode clause, Prism::Node? return_scope) -> bool
@@ -1331,6 +1348,7 @@ module Rbymtnts
 
     class RailsArOrder
       include HeredocGuard
+      include NodeUnwrapping
 
       type sql_token = Symbol | SqlWordToken
       type sql_span = [Prism::StringNode, Integer, Integer]
@@ -1364,7 +1382,6 @@ module Rbymtnts
 
       private
 
-      def unwrap_parens: (Prism::Node node) -> Prism::Node
       def mutate_order_argument: (Prism::Node argument) -> Array[[Prism::Location, String]]
       def mutate_arel_sql_call: (Prism::CallNode call) -> Array[[Prism::Location, String]]
       def mutate_hash_elements: (Prism::KeywordHashNode | Prism::HashNode hash_node) -> Array[[Prism::Location, String]]
@@ -1472,6 +1489,7 @@ module Rbymtnts
 
     class RailsArQuery
       include ChainRemoval
+      include NodeUnwrapping
 
       NAME: String
 
@@ -1481,11 +1499,11 @@ module Rbymtnts
       private
 
       def target_call?: (Prism::CallNode call) -> bool
-      def where_not_call?: (Prism::CallNode call) -> bool
+      def extract_negated_where: (Prism::CallNode call) -> Prism::CallNode?
       def chain_removal_call?: (Prism::CallNode call) -> bool
       def single_positional_argument?: (Prism::ArgumentsNode? arguments) -> bool
       def positional_argument?: (Prism::Node node) -> bool
-      def mutate_where_not: (Prism::CallNode node, ChainRemoval::CallContext context) -> Array[[Prism::Location, String]]
+      def mutate_where_not: (Prism::CallNode node, Prism::CallNode where_call, ChainRemoval::CallContext context) -> Array[[Prism::Location, String]]
       def where_not_removal_target: (
         Prism::Location location,
         Prism::Location where_msg,
@@ -1498,6 +1516,7 @@ module Rbymtnts
 
     class MethodChainRemoval
       include ChainRemoval
+      include NodeUnwrapping
 
       NAME: String
       TARGET_NAMES: Array[Symbol]
@@ -1508,7 +1527,6 @@ module Rbymtnts
       private
 
       def target_call?: (Prism::CallNode call) -> bool
-      def heredoc_receiver?: (Prism::Node? node) -> bool
     end
 
     module RailsOptionMutation : Object, ClassDeclaration
@@ -1637,6 +1655,7 @@ module Rbymtnts
     end
 
     class RailsHttpStatus
+      include NodeUnwrapping
       include RailsContext
 
       NAME: String
@@ -1661,9 +1680,8 @@ module Rbymtnts
       def record_target_calls: (Prism::ProgramNode program) -> Set[Prism::Node]
       def controller_method_bodies: (Prism::ProgramNode program) -> Array[Prism::Node]
       def extract_scope_bodies: (Prism::Node node) -> Array[Prism::Node]
-      def included_blocks: (Prism::ModuleNode module_node) -> Set[Prism::Node]
-      def scope_method_bodies: (Prism::Node? root_body, ?Set[Prism::Node]? included_blocks) -> Array[Prism::Node]
-      def nested_scope_boundary?: (Prism::Node node, Set[Prism::Node]? included_blocks) -> bool
+      def scope_method_bodies: (Prism::Node? root_body, ?Array[Prism::BlockNode]? included_blocks) -> Array[Prism::Node]
+      def nested_scope_boundary?: (Prism::Node node, Array[Prism::BlockNode]? included_blocks) -> bool
       def collect_response_calls: (Prism::Node method_body, Set[Prism::Node] targets) -> void
       def target_response_call?: (Prism::CallNode call) -> bool
       def mutate_response_call: (Prism::CallNode call) -> Array[[Prism::Location, String]]
@@ -1672,7 +1690,6 @@ module Rbymtnts
       def mutate_head_pair_arguments: (Prism::Node? first, Prism::Node? second) -> Array[[Prism::Location, String]]
       def mutate_status_hash: (Prism::Node? node) -> Array[[Prism::Location, String]]
       def mutate_status_symbol: (Prism::SymbolNode symbol_node) -> Array[[Prism::Location, String]]
-      def unwrap_parentheses: (Prism::Node? node) -> Prism::Node?
     end
   end
 

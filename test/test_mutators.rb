@@ -98,9 +98,14 @@ class TestMutators < Minitest::Test
     spaced_parens = generator.generate("lib/spaced.rb", "if (true)\n  1\nend\nunless (false)\n  2\nend\n")
     assert_equal ["false", "true"], spaced_parens.map(&:replacement)
 
+    nested_parens = Prism.parse("if ((true)); 1; end").value.statements.body.first
+    assert_equal ["false"], Rbymtnts::Mutators::Conditional.new.mutate(nested_parens).map(&:last)
+
     # Multi-statement and empty parens are not treated as boolean literals
-    multi_parens = Prism.parse("if (a; b); 1; end").value.statements.body.first
-    assert_equal ["true", "false"], Rbymtnts::Mutators::Conditional.new.mutate(multi_parens).map(&:last)
+    ["(a; b)", "(true; b)", "(a; true)"].each do |predicate|
+      multi_parens = Prism.parse("if #{predicate}; 1; end").value.statements.body.first
+      assert_equal ["true", "false"], Rbymtnts::Mutators::Conditional.new.mutate(multi_parens).map(&:last), predicate
+    end
     empty_parens = Prism.parse("if (); 1; end").value.statements.body.first
     assert_equal ["true", "false"], Rbymtnts::Mutators::Conditional.new.mutate(empty_parens).map(&:last)
   end
@@ -3370,6 +3375,18 @@ class TestMutators < Minitest::Test
       outer_mutations.first.apply(outer_heredoc_source)
   end
 
+  def test_statement_removal_skips_calls_whose_interpolated_heredoc_body_would_be_left_behind
+    generator = Rbymtnts::Generator.for_mutators(["statement_removal"])
+
+    # Without the call, the interpolation line reads as a comment and the terminator as a constant,
+    # so the result still parses and only the heredoc check rejects it.
+    ["log.push(<<~TXT)", "log.push(<<~`TXT`)", "log.push <<~TXT"].each do |call|
+      source = "def f(log, x)\n  #{call}\n    \#{x}\n  TXT\n  log.flush\n  x\nend\n"
+      assert Prism.parse_success?(source.sub(call, ""), version: Rbymtnts::Generator::PRISM_VERSION)
+      assert_equal ["log.flush"], generator.generate("lib/interpolated_heredoc.rb", source).map(&:original), call
+    end
+  end
+
   def test_statement_removal_visits_nested_expressions_in_control_positions_and_skips_modifier_loops_directly
     source = <<~RUBY
       class ControlPositions
@@ -4534,7 +4551,7 @@ class TestMutators < Minitest::Test
     include Rbymtnts::Mutators::RailsContext
 
     public :rails_model_class?, :rails_controller_class?, :rails_concern?, :rails_controller_concern?,
-      :concern_block_calls, :block_statements
+      :extract_concern_blocks
   end
 
   def test_rails_context_recognizes_models_and_controllers_by_explicit_direct_superclass
@@ -4739,7 +4756,7 @@ class TestMutators < Minitest::Test
     end
   end
 
-  def test_rails_context_returns_concern_blocks_in_source_order_with_their_direct_statements
+  def test_rails_context_extracts_concern_blocks_and_kinds_in_source_order
     source = <<~RUBY
       module Trackable
         include BeforeExtend
@@ -4758,18 +4775,18 @@ class TestMutators < Minitest::Test
         self.included do
           include WithReceiver
         end
+        included(&block)
+        included
       end
     RUBY
 
     probe = RailsContextProbe.new
     concern = Prism.parse(source, version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first
-    calls = probe.concern_block_calls(concern)
-    assert_equal [[:included, 4], [:class_methods, 9], [:included, 13]], calls.map { |call| [call.name, call.location.start_line] }
-    assert_equal [["include First", "include Rescued"], ["attr_reader :second"], []],
-      calls.map { |call| probe.block_statements(call).map(&:slice) }
-    other_calls = Prism.parse("included(&block)\nincluded\n", version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body
-    assert_equal [[], []], other_calls.map { |call| probe.block_statements(call) }
-    assert_empty probe.concern_block_calls(Prism.parse("class Host\n  extend ActiveSupport::Concern\n  included { include A }\nend\n", version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first)
+    blocks = probe.extract_concern_blocks(concern)
+    assert_equal [[4, :included], [9, :class_methods], [13, :included]],
+      blocks.map { |call, (block, kind)| [call.location.start_line, kind] }
+    blocks.each { |call, (block, _kind)| assert_same call.block, block }
+    assert_empty probe.extract_concern_blocks(Prism.parse("class Host\n  extend ActiveSupport::Concern\n  included { include A }\nend\n", version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first)
   end
 
   def test_concern_included_and_class_methods_declarations_are_mutated_like_class_body_declarations
@@ -4823,6 +4840,8 @@ class TestMutators < Minitest::Test
           include InElse
         ensure
           include InEnsure
+        end
+        included do
         end
       end
     RUBY
@@ -5181,6 +5200,14 @@ class TestMutators < Minitest::Test
         included do
           validates :concern_note, presence: true
           validate { errors.add(:concern_flag, "set") if concern_flag }
+        rescue NameError
+          validates :concern_in_rescue, presence: true
+        else
+          validates :concern_in_else, presence: true
+        ensure
+          validates :concern_in_ensure, presence: true
+        end
+        included do
         end
       end
 
@@ -5223,7 +5250,10 @@ class TestMutators < Minitest::Test
       [44, "validates :legacy, presence: true"],
       [51, "validates :concern_note, presence: true"],
       [52, "validate { errors.add(:concern_flag, \"set\") if concern_flag }"],
-      [58, "validates_presence_of :braced"]
+      [54, "validates :concern_in_rescue, presence: true"],
+      [56, "validates :concern_in_else, presence: true"],
+      [58, "validates :concern_in_ensure, presence: true"],
+      [66, "validates_presence_of :braced"]
     ]
     assert_equal expected, mutations.map { |m| [m.start_line, m.original] }
     # Each declaration is removed whole, once, so options such as if:/on: are never removed on their own.
@@ -12063,6 +12093,22 @@ class TestMutators < Minitest::Test
       sjis_mutations.map { |m| m.apply(sjis_source.b) }
   end
 
+  def test_rails_ar_order_looks_only_through_parentheses_around_a_single_statement
+    generator = Rbymtnts::Generator.for_mutators(["rails_ar_order"])
+
+    ["order((({id: :desc})))", "order(id: ((:desc)))", 'order(Arel.sql((("id DESC"))))'].each do |source|
+      assert_equal 1, generator.generate("lib/nested.rb", source).size, source
+    end
+
+    [
+      "order(({id: :desc}; 1))", "order((1; {id: :desc}))",
+      "order(id: (:desc; 1))", "order(id: (1; :desc))", "order(id: ())",
+      'order(Arel.sql(("id DESC"; 1)))', 'order(Arel.sql((1; "id DESC")))', "order(Arel.sql(()))"
+    ].each do |source|
+      assert_equal [], generator.generate("lib/compound.rb", source), source
+    end
+  end
+
   def test_rails_ar_order_skips_column_names_blocks_and_non_order_calls
     source = <<~'RUBY'
       class ExcludedOrders
@@ -12596,6 +12642,8 @@ class TestMutators < Minitest::Test
             (relation.where).not(a: 1),
             relation.where.or(relation),
             relation.having.not(a: 1),
+            relation.having
+              .not(a: 1),
             relation.where.not,
             relation.where(a: 1).not(b: 2),
             relation.unscoped(true),
@@ -13768,7 +13816,7 @@ class TestMutators < Minitest::Test
               render(:edit, { status: :unprocessable_entity })
               render({ json: @order, **extra_render_opts, :status => :"accepted" })
               render "orders/error", "status": :'forbidden'
-              self.render plain: "ok", status: (%s(ok))
+              self.render plain: "ok", status: ((%s(ok)))
             end
 
             def destroy
@@ -14205,6 +14253,7 @@ class TestMutators < Minitest::Test
           render json: @order, status: :custom_non_http_symbol
           render json: @order, status: :"custom_non_http_symbol"
           render json: @order, status: (:created; :custom_non_http_symbol)
+          render json: @order, status: (:custom_non_http_symbol; :created)
 
           head
           head()
@@ -14215,6 +14264,7 @@ class TestMutators < Minitest::Test
           head :custom_non_http_symbol
           head :"custom_non_http_symbol"
           head (:created; :custom_non_http_symbol)
+          head (:custom_non_http_symbol; :created)
           head(:ok, :extra_arg)
           head(:ok, :extra_arg, status: :created)
           head(:ok, { a: 1 }, { b: 2 })

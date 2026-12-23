@@ -6,6 +6,7 @@ module Rbymtnts
   module Mutators
     class Conditional
       include HeredocGuard
+      include NodeUnwrapping
 
       NAME = "conditional"
       PRECEDING_ADJACENT_BYTE = /\A[A-Za-z0-9_]\z/n
@@ -54,17 +55,11 @@ module Rbymtnts
       end
 
       def boolean_literal_value(node)
-        case node
+        case unwrap_parentheses(node)
         when Prism::TrueNode
           true
         when Prism::FalseNode
           false
-        when Prism::ParenthesesNode
-          body = node.body
-          if body.is_a?(Prism::StatementsNode) && body.body.size == 1
-            first = body.body.first # rbymtnts:disable method_call -- size == 1 makes first and last identical
-            first ? boolean_literal_value(first) : nil # rbymtnts:disable conditional -- invariant guard (size == 1 guarantees non-nil element)
-          end
         end
       end
     end
