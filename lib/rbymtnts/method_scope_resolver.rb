@@ -250,11 +250,7 @@ module Rbymtnts
     end
 
     def self.register_concern_blocks(module_node, concern_blocks)
-      concern_block_calls(module_node).each do |call|
-        block = call.block
-        kind = (call.name == :included) ? :included : :class_methods #: :included | :class_methods
-        concern_blocks[block] = kind if block.is_a?(Prism::BlockNode) # rbymtnts:disable conditional -- Steep type narrowing (concern_block_call? already requires Prism::BlockNode)
-      end
+      extract_concern_blocks(module_node).each_value { |block, kind| concern_blocks[block] = kind }
     end
     private_class_method :register_concern_blocks
 

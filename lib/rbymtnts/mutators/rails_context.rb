@@ -24,7 +24,6 @@ module Rbymtnts
       ].freeze
       CONTROLLER_PATH_PREFIX = "app/controllers/"
       CONCERN_MODULE = %i[ActiveSupport Concern].freeze
-      CONCERN_BLOCK_NAMES = %i[included class_methods].freeze
 
       def self.parse_constant_path(value)
         utf8 = encode_utf8_string(value)
@@ -159,32 +158,32 @@ module Rbymtnts
         when Prism::ClassNode
           yield(node) ? extract_body_statements(node.body) : []
         else
-          concern_block_calls(node).select { |call| call.name == :included }.flat_map { |call| block_statements(call) }
+          included_blocks(node).flat_map { |block| extract_body_statements(block.body) }
         end
       end
 
-      # Returns the `included do ... end` and `class_methods do ... end` calls written directly in
-      # a module body after `extend ActiveSupport::Concern`, in source order.
-      def concern_block_calls(node)
-        return [] unless node.is_a?(Prism::ModuleNode)
+      def included_blocks(node)
+        extract_concern_blocks(node).values.filter_map { |block, kind| block if kind == :included }
+      end
 
-        calls = [] #: Array[Prism::CallNode]
+      # Returns the blocks of the `included do ... end` and `class_methods do ... end` calls written
+      # directly in a module body after `extend ActiveSupport::Concern`, keyed by the call, in source
+      # order.
+      def extract_concern_blocks(node)
+        blocks = {} #: Hash[Prism::Node, concern_block]
+        return blocks unless node.is_a?(Prism::ModuleNode)
+
         extended = false
         extract_body_statements(node.body).each do |stmt|
           next unless stmt.is_a?(Prism::CallNode) && stmt.receiver.nil?
 
           if concern_extend?(stmt)
             extended = true
-          elsif extended && concern_block_call?(stmt)
-            calls << stmt
+          elsif extended && (concern_block = extract_concern_block(stmt))
+            blocks[stmt] = concern_block
           end
         end
-        calls
-      end
-
-      def block_statements(call)
-        block = call.block
-        block.is_a?(Prism::BlockNode) ? extract_body_statements(block.body) : []
+        blocks
       end
 
       def concern_extend?(call)
@@ -194,8 +193,16 @@ module Rbymtnts
       end
 
       # `included` with an argument is Module#included itself, not a block registration.
-      def concern_block_call?(call)
-        CONCERN_BLOCK_NAMES.include?(call.name) && call.arguments.nil? && call.block.is_a?(Prism::BlockNode)
+      def extract_concern_block(call)
+        block = call.block
+        return nil unless call.arguments.nil? && block.is_a?(Prism::BlockNode)
+
+        case call.name
+        when :included
+          [block, :included]
+        when :class_methods
+          [block, :class_methods]
+        end
       end
 
       def constant_path_segments(node)

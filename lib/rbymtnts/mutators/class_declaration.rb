@@ -32,10 +32,10 @@ module Rbymtnts
           node.body
         end
 
-        concern_blocks = concern_block_calls(node)
+        concern_blocks = extract_concern_blocks(node)
         extract_body_statements(body).flat_map do |stmt|
-          concern_block = concern_blocks.find { |call| call.equal?(stmt) }
-          concern_block ? block_statements(concern_block) : [stmt]
+          block, _kind = concern_blocks[stmt]
+          block ? extract_body_statements(block.body) : [stmt]
         end
       end
 

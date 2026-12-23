@@ -13,7 +13,7 @@ module Rbymtnts
       private
 
       def nil_only_body?(root, allow_return:)
-        stack = [root] #: Array[Prism::Node]
+        stack = [root] #: Array[Prism::Node?]
         while (node = stack.pop)
           case node
           when Prism::NilNode

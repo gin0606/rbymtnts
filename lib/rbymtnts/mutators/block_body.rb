@@ -51,7 +51,7 @@ module Rbymtnts
         return nil if implicit_parameters?(node)
 
         body = node.body
-        return nil if body.nil? || nil_only_body?(body, allow_return: node.is_a?(Prism::LambdaNode)) # rbymtnts:disable logical_side_removal -- Steep type narrowing (nil_only_body?(nil) is true)
+        return nil if nil_only_body?(body, allow_return: node.is_a?(Prism::LambdaNode))
 
         location = body_nil_span(node, body, node.closing_loc)
         return nil unless location

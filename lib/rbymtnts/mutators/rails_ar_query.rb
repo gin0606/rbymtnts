@@ -22,7 +22,8 @@ module Rbymtnts
         context = chain_context(node) { |call| target_call?(call) }
         return [] unless context
 
-        where_not_call?(node) ? mutate_where_not(node, context) : mutate_ar_chain_removal(node, context)
+        where_call = extract_negated_where(node)
+        where_call ? mutate_where_not(node, where_call, context) : mutate_ar_chain_removal(node, context)
       end
 
       private
@@ -30,17 +31,20 @@ module Rbymtnts
       def target_call?(call)
         return false unless CALL_OPERATORS.include?(call.call_operator_loc&.slice) && call.block.nil?
 
-        where_not_call?(call) || chain_removal_call?(call)
+        !extract_negated_where(call).nil? || chain_removal_call?(call)
       end
 
-      def where_not_call?(call)
-        return false unless call.name == :not && !call.arguments.nil?
+      # Returns the `where` call of `where.not(...)`.
+      def extract_negated_where(call)
+        return nil unless call.name == :not && !call.arguments.nil?
 
         where_call = call.receiver
-        where_call.is_a?(Prism::CallNode) &&
+        return nil unless where_call.is_a?(Prism::CallNode) &&
           where_call.name == :where &&
           where_call.arguments.nil? &&
           where_call.block.nil?
+
+        where_call
       end
 
       def chain_removal_call?(call)
@@ -69,10 +73,7 @@ module Rbymtnts
           !node.is_a?(Prism::ForwardingArgumentsNode)
       end
 
-      def mutate_where_not(node, context)
-        where_call = node.receiver
-        return [] unless where_call.is_a?(Prism::CallNode) # rbymtnts:disable conditional -- Steep type narrowing (guaranteed by where_not_call?)
-
+      def mutate_where_not(node, where_call, context)
         where_msg = where_call.message_loc
         not_msg = node.message_loc
         return [] unless where_msg && not_msg # rbymtnts:disable conditional, logical, logical_side_removal -- Steep type narrowing (named CallNode always has message_loc)
@@ -86,7 +87,7 @@ module Rbymtnts
       def where_not_removal_target(location, where_msg, not_msg)
         gap_loc = span(location, where_msg.end_offset, not_msg.end_offset)
         if gap_loc.slice.start_with?("\r", "\n")
-          [span(location, where_msg.start_offset, not_msg.end_offset), where_msg.slice]
+          [span(location, where_msg.start_offset, not_msg.end_offset), "where"]
         else
           [gap_loc, ""]
         end

@@ -146,17 +146,6 @@ module Rbymtnts
         end
       end
 
-      def included_blocks(module_node)
-        blocks = Set.new.compare_by_identity #: Set[Prism::Node]
-        concern_block_calls(module_node).each do |call|
-          next unless call.name == :included
-
-          block = call.block
-          blocks.add(block) if block.is_a?(Prism::BlockNode) # rbymtnts:disable conditional -- Steep type narrowing (concern_block_call? already requires Prism::BlockNode)
-        end
-        blocks
-      end
-
       def scope_method_bodies(root_body, included_blocks = nil)
         bodies = [] #: Array[Prism::Node]
         stack = [root_body] #: Array[Prism::Node?]

@@ -277,7 +277,8 @@ module Rbymtnts
       ACTIVE_MODEL_CALLBACK_MODULES: Array[Array[Symbol]]
       CONTROLLER_PATH_PREFIX: String
       CONCERN_MODULE: Array[Symbol]
-      CONCERN_BLOCK_NAMES: Array[Symbol]
+      type concern_block = [Prism::BlockNode, :included | :class_methods]
+
 
       @rails_controller_superclasses: Array[Array[Symbol]]?
       @rails_file_path: String?
@@ -305,10 +306,10 @@ module Rbymtnts
       def rails_controller_concern?: (Prism::Node node) -> bool
       def model_declaration_statements: (Prism::Node node) -> Array[Prism::Node]
       def rails_declaration_statements: (Prism::Node node) { (Prism::ClassNode klass) -> bool } -> Array[Prism::Node]
-      def concern_block_calls: (Prism::Node node) -> Array[Prism::CallNode]
-      def block_statements: (Prism::CallNode call) -> Array[Prism::Node]
+      def included_blocks: (Prism::Node node) -> Array[Prism::BlockNode]
+      def extract_concern_blocks: (Prism::Node node) -> Hash[Prism::Node, concern_block]
       def concern_extend?: (Prism::CallNode call) -> bool
-      def concern_block_call?: (Prism::CallNode call) -> bool
+      def extract_concern_block: (Prism::CallNode call) -> concern_block?
       def constant_path_segments: (Prism::Node? node) -> Array[Symbol]?
       def constant_path?: (Prism::Node? node, Array[Symbol] segments) -> bool
     end
@@ -393,10 +394,10 @@ module Rbymtnts
 
       private
 
-      def nil_only_body?: (Prism::Node root, allow_return: bool) -> bool
-      def push_exit_nil_target: ((Prism::ReturnNode | Prism::NextNode) exit_node, Array[Prism::Node] stack) -> bool
-      def push_begin_nil_targets: (Prism::BeginNode begin_node, Array[Prism::Node] stack) -> void
-      def body_nil_span: (Prism::Node owner_node, Prism::Node body, Prism::Location? closing_loc) -> Prism::Location?
+      def nil_only_body?: (Prism::Node? root, allow_return: bool) -> bool
+      def push_exit_nil_target: ((Prism::ReturnNode | Prism::NextNode) exit_node, Array[Prism::Node?] stack) -> bool
+      def push_begin_nil_targets: (Prism::BeginNode begin_node, Array[Prism::Node?] stack) -> void
+      def body_nil_span: (Prism::Node owner_node, Prism::Node? body, Prism::Location? closing_loc) -> Prism::Location?
       def statements_nil_span: (Prism::Node owner_node, Prism::StatementsNode body, Prism::Location? closing_loc) -> Prism::Location?
       def implicit_begin_span: (Prism::BeginNode body) -> Prism::Location?
       def max_heredoc_closing_offset: (Prism::Node root) -> Integer?
@@ -1498,11 +1499,11 @@ module Rbymtnts
       private
 
       def target_call?: (Prism::CallNode call) -> bool
-      def where_not_call?: (Prism::CallNode call) -> bool
+      def extract_negated_where: (Prism::CallNode call) -> Prism::CallNode?
       def chain_removal_call?: (Prism::CallNode call) -> bool
       def single_positional_argument?: (Prism::ArgumentsNode? arguments) -> bool
       def positional_argument?: (Prism::Node node) -> bool
-      def mutate_where_not: (Prism::CallNode node, ChainRemoval::CallContext context) -> Array[[Prism::Location, String]]
+      def mutate_where_not: (Prism::CallNode node, Prism::CallNode where_call, ChainRemoval::CallContext context) -> Array[[Prism::Location, String]]
       def where_not_removal_target: (
         Prism::Location location,
         Prism::Location where_msg,
@@ -1679,9 +1680,8 @@ module Rbymtnts
       def record_target_calls: (Prism::ProgramNode program) -> Set[Prism::Node]
       def controller_method_bodies: (Prism::ProgramNode program) -> Array[Prism::Node]
       def extract_scope_bodies: (Prism::Node node) -> Array[Prism::Node]
-      def included_blocks: (Prism::ModuleNode module_node) -> Set[Prism::Node]
-      def scope_method_bodies: (Prism::Node? root_body, ?Set[Prism::Node]? included_blocks) -> Array[Prism::Node]
-      def nested_scope_boundary?: (Prism::Node node, Set[Prism::Node]? included_blocks) -> bool
+      def scope_method_bodies: (Prism::Node? root_body, ?Array[Prism::BlockNode]? included_blocks) -> Array[Prism::Node]
+      def nested_scope_boundary?: (Prism::Node node, Array[Prism::BlockNode]? included_blocks) -> bool
       def collect_response_calls: (Prism::Node method_body, Set[Prism::Node] targets) -> void
       def target_response_call?: (Prism::CallNode call) -> bool
       def mutate_response_call: (Prism::CallNode call) -> Array[[Prism::Location, String]]

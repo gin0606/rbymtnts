@@ -4551,7 +4551,7 @@ class TestMutators < Minitest::Test
     include Rbymtnts::Mutators::RailsContext
 
     public :rails_model_class?, :rails_controller_class?, :rails_concern?, :rails_controller_concern?,
-      :concern_block_calls, :block_statements
+      :extract_concern_blocks
   end
 
   def test_rails_context_recognizes_models_and_controllers_by_explicit_direct_superclass
@@ -4756,7 +4756,7 @@ class TestMutators < Minitest::Test
     end
   end
 
-  def test_rails_context_returns_concern_blocks_in_source_order_with_their_direct_statements
+  def test_rails_context_extracts_concern_blocks_and_kinds_in_source_order
     source = <<~RUBY
       module Trackable
         include BeforeExtend
@@ -4775,18 +4775,18 @@ class TestMutators < Minitest::Test
         self.included do
           include WithReceiver
         end
+        included(&block)
+        included
       end
     RUBY
 
     probe = RailsContextProbe.new
     concern = Prism.parse(source, version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first
-    calls = probe.concern_block_calls(concern)
-    assert_equal [[:included, 4], [:class_methods, 9], [:included, 13]], calls.map { |call| [call.name, call.location.start_line] }
-    assert_equal [["include First", "include Rescued"], ["attr_reader :second"], []],
-      calls.map { |call| probe.block_statements(call).map(&:slice) }
-    other_calls = Prism.parse("included(&block)\nincluded\n", version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body
-    assert_equal [[], []], other_calls.map { |call| probe.block_statements(call) }
-    assert_empty probe.concern_block_calls(Prism.parse("class Host\n  extend ActiveSupport::Concern\n  included { include A }\nend\n", version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first)
+    blocks = probe.extract_concern_blocks(concern)
+    assert_equal [[4, :included], [9, :class_methods], [13, :included]],
+      blocks.map { |call, (block, kind)| [call.location.start_line, kind] }
+    blocks.each { |call, (block, _kind)| assert_same call.block, block }
+    assert_empty probe.extract_concern_blocks(Prism.parse("class Host\n  extend ActiveSupport::Concern\n  included { include A }\nend\n", version: Rbymtnts::Generator::PRISM_VERSION).value.statements.body.first)
   end
 
   def test_concern_included_and_class_methods_declarations_are_mutated_like_class_body_declarations
