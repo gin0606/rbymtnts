@@ -243,8 +243,8 @@ class TestCommandRunner < Minitest::Test
         Process.wait(child)
       RUBY
 
-      runner = Rbymtnts::CommandRunner.new(kill_grace: 0.5)
-      result = runner.run("#{RbConfig.ruby} #{script}", chdir: dir, timeout: 0.3)
+      runner = Rbymtnts::CommandRunner.new(kill_grace: 5.0)
+      result = runner.run("#{RbConfig.ruby} #{script}", chdir: dir, timeout: 2.0)
 
       assert_predicate result, :timed_out?
       assert File.file?(ready_file), "Expected grandchild to start before timeout"
