@@ -262,6 +262,23 @@ class TestGitDiff < Minitest::Test
       Rbymtnts::GitDiff.parse_diff(truncated_hunk)
     )
 
+    # A hunk without new lines must not inherit the lines missing from a truncated hunk before it
+    truncated_then_zero_start = <<~DIFF
+      diff --git a/lib/trunc.rb b/lib/trunc.rb
+      +++ b/lib/trunc.rb
+      @@ -1,3 +1,3 @@
+      +only_one_of_three
+      @@ -1 +0,0 @@
+      -old
+      +++ b/lib/next.rb
+      @@ -2 +2 @@
+      +new
+    DIFF
+    assert_equal(
+      {"lib/trunc.rb" => [1..1], "lib/next.rb" => [2..2]},
+      Rbymtnts::GitDiff.parse_diff(truncated_then_zero_start)
+    )
+
     # Truncated hunk at EOF must still flush its active run
     eof_truncated_hunk = <<~DIFF
       diff --git a/lib/eof_trunc.rb b/lib/eof_trunc.rb
