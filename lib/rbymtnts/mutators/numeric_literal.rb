@@ -19,8 +19,7 @@ module Rbymtnts
           return [] if node.value.zero?
 
           location = node.location
-          replacement = needs_leading_space?(location) ? " 0" : "0"
-          [[location, replacement]]
+          [[location, numeric_replacement(location, 0)]]
         else
           []
         end
