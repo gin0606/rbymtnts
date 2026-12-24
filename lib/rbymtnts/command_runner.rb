@@ -127,7 +127,7 @@ module Rbymtnts
             out: out_file,
             err: err_file
           )
-          [child_pid, Process.detach(child_pid)]
+          [child_pid, detach_process(child_pid)]
         end
         pid = spawned_pid
         wait_thread = detached
@@ -155,6 +155,24 @@ module Rbymtnts
       raise ExecutionError, "Failed to detach spawned process" unless wait_thread # rbymtnts:disable string_literal -- Steep wait_thread narrowing guard
       # rbymtnts:enable conditional
       [pid, wait_thread]
+    end
+
+    # Until Process.detach returns, neither the timeout nor cancel can reach the process.
+    def detach_process(pid)
+      wait_thread = Process.detach(pid)
+    ensure
+      kill_undetached_process_group(pid) unless wait_thread
+    end
+
+    def kill_undetached_process_group(pid)
+      signal_group("KILL", pid)
+      send_signal("KILL", pid) # The process may have left its group.
+      begin
+        Process.waitpid(pid)
+      rescue Errno::ECHILD
+        nil # Raising here would replace the error from Process.detach.
+      end
+      wait_until(monotonic_time + @kill_wait) { !group_alive?(pid) }
     end
 
     def check_cancelled!
@@ -203,7 +221,11 @@ module Rbymtnts
     end
 
     def signal_group(signal, pid)
-      Process.kill(signal, -pid)
+      send_signal(signal, -pid)
+    end
+
+    def send_signal(signal, target)
+      Process.kill(signal, target)
     rescue Errno::ESRCH, Errno::EPERM
       nil
     end

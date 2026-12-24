@@ -810,9 +810,7 @@ class TestCommandRunner < Minitest::Test
     end
   end
 
-  # SUSPECTED_BUG: The spawned processes keep running, out of reach of the timeout and cancel.
-  # They should be killed and reaped before run raises, as they are when a run is aborted later.
-  def test_suspected_bug_failed_detach_leaves_spawned_processes_running
+  def test_failed_detach_kills_and_reaps_spawned_process_group
     [ThreadError, SecurityError].each do |error_class|
       Dir.mktmpdir do |dir|
         pid_file = File.join(dir, "grandchild.pid")
@@ -838,15 +836,98 @@ class TestCommandRunner < Minitest::Test
           assert_same detach_error, raised
           assert File.file?(pid_file), "Expected grandchild to start before Process.detach fails"
 
-          assert process_alive?(child_pid)
-          assert process_alive?(Integer(File.read(pid_file)))
-          assert_nil Process.waitpid(child_pid, Process::WNOHANG)
+          refute process_alive?(child_pid), "Direct child must be gone when run raises"
+          refute process_alive?(Integer(File.read(pid_file))), "Stubborn grandchild must be gone when run raises"
+          assert_raises(Errno::ECHILD) { Process.waitpid(child_pid, Process::WNOHANG) }
 
           assert_predicate runner.run("exit 0", chdir: dir, timeout: 5.0), :success?
         ensure
-          kill_and_reap_group(child_pid) if child_pid
+          kill_and_reap(child_pid) if child_pid
         end
       end
+    end
+  end
+
+  def test_failed_detach_sends_only_sigkill_and_waits_kill_wait_when_group_remains_alive
+    Dir.mktmpdir do |dir|
+      runner = Rbymtnts::CommandRunner.new(kill_grace: 5.0, kill_wait: 0.2)
+      sent_signals = []
+      failed_at = nil
+      child_pid = nil
+
+      begin
+        with_process_kill_override(lambda { |original_kill, signal, *pids|
+          next 0 if signal == 0
+
+          sent_signals << signal
+          original_kill.call(signal, *pids)
+        }) do
+          with_process_detach_override(lambda { |pid|
+            child_pid = pid
+            failed_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+            raise ThreadError, "simulated detach failure"
+          }) do
+            assert_raises(ThreadError) { runner.run("sleep 30", chdir: dir, timeout: 10.0) }
+          end
+        end
+      ensure
+        kill_and_reap(child_pid) if child_pid
+      end
+      elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - failed_at
+
+      assert_equal %w[KILL], sent_signals.uniq
+      assert_operator elapsed, :>=, 0.2, "Must wait kill_wait for the group to exit"
+      assert_operator elapsed, :<, 0.95, "Must not wait longer than kill_wait"
+    end
+  end
+
+  def test_failed_detach_kills_direct_child_that_left_its_process_group
+    Dir.mktmpdir do |dir|
+      ready_file = File.join(dir, "left_group.ready")
+      script = File.join(dir, "leave_group.rb")
+      File.write(script, <<~RUBY)
+        Process.setpgid(0, #{Process.getpgrp})
+        File.write(#{ready_file.inspect}, "")
+        sleep 10
+      RUBY
+
+      runner = Rbymtnts::CommandRunner.new
+      child_pid = nil
+      failed_at = nil
+      begin
+        with_process_detach_override(lambda { |pid|
+          child_pid = pid
+          deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5.0
+          sleep 0.01 until File.file?(ready_file) || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+          failed_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          raise ThreadError, "simulated detach failure"
+        }) do
+          assert_raises(ThreadError) { runner.run("exec #{RbConfig.ruby} #{script}", chdir: dir, timeout: 10.0) }
+        end
+        elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - failed_at
+
+        assert File.file?(ready_file), "Expected direct child to leave its process group"
+        assert_operator elapsed, :<, 5.0, "Must not wait for the direct child to exit by itself"
+        assert_raises(Errno::ECHILD) { Process.waitpid(child_pid, Process::WNOHANG) }
+      ensure
+        kill_and_reap(child_pid) if child_pid
+      end
+    end
+  end
+
+  def test_failed_detach_raises_the_original_error_without_waiting_when_process_is_already_reaped
+    Dir.mktmpdir do |dir|
+      runner = Rbymtnts::CommandRunner.new(kill_wait: 10.0)
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      with_process_detach_override(lambda { |pid|
+        Process.waitpid(pid)
+        raise ThreadError, "simulated detach failure"
+      }) do
+        assert_raises(ThreadError) { runner.run("exit 0", chdir: dir, timeout: 5.0) }
+      end
+      elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+
+      assert_operator elapsed, :<, 5.0, "Must not wait kill_wait once the group has exited"
     end
   end
 
@@ -862,9 +943,9 @@ class TestCommandRunner < Minitest::Test
     Process.define_singleton_method(:detach, original_detach)
   end
 
-  def kill_and_reap_group(pid)
-    begin
-      Process.kill("KILL", -pid)
+  def kill_and_reap(pid)
+    [-pid, pid].each do |target|
+      Process.kill("KILL", target)
     rescue Errno::ESRCH, Errno::EPERM
       nil
     end

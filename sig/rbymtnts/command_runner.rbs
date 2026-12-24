@@ -57,6 +57,8 @@ module Rbymtnts
       out_file: File,
       err_file: File
     ) -> [Integer, Process::Waiter]
+    def detach_process: (Integer pid) -> Process::Waiter
+    def kill_undetached_process_group: (Integer pid) -> void
     def check_cancelled!: () -> void
     def force_kill?: () -> bool
     def terminate_process_groups: (Hash[Integer, Process::Waiter] processes, force: bool) -> void
@@ -65,6 +67,7 @@ module Rbymtnts
     def any_group_alive?: (Hash[Integer, Process::Waiter] processes) -> bool
     def terminate_process_group: (Integer pid, Process::Waiter wait_thread) -> void
     def signal_group: (String signal, Integer pid) -> void
+    def send_signal: (String signal, Integer target) -> void
     def group_alive?: (Integer pid) -> bool
     def monotonic_time: () -> Float
     def read_tempfile: (File file) -> String
