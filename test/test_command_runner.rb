@@ -810,7 +810,68 @@ class TestCommandRunner < Minitest::Test
     end
   end
 
+  # SUSPECTED_BUG: The spawned processes keep running, out of reach of the timeout and cancel.
+  # They should be killed and reaped before run raises, as they are when a run is aborted later.
+  def test_suspected_bug_failed_detach_leaves_spawned_processes_running
+    [ThreadError, SecurityError].each do |error_class|
+      Dir.mktmpdir do |dir|
+        pid_file = File.join(dir, "grandchild.pid")
+        script = File.join(dir, "spawn_stubborn.rb")
+        child_code = "trap('TERM') {}; File.write(#{"#{pid_file}.tmp".inspect}, Process.pid.to_s); File.rename(#{"#{pid_file}.tmp".inspect}, #{pid_file.inspect}); sleep 30"
+        File.write(script, <<~RUBY)
+          child = Process.spawn(#{RbConfig.ruby.inspect}, "-e", #{child_code.inspect})
+          Process.wait(child)
+        RUBY
+
+        runner = Rbymtnts::CommandRunner.new
+        detach_error = error_class.new("simulated detach failure")
+        child_pid = nil
+        begin
+          raised = with_process_detach_override(lambda { |pid|
+            child_pid = pid
+            deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5.0
+            sleep 0.01 until File.file?(pid_file) || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+            raise detach_error
+          }) do
+            assert_raises(error_class) { runner.run("exec #{RbConfig.ruby} #{script}", chdir: dir, timeout: 10.0) }
+          end
+          assert_same detach_error, raised
+          assert File.file?(pid_file), "Expected grandchild to start before Process.detach fails"
+
+          assert process_alive?(child_pid)
+          assert process_alive?(Integer(File.read(pid_file)))
+          assert_nil Process.waitpid(child_pid, Process::WNOHANG)
+
+          assert_predicate runner.run("exit 0", chdir: dir, timeout: 5.0), :success?
+        ensure
+          kill_and_reap_group(child_pid) if child_pid
+        end
+      end
+    end
+  end
+
   private
+
+  def with_process_detach_override(replacement)
+    original_detach = Process.method(:detach)
+    Process.singleton_class.send(:remove_method, :detach)
+    Process.define_singleton_method(:detach) { |pid| replacement.call(pid) }
+    yield
+  ensure
+    Process.singleton_class.send(:remove_method, :detach)
+    Process.define_singleton_method(:detach, original_detach)
+  end
+
+  def kill_and_reap_group(pid)
+    begin
+      Process.kill("KILL", -pid)
+    rescue Errno::ESRCH, Errno::EPERM
+      nil
+    end
+    Process.waitpid(pid)
+  rescue Errno::ECHILD
+    nil
+  end
 
   def with_process_kill_override(wrapper)
     original_kill = Process.method(:kill)
