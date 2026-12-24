@@ -61,6 +61,7 @@ module Rbymtnts
     def force_kill?: () -> bool
     def terminate_process_groups: (Hash[Integer, Process::Waiter] processes, force: bool) -> void
     def wait_for_groups_exit: (Hash[Integer, Process::Waiter] processes, Float deadline, ?interrupt_on_force: bool) -> void
+    def wait_until: (Float deadline) { () -> boolish } -> void
     def any_group_alive?: (Hash[Integer, Process::Waiter] processes) -> bool
     def terminate_process_group: (Integer pid, Process::Waiter wait_thread) -> void
     def signal_group: (String signal, Integer pid) -> void

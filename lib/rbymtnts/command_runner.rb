@@ -186,9 +186,11 @@ module Rbymtnts
     end
 
     def wait_for_groups_exit(processes, deadline, interrupt_on_force: false)
-      while any_group_alive?(processes)
-        break if interrupt_on_force && force_kill?
+      wait_until(deadline) { !any_group_alive?(processes) || (interrupt_on_force && force_kill?) }
+    end
 
+    def wait_until(deadline)
+      until yield
         remaining = deadline - monotonic_time
         break if remaining <= 0 # rbymtnts:disable comparison -- monotonic remaining == 0.0 loops once more cleanly
 
