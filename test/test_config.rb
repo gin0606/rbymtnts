@@ -332,6 +332,7 @@ class TestConfig < Minitest::Test
         ["test_command: ok\ntimeout: 0\n", /\Atimeout must be a positive number\z/],
         ["test_command: ok\ntimeout: -5\n", /\Atimeout must be a positive number\z/],
         ["test_command: ok\ntimeout: '10'\n", /\Atimeout must be a positive number\z/],
+        ["test_command: ok\ntimeout: .inf\n", /\Atimeout must be a positive number\z/],
         ["test_command: ok\npaths: lib/a.rb\n", /\Apaths must be an array of non-empty strings\z/],
         ["test_command: ok\nexclude: ['']\n", /\Aexclude must be an array of non-empty strings\z/],
         ["test_command: ok\ncopy_exclude: [123]\n", /\Acopy_exclude must be an array of non-empty strings\z/]
@@ -368,6 +369,9 @@ class TestConfig < Minitest::Test
       )
 
       assert_equal ["app/models/user.rb", "lib/alpha.rb", "lib/nested/beta.rb"], finder.find
+
+      root_finder = Rbymtnts::FileFinder.new(root: dir, paths: ["."], exclude: ["lib/generated/**/*.rb", "lib/skip.rb"])
+      assert_equal ["app/models/user.rb", "lib/alpha.rb", "lib/nested/beta.rb"], root_finder.find
     end
   end
 
@@ -983,12 +987,16 @@ class TestConfig < Minitest::Test
 
     rule1 = Rbymtnts::IgnoreRule.new(path: +"lib/a.rb", method_scope: +"A#b", mutators: [+"boolean", +"boolean"])
     rule2 = Rbymtnts::IgnoreRule.new(path: "lib/a.rb", method_scope: "A#b", mutators: ["boolean"])
-    rule3 = Rbymtnts::IgnoreRule.new(path: "lib/b.rb", method_scope: "A#b", mutators: ["boolean"])
+    other_path = Rbymtnts::IgnoreRule.new(path: "lib/b.rb", method_scope: "A#b", mutators: ["boolean"])
+    other_method = Rbymtnts::IgnoreRule.new(path: "lib/a.rb", method_scope: "A#c", mutators: ["boolean"])
+    other_mutators = Rbymtnts::IgnoreRule.new(path: "lib/a.rb", method_scope: "A#b", mutators: ["comparison"])
 
     assert_equal rule1, rule2
     assert rule1.eql?(rule2)
     assert_equal rule1.hash, rule2.hash
-    refute_equal rule1, rule3
+    refute_equal rule1, other_path
+    refute_equal rule1, other_method
+    refute_equal rule1, other_mutators
     refute_equal rule1, "not a rule"
     assert_predicate rule1.path, :frozen?
     assert_predicate rule1.method_scope, :frozen?

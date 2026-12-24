@@ -1126,6 +1126,7 @@ class TestMutators < Minitest::Test
         a&.(1)
         a&.[](0)
         a.foo
+        Foo::bar(1)
         xs.map(&:to_s)
       end
     RUBY
@@ -9462,6 +9463,7 @@ class TestMutators < Minitest::Test
       %q{/(?<n>a)\k'n+0'+/} => [%q{/(?<n>a)\k'n+0'*/}, %q{/(?<n>a)\k'n+0'+/i}],
       '/\P{^Alpha}+/' => ['/\P{^Alpha}*/'],
       '/\x3a\u00ab\u{ab}/' => [],
+      '/\x3f/' => [],
       '/\x41^2/' => ['/\x412/', '/\x41^2/i'],
       '/\b+a/' => ['/\b+a/i'],
       '/\B+\G*\K?a/' => ['/\B+\G*\K?a/i'],
@@ -9618,6 +9620,9 @@ class TestMutators < Minitest::Test
     assert_equal ['%r,a{1\,2}?,i'], regexp_results('%r,a{1\,2}?,')
     assert_equal [], regexp_results("/\\x4\\\n^1/")
     assert_equal ['/a\/b/', '/a\/^b/i'], regexp_results('/a\/^b/')
+    # Dropping the backslash before / shifts every later position, across a newline too
+    assert_equal ["/\\/a\nb+/x", "/\\/a\nb*/xi"], regexp_results("/\\/a\nb*/x")
+    assert_equal ["/\\/\\d\nb+/x", "/\\/\\d\nb*/xi"], regexp_results("/\\/\\d\nb*/x")
     assert_equal ["/a\\\n/", "/a\\\n$/i"], regexp_results("/a\\\n$/")
     {"x = %r*a+*\ny = 1\n" => ["*i"], "x = %r+a*+\ny = 1\n" => ["+i"]}.each do |source, expected|
       assert_equal expected, Rbymtnts::Generator.for_mutators(["regexp"]).generate("lib/a.rb", source).map(&:replacement), source
