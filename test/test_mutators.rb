@@ -1737,6 +1737,36 @@ class TestMutators < Minitest::Test
     assert_equal [], generator.generate("lib/zeros.rb", source)
   end
 
+  # SUSPECTED_BUG: The sign before the replaced literal joins the zero, so `-+1.abs` becomes `(-0).abs` instead of
+  # `-(0.abs)`. The mutation should only change the number, as numeric_boundary does by writing `-(0).abs`.
+  def test_numeric_literal_mutator_suspected_bug_joins_adjacent_sign_to_zero_before_postfix
+    generator = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::NumericLiteral.new])
+    postfixes = [
+      ".abs", "&.abs", "::abs", "[0]",
+      "\n.abs", "\n  &.abs", " # comment\n  .abs", " # comment\n&.abs"
+    ]
+
+    %w[-+ +- -- ++].product(%w[1 1.5], postfixes).each do |signs, number, postfix|
+      source = "#{signs}#{number}#{postfix}"
+      mutated = "#{signs[0]}0#{postfix}"
+      assert_equal [mutated], generator.generate("lib/signs.rb", source).map { |m| m.apply(source) }, "For #{source.inspect}"
+      refute_equal shape_ignoring_numbers(source), shape_ignoring_numbers(mutated), "For #{source.inspect}"
+    end
+  end
+
+  def test_numeric_literal_mutator_adds_no_parentheses_where_the_sign_cannot_change_the_binding
+    generator = Rbymtnts::Generator.new(mutators: [Rbymtnts::Mutators::NumericLiteral.new])
+    {
+      "-+1" => ["-0"],
+      "-+1 * 2" => ["-0 * 2", "-+1 * 0"],
+      "-+1 ** 2" => ["-0 ** 2", "-+1 ** 0"],
+      "-1.abs" => ["0.abs"],
+      "- 1.abs" => ["- 0.abs"]
+    }.each do |source, expected|
+      assert_equal expected, generator.generate("lib/signs.rb", source).map { |m| m.apply(source) }, "For #{source.inspect}"
+    end
+  end
+
   def test_string_literal_mutator_replaces_nonempty_plain_strings_and_preserves_syntax
     source = <<~RUBY
       class Labels
@@ -17641,6 +17671,20 @@ class TestMutators < Minitest::Test
     end
     visit.call(parsed.value)
     names
+  end
+
+  # The tree of the program as nested arrays, with every number, parenthesized or not, reduced to :number.
+  def shape_ignoring_numbers(code)
+    parsed = Prism.parse(code, version: Rbymtnts::Generator::PRISM_VERSION)
+    assert_predicate parsed, :success?, "Expected valid Ruby:\n#{code}"
+    visit = lambda do |node|
+      node = unwrap_parens(node)
+      next :number if node.is_a?(Prism::IntegerNode) || node.is_a?(Prism::FloatNode)
+
+      call = [node.name, node.call_operator] if node.is_a?(Prism::CallNode)
+      [node.class, call, node.compact_child_nodes.map(&visit)]
+    end
+    visit.call(parsed.value)
   end
 
   # The value of every symbol in the program, in pre-order.
