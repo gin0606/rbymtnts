@@ -5,6 +5,7 @@ require "prism"
 module Rbymtnts
   module Mutators
     class LogicalSideRemoval
+      include AstSpine
       include HeredocGuard
 
       NAME = "logical_side_removal"
@@ -47,26 +48,13 @@ module Rbymtnts
       def record_spines_and_heredocs(program)
         targets = [] #: Array[target_entry]
         heredoc_lines = Set.new #: Set[Integer]
-        stack = [[program, []]] #: Array[[Prism::Node, Array[spine_step]]]
 
-        while (entry = stack.pop)
-          current, spine = entry
+        each_node_with_spine(program) do |current, spine|
           heredoc_lines << current.location.start_line if heredoc_node?(current)
           targets << [current, spine] if current.is_a?(Prism::AndNode) || current.is_a?(Prism::OrNode)
-          push_spine_children(stack, current, spine)
         end
 
         [targets, heredoc_lines]
-      end
-
-      def push_spine_children(stack, node, spine)
-        children = node.compact_child_nodes
-        count = children.size
-        children.reverse_each.with_index do |child, rev_idx|
-          idx = count - 1 - rev_idx
-          step = [idx, count] #: spine_step
-          stack << [child, spine + [step]]
-        end
       end
 
       def build_contexts(program, targets, index, heredoc_lines)
@@ -114,25 +102,10 @@ module Rbymtnts
 
       def valid_replacement?(target_loc, expected_class, replacement_bytes, context)
         start_offset = target_loc.start_offset
-        end_offset = target_loc.end_offset
-        mutated = Mutation.replace_bytes(context.source_bytes, start_offset, end_offset, replacement_bytes)
-        parsed = Prism.parse(mutated, version: Generator::PRISM_VERSION)
-        return false unless parsed.success?
-
-        preserves_spine?(parsed.value, context.spine, expected_class, start_offset, replacement_bytes.bytesize)
-      end
-
-      def preserves_spine?(root, spine, expected_class, start_offset, kept_len)
-        current = root
-        spine.each do |child_index, child_count|
-          children = current.compact_child_nodes
-          return false unless children.size == child_count
-
-          current = children.fetch(child_index)
-        end
-        current.instance_of?(expected_class) &&
-          current.location.start_offset == start_offset &&
-          current.location.end_offset == start_offset + kept_len
+        target = node_after_replacement(context.source_bytes, context.spine, start_offset, target_loc.end_offset, replacement_bytes)
+        target.instance_of?(expected_class) &&
+          target.location.start_offset == start_offset &&
+          target.location.end_offset == start_offset + replacement_bytes.bytesize
       end
     end
   end

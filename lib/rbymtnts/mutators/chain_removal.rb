@@ -6,6 +6,7 @@ module Rbymtnts
   module Mutators
     module ChainRemoval
       include ArgumentList
+      include AstSpine
 
       CALL_OPERATORS = %w[. &.].freeze
       REPLACEMENT_CANDIDATES = ["".b, " ".b].freeze
@@ -37,10 +38,8 @@ module Rbymtnts
         heredoc_lines = Set.new #: Set[Integer]
         source_bytes = program.location.source_lines.join.b
         following_ops = {} #: Hash[Prism::Node, Prism::Location]
-        stack = [[program, []]] #: Array[[Prism::Node, Array[spine_step]]]
 
-        while (entry = stack.pop)
-          current, spine = entry
+        each_node_with_spine(program) do |current, spine|
           heredoc_lines << current.location.start_line if heredoc_node?(current)
           if current.is_a?(Prism::CallNode)
             record_following_operator(following_ops, current)
@@ -53,7 +52,6 @@ module Rbymtnts
               )
             end
           end
-          push_context_children(stack, current, spine)
         end
 
         contexts
@@ -65,16 +63,6 @@ module Rbymtnts
         return unless receiver.is_a?(Prism::CallNode) && op_loc
 
         following_ops[receiver] = op_loc if op_loc.slice == receiver.call_operator_loc&.slice
-      end
-
-      def push_context_children(stack, node, spine)
-        children = node.compact_child_nodes
-        count = children.size
-        children.reverse_each.with_index do |child, rev_idx|
-          idx = count - 1 - rev_idx
-          step = [idx, count] #: spine_step
-          stack << [child, spine + [step]]
-        end
       end
 
       def standalone_context(node)
@@ -150,22 +138,7 @@ module Rbymtnts
 
       def mutated_spine_target(context, del_loc, rep_bytes)
         base = context.base_offset
-        mutated = Mutation.replace_bytes(context.source_bytes, del_loc.start_offset - base, del_loc.end_offset - base, rep_bytes)
-        parsed = Prism.parse(mutated, version: Generator::PRISM_VERSION)
-        return nil unless parsed.success?
-
-        node_at_spine(parsed.value, context.spine)
-      end
-
-      def node_at_spine(root, spine)
-        current = root
-        spine.each do |child_index, child_count|
-          children = current.compact_child_nodes
-          return nil unless children.size == child_count
-
-          current = children.fetch(child_index)
-        end
-        current
+        node_after_replacement(context.source_bytes, context.spine, del_loc.start_offset - base, del_loc.end_offset - base, rep_bytes)
       end
     end
   end

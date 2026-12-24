@@ -1277,29 +1277,47 @@ module Rbymtnts
       def following_dot?: (Prism::Location location) -> bool
     end
 
+    module AstSpine
+      # The index of the child to take and the number of children.
+      type step = [Integer, Integer]
+      type spine = Array[step]
+
+      private
+
+      def each_node_with_spine: (Prism::Node root) { (Prism::Node, spine) -> void } -> void
+      def node_after_replacement: (
+        String source_bytes,
+        spine spine,
+        Integer start_offset,
+        Integer end_offset,
+        String replacement_bytes
+      ) -> Prism::Node?
+      def node_at_spine: (Prism::Node root, spine spine) -> Prism::Node?
+    end
+
     class LogicalSideRemoval
+      include AstSpine
       include HeredocGuard
 
-      type spine_step = [Integer, Integer]
-      type target_entry = [Prism::AndNode | Prism::OrNode, Array[spine_step]]
+      type target_entry = [Prism::AndNode | Prism::OrNode, AstSpine::spine]
       type node_entry = [Prism::Node, Prism::Node, NodeContext]
 
       NAME: String
 
       class NodeContext
         @source_bytes: String
-        @spine: Array[spine_step]
+        @spine: AstSpine::spine
         @index: LexicalScope::Index
         @heredoc_lines: Set[Integer]
 
         attr_reader source_bytes: String
-        attr_reader spine: Array[spine_step]
+        attr_reader spine: AstSpine::spine
         attr_reader index: LexicalScope::Index
         attr_reader heredoc_lines: Set[Integer]
 
         def initialize: (
           source_bytes: String,
-          spine: Array[spine_step],
+          spine: AstSpine::spine,
           index: LexicalScope::Index,
           heredoc_lines: Set[Integer]
         ) -> void
@@ -1314,11 +1332,6 @@ module Rbymtnts
 
       def record_program: (Prism::ProgramNode program) -> Hash[Prism::Node, node_entry]
       def record_spines_and_heredocs: (Prism::ProgramNode program) -> [Array[target_entry], Set[Integer]]
-      def push_spine_children: (
-        Array[[Prism::Node, Array[spine_step]]] stack,
-        Prism::Node node,
-        Array[spine_step] spine
-      ) -> void
       def build_contexts: (
         Prism::ProgramNode program,
         Array[target_entry] targets,
@@ -1337,16 +1350,9 @@ module Rbymtnts
       def format_replacement: (Prism::Location target_loc, Prism::Node kept, NodeContext context) -> String?
       def valid_replacement?: (
         Prism::Location target_loc,
-        Class expected_class,
+        singleton(Prism::Node) expected_class,
         String replacement_bytes,
         NodeContext context
-      ) -> bool
-      def preserves_spine?: (
-        Prism::Node root,
-        Array[spine_step] spine,
-        Class expected_class,
-        Integer start_offset,
-        Integer kept_len
       ) -> bool
     end
 
@@ -1424,28 +1430,27 @@ module Rbymtnts
 
     module ChainRemoval
       include ArgumentList
-
-      type spine_step = [Integer, Integer]
+      include AstSpine
 
       CALL_OPERATORS: Array[String]
       REPLACEMENT_CANDIDATES: Array[String]
 
       class CallContext
         @source_bytes: String
-        @spine: Array[spine_step]
+        @spine: AstSpine::spine
         @heredoc_lines: Set[Integer]
         @following_op: Prism::Location?
         @base_offset: Integer
 
         attr_reader source_bytes: String
-        attr_reader spine: Array[spine_step]
+        attr_reader spine: AstSpine::spine
         attr_reader heredoc_lines: Set[Integer]
         attr_reader following_op: Prism::Location?
         attr_reader base_offset: Integer
 
         def initialize: (
           source_bytes: String,
-          spine: Array[spine_step],
+          spine: AstSpine::spine,
           heredoc_lines: Set[Integer],
           following_op: Prism::Location?,
           ?base_offset: Integer
@@ -1460,11 +1465,6 @@ module Rbymtnts
       def chain_context: (Prism::CallNode node) { (Prism::CallNode) -> bool } -> CallContext?
       def record_program: (Prism::ProgramNode program) { (Prism::CallNode) -> bool } -> Hash[Prism::Node, CallContext]
       def record_following_operator: (Hash[Prism::Node, Prism::Location] following_ops, Prism::CallNode call) -> void
-      def push_context_children: (
-        Array[[Prism::Node, Array[spine_step]]] stack,
-        Prism::Node node,
-        Array[spine_step] spine
-      ) -> void
       def standalone_context: (Prism::CallNode node) { (Prism::CallNode) -> bool } -> CallContext?
       def mutate_chain_removal: (Prism::CallNode node, CallContext context) -> Array[[Prism::Location, String]]
       def chain_removal_candidates: (
@@ -1488,7 +1488,6 @@ module Rbymtnts
         CallContext context
       ) -> bool
       def mutated_spine_target: (CallContext context, Prism::Location del_loc, String rep_bytes) -> Prism::Node?
-      def node_at_spine: (Prism::Node root, Array[spine_step] spine) -> Prism::Node?
     end
 
     class RailsArQuery
