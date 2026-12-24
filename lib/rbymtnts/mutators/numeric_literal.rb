@@ -5,8 +5,9 @@ require "prism"
 module Rbymtnts
   module Mutators
     class NumericLiteral
+      include NumericReplacement
+
       NAME = "numeric_literal"
-      PRECEDING_WORD_BYTE = /\A[A-Za-z0-9_]\z/n
 
       def name
         NAME
@@ -23,15 +24,6 @@ module Rbymtnts
         else
           []
         end
-      end
-
-      private
-
-      def needs_leading_space?(location)
-        return false if location.start_offset == 0
-
-        prev_byte = location.copy(start_offset: location.start_offset - 1, length: 1).slice.b
-        PRECEDING_WORD_BYTE.match?(prev_byte)
       end
     end
   end
