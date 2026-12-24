@@ -13925,6 +13925,13 @@ class TestMutators < Minitest::Test
         end
       end
 
+      class ParenthesizedHashOrdersController < ApplicationController
+        def create
+          render ({ status: :created })
+          head nil, ({ status: :created })
+        end
+      end
+
       class TrailingEmptyController < ApplicationController
       end
     RUBY
@@ -13961,7 +13968,9 @@ class TestMutators < Minitest::Test
         [52, ":forbidden", ":ok", "Api::V1::OrdersController#inline_forbidden"],
         [60, ":ok", ":no_content", "StandardOrdersController#show"],
         [66, ":not_modified", ":ok", "BaseOrdersController#show"],
-        [72, ":service_unavailable", ":ok", "ApiOrdersController#show"]
+        [72, ":service_unavailable", ":ok", "ApiOrdersController#show"],
+        [78, ":created", ":ok", "ParenthesizedHashOrdersController#create"],
+        [79, ":created", ":ok", "ParenthesizedHashOrdersController#create"]
       ],
       mutations.map { |m| [m.start_line, m.original, m.replacement, m.method_scope] }
     )
