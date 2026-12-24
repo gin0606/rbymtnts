@@ -11139,6 +11139,16 @@ class TestMutators < Minitest::Test
     assert_equal :initial, holder.saved
   end
 
+  def test_logical_side_removal_rejects_sides_that_change_the_structure_around_them
+    generator = Rbymtnts::Generator.for_mutators(["logical_side_removal"])
+    replacements = ->(source) { generator.generate("lib/structure.rb", source).map { |m| [m.original, m.replacement] } }
+
+    # `not() ? b : c` would negate only `()` instead of the whole conditional.
+    assert_equal [[":a && ()", ":a"]], replacements.call("not:a && () ? b : c")
+    # `elsey` would be a call in the `if` branch.
+    assert_equal [["(x)&&y", "(x)"], ["(x)&&y", "(y)"]], replacements.call("if c\n  a\nelse(x)&&y\nend")
+  end
+
   def test_logical_side_removal_protects_local_variable_bindings_and_implicit_block_parameters
     source = <<~'RUBY'
       class ScopeGuard
