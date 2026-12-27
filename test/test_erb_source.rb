@@ -533,14 +533,163 @@ class TestErbSource < Minitest::Test
     refute_match(/yield|`def`/, unclosed.message)
   end
 
-  def test_comment_directives_accept_a_template
-    template = "<%# rbymtnts:disable unknown %>\n<% foo(<<~T) # rbymtnts:enable\n  a\nT\n%>\n\n"
-    directives = Rbymtnts::CommentDirectives.parse(template, file_path: "app/a.html.erb")
+  def test_directives_in_erb_comments
+    # At the end of a line, and before or between other tags and HTML.
+    assert_ignored %w[2], %w[1 3], "<%= 1 %>\n<%= 2 %> <%# rbymtnts:disable %>\n<%= 3 %>\n"
+    assert_ignored %w[2 3], %w[1 4], "<%= 1 %>\n<%# rbymtnts:disable %><%= 2 %><p><%= 3 %></p>\n<%= 4 %>\n"
+    assert_ignored %w[1 2], %w[3], "<p><%= 1 %><%#rbymtnts:disable -- why -%><%= 2 %></p>\r\n<%= 3 %>\r\n"
+    # On its own line.
+    assert_ignored %w[2], %w[1 3], "<%= 1 %>\n\t<%# rbymtnts:disable-next-line %> \t\n<%= 2 %>\n<%= 3 %>\n"
+    assert_ignored %w[2 3], %w[1 4],
+      "<%= 1 %>\n<%# rbymtnts:disable %>\n<%= 2 %>\n<p>\n<%= 3 %>\n  <%# rbymtnts:enable %>\n<%= 4 %>\n"
+    assert_ignored %w[1], [], "<%\n=begin %>\n<%\n=end %>\n<%# rbymtnts:disable %>\n<%= 1 %>\n"
+    assert_ignored %w[1 2], [], "<%# rbymtnts:disable %>\n<%= 1 %>\n<%\n=begin\n%>\n<%# rbymtnts:enable %>\n<%\n=end\n%>\n<%= 2 %>\n"
+    assert_ignored %w[1], %w[2],
+      "\u{FEFF}<%# rbymtnts:disable %>\r\n<p>é</p><%= 1 %>\r\n<%# rbymtnts:enable -%>\r\n<%= 2 %>\r\n<%# rbymtnts:disable %>"
+  end
 
-    refute_empty generate(template)
-    generate(template).each { |mutation| refute directives.ignored?(mutation) }
-    source = Rbymtnts::SourceFile.parse(template, file_path: "app/a.html.erb")
-    assert_equal [[], [], Set.new], [source.comments, source.heredocs, source.non_code_lines]
+  def test_a_disable_with_anything_else_on_its_line_is_for_that_line
+    [
+      "<p><%# rbymtnts:disable %>",
+      "<%# rbymtnts:disable %></p>",
+      "é <%# rbymtnts:disable %>",
+      "<% foo %><%# rbymtnts:disable %>",
+      "<%# rbymtnts:disable %><%# note %>",
+      "<%# note %> <%# rbymtnts:disable %>",
+      "<%# rbymtnts:disable %> <% foo(\n) %>",
+      "<% foo(\n) %> <%# rbymtnts:disable %>",
+      "<% # rbymtnts:disable\n%>",
+      "<% foo # rbymtnts:disable\n%>"
+    ].each { |line| assert_ignored [], %w[1], "#{line}\n<%= 1 %>\n" }
+  end
+
+  def test_directives_in_ruby_comments
+    assert_ignored %w[2], %w[1 3], "<% foo(1,\n  2, # rbymtnts:disable\n  3) %>\n"
+    assert_ignored %w[1], %w[2], "<%= foo 1, # rbymtnts:disable\n  2 %>\n"
+    assert_ignored %w[2], %w[1 3], "<%\n  foo 1\n  # rbymtnts:disable-next-line\n  foo 2\n  foo 3\n%>\n"
+    # Until it is enabled, in the same tag or not.
+    assert_ignored %w[2], %w[1 3], "<%\n  foo 1\n  # rbymtnts:disable\n  foo 2\n  # rbymtnts:enable\n  foo 3 %>\n"
+    assert_ignored %w[2 3], %w[1 4],
+      "<%= 1 %><%\n  # rbymtnts:disable\n  foo 2 %>\n<%= 3 %>\n<%# rbymtnts:enable %>\n<%= 4 %>\n"
+    assert_ignored %w[1 2], %w[3],
+      "<%# rbymtnts:disable %>\n<%= 1 %>\n<%\n  foo 2\n  # rbymtnts:enable\n  foo 3\n%>\n"
+  end
+
+  def test_directives_take_mutator_names
+    mutators = %w[numeric_literal erb_output_removal argument_removal]
+    assert_ignored ["foo(1)", "1"], ["1"], "<%= foo(1) %> <%# rbymtnts:disable numeric_literal, erb_output_removal -- why %>\n",
+      mutators: mutators
+    assert_ignored ["foo(1)"], ["1", "1"], "<%# rbymtnts:disable-next-line erb_output_removal %>\n<%= foo(1) %>\n", mutators: mutators
+    assert_ignored ["1"], ["foo(1)", "1"], "<%=\n  # rbymtnts:disable argument_removal\n  foo(1) %>\n", mutators: mutators
+  end
+
+  def test_the_last_directive_of_a_line_gives_the_reason
+    template = "<%= 1 %>#{(1..20).map { |number| "<%# rbymtnts:disable -- #{number} %>" }.join}\n"
+    directives = Rbymtnts::CommentDirectives.parse(template, file_path: "app/a.html.erb")
+    assert_equal ["20"], generate(template, "numeric_literal").map { |mutation| directives.ignore_match(mutation).reason }
+  end
+
+  def test_directives_where_a_heredoc_starts
+    heredoc = "  \#{1}\nT\n"
+    assert_ignored %w[1], %w[2], "<%= foo(<<~T) # rbymtnts:disable\n#{heredoc}%><%= 2 %>\n"
+    assert_ignored %w[1], %w[2], "<%# rbymtnts:disable %><%= foo(<<~T)\n#{heredoc}%><%= 2 %>\n"
+    assert_ignored %w[1], %w[2], "\n<%# rbymtnts:disable-next-line %>\n<%= foo(<<~T)\n#{heredoc}%><%= 2 %>\n"
+    assert_ignored %w[1], %w[2], "<%= foo(<<~T, # rbymtnts:disable\n#{heredoc}2) %>\n"
+    # Of the two heredocs, only the inner one starts on the line.
+    assert_ignored %w[2], %w[1 3], "<%= foo(<<~A)\n  \#{1}\n  \#{bar(<<~B) # rbymtnts:disable\n    \#{2}\n  B\n  }\n  \#{3}\nA\n%>\n"
+  end
+
+  def test_directives_for_a_block_over_several_lines
+    other = "<% bar do %>\n  a\n<% end %>\n"
+    {
+      "<% foo do %>\n  <p>\n  </p>\n<% end %><%# rbymtnts:disable %>\n" => "\n  <p>\n  </p>\n",
+      "<%# rbymtnts:disable %><% foo do %>\n  <p>\n  </p>\n<% end %>\n" => "\n  <p>\n  </p>\n",
+      "<% foo do %> <%# rbymtnts:disable erb_block_body %>\n  <p>\n<% end %>\n" => " <%# rbymtnts:disable erb_block_body %>\n  <p>\n",
+      "<%# rbymtnts:disable-next-line %>\n<% foo do %>\n  <p>\n  </p>\n<% end %>\n" => "\n  <p>\n  </p>\n"
+    }.each { |block, content| assert_ignored [content], ["\n  a\n"], block + other, mutators: %w[erb_block_body] }
+    # Neither on the first nor on the last line of the block.
+    assert_ignored [], ["\n  <p><%# rbymtnts:disable %>\n  </p>\n"],
+      "<% foo do %>\n  <p><%# rbymtnts:disable %>\n  </p>\n<% end %>\n", mutators: %w[erb_block_body]
+  end
+
+  def test_directives_for_every_line_of_a_method_body
+    method = "<%\n  def foo\n    # rbymtnts:disable\n\n    a\n    # note\n=begin\nnote\n=end\n    b\n    # rbymtnts:enable\n    c\n  end\n%>\n"
+    assert_ignored [], [method[/a\n.*c/m]], method, mutators: %w[method_body]
+    assert_ignored [method[/a\n.*    b/m]], [], method.sub("    c\n", ""), mutators: %w[method_body]
+  end
+
+  def test_comments_without_a_directive
+    [
+      "<%= foo # note %>",
+      "<%= foo # not rbymtnts:disable %>",
+      "<%# note\n not rbymtnts:disable\n%>",
+      "<!-- rbymtnts:disable -->",
+      "<!-- # rbymtnts:disable -->",
+      "<%%# rbymtnts:disable %>",
+      "<%\n=begin\n# rbymtnts:disable\n=end\n%>",
+      "<%\n=begin\n%>\n<%# rbymtnts:disable %>\n<%# rbymtnts:disable\n%>\n<%\n=end\n%>",
+      "<%= '# rbymtnts:disable' %>",
+      "<% foo(<<~T)\n  # rbymtnts:disable\nT\n%>"
+    ].each { |comment| assert_ignored [], %w[1], "#{comment}\n<%= 1 %>\n" }
+  end
+
+  def test_rejects_directives_that_do_not_work_where_they_are
+    hiding = "Invalid directive placement: a comment at the end of a tag can hide what follows the tag; use <%# rbymtnts:... %>"
+    multiline = "Invalid directive placement: a directive in <%# %> must have the tag on a single line"
+    alone = "must be on its own line"
+    {
+      "<%= foo # rbymtnts:disable %>" => [1, hiding],
+      "\n<% foo # rbymtnts:disable -%>\n" => [2, hiding],
+      "\n<% # rbymtnts:disable %>\n" => [2, hiding],
+      "<% foo(\n) # rbymtnts:unknown %><% bar %>" => [2, hiding],
+      "<%\n  foo\n  # rbymtnts:enable %>" => [3, hiding],
+      "<%= foo # rbymtnts:disable %><%\n1 %>" => [1, hiding],
+      # Hides the end of the block or the call, which is a syntax error.
+      "\n<% if a # rbymtnts:disable %><%= b %><% end %>\n\n" => [2, hiding],
+      "\n<%= foo(1 # rbymtnts:disable %>\n\n" => [2, hiding],
+      "<%# rbymtnts:disable\n%>" => [1, multiline],
+      "<%#\n  note\n  rbymtnts:disable %>" => [3, multiline],
+      "<%# note\r\n  # rbymtnts:disable\r\n%>" => [2, multiline],
+      "<%#\n  rbymtnts:disable -- see #1\n%>" => [2, multiline],
+      "<p><%# rbymtnts:disable-next-line %>\n" => [1, "rbymtnts:disable-next-line #{alone}"],
+      "\n<%# rbymtnts:enable %> <% foo %>\n" => [2, "rbymtnts:enable #{alone}"],
+      "<%\n  foo # rbymtnts:enable\n%>" => [2, "rbymtnts:enable #{alone}"],
+      "<% # rbymtnts:disable-next-line\n  foo %>" => [1, "rbymtnts:disable-next-line #{alone}"],
+      "\n<%# rbymtnts:unknown %>" => [2, "Unknown rbymtnts directive 'unknown'"],
+      "\n<%# rbymtnts: disable %>" => [2, "Invalid rbymtnts directive: # rbymtnts: disable"],
+      "\n<%# rbymtnts:disable foo %>" => [2, "Unknown mutator(s) in directive: foo "],
+      "<%\n  foo # rbymtnts:disable foo\n%>" => [2, "Unknown mutator(s) in directive: foo "],
+      # The first in the template, whichever kind of comment it is in.
+      "<% foo # rbymtnts:unknown\n%>\n<%# rbymtnts:enable foo %>" => [1, "Unknown rbymtnts directive 'unknown'"],
+      "<%# rbymtnts:enable foo %>\n<% foo # rbymtnts:unknown\n%>" => [1, "Unknown mutator(s) in directive: foo "]
+    }.each do |template, (line, message)|
+      error = assert_raises(Rbymtnts::DirectiveError, template) { Rbymtnts::CommentDirectives.parse(template, file_path: "app/a.html.erb") }
+      assert_match(/\Aapp\/a\.html\.erb:#{line}: .*#{Regexp.escape(message)}/, error.message, template)
+    end
+  end
+
+  def test_reports_a_syntax_error_that_no_misplaced_directive_is_in
+    [
+      "<% if a # note %>b<% end %>",
+      "<% if a %>\n<%# rbymtnts:unknown %>",
+      "<% if a # rbymtnts:disable\n%>"
+    ].each do |template|
+      error = assert_raises(Rbymtnts::ExecutionError, template) { Rbymtnts::CommentDirectives.parse(template, file_path: "app/a.html.erb") }
+      assert_match(/\AFailed to parse app\/a\.html\.erb: line \d+: /, error.message)
+    end
+  end
+
+  def test_directives_change_neither_the_mutations_nor_the_lines_after_them
+    lines = ["<ul>", "<% xs.each do |x| %>", "  <li><%= x ? 1 : foo(x, 2) %></li>", "<% end %>", "<%= bar do %>", "  a", "<% end %>"]
+    directive = "<%# rbymtnts:disable %>"
+    expected = generate(lines.join("\n")).map { |mutation| [mutation.mutator, mutation.start_line, mutation.end_line, mutation.apply(lines.join("\n"))] }
+
+    refute_empty expected
+    [["", directive], [directive, ""]].each do |before, after|
+      template = lines.map { |line| before + line + after }.join("\n")
+      mutations = generate(template).map { |mutation| [mutation.mutator, mutation.start_line, mutation.end_line, mutation.apply(template).gsub(directive, "")] }
+      assert_equal expected, mutations
+    end
   end
 
   private
@@ -559,6 +708,13 @@ class TestErbSource < Minitest::Test
   def generate(template, *mutators)
     generator = mutators.empty? ? Rbymtnts::Generator.new : Rbymtnts::Generator.for_mutators(mutators)
     generator.generate("app/a.html.erb", template)
+  end
+
+  # Takes the code whose mutations the directives of the template ignore, and the code of the other mutations.
+  def assert_ignored(ignored, active, template, mutators: %w[numeric_literal])
+    directives = Rbymtnts::CommentDirectives.parse(template, file_path: "app/a.html.erb")
+    actual = generate(template, *mutators).partition { |mutation| directives.ignored?(mutation) }
+    assert_equal [ignored, active], actual.map { |mutations| mutations.map(&:original) }, template
   end
 
   # Takes pairs of a mutator and the template after its mutation.

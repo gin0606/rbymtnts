@@ -7,7 +7,7 @@ module Rbymtnts
     def initialize(bytes, file_path:)
       super(bytes)
       @parse_result = parse_ruby(bytes)
-      raise syntax_error(@parse_result.errors, file_path) unless @parse_result.success?
+      raise parse_error(@parse_result.errors, file_path) unless @parse_result.success?
     end
 
     def encoding

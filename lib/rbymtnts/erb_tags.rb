@@ -2,7 +2,7 @@
 
 module Rbymtnts
   # The tags of an ERB template that hold Ruby, read the way Erubi (the engine of Rails) reads them.
-  # `<%#` is a comment and `<%%` is a literal `<%`, so neither is among them.
+  # `<%#` is a comment, which only `comments` has, and `<%%` is a literal `<%`.
   class ErbTags
     # Unlike in Erubi, `<%%>` at the end is a literal too, which only shows when no other tag follows.
     PATTERN = /<%(={1,2}|-|\#|%|\|)?+(.*?)([-=])?%>/mn
@@ -30,8 +30,12 @@ module Rbymtnts
         @kind == "=" || @kind == "=="
       end
 
+      def comment?
+        @kind == "#"
+      end
+
       def ruby?
-        @kind != "#" && @kind != "%"
+        !comment? && @kind != "%"
       end
 
       def code_range
@@ -50,12 +54,16 @@ module Rbymtnts
       Tag.from(match) if match
     end
 
+    attr_reader :comments
+
     def initialize(bytes)
       @bytes = bytes
       @tags = [] #: Array[Tag]
+      @comments = [] #: Array[Tag]
       offset = 0
       while (tag = self.class.read(bytes, offset))
         @tags << tag if tag.ruby?
+        @comments << tag if tag.comment?
         offset = tag.end_offset
       end
     end

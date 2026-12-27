@@ -5846,6 +5846,75 @@ class TestE2ECLI < Minitest::Test
     end
   end
 
+  def test_erb_directives_ignore_mutations_and_are_reported_with_their_lines
+    Dir.mktmpdir do |dir|
+      template = <<~ERB
+        <h1><%= title %></h1> <%# rbymtnts:disable erb_output_removal -- décor %>
+        <%# rbymtnts:disable %>
+        <p><%= 1 %></p>
+        <%# rbymtnts:enable %>
+        <%= foo(
+          2, # rbymtnts:disable numeric_literal -- same
+          3
+        ) %>
+        <%# rbymtnts:disable-next-line -- list %>
+        <% items.each do |item| %>
+          <li><%= item %></li>
+        <% end %>
+      ERB
+      write_file(dir, "app/list.html.erb", template)
+      mutators = %w[numeric_literal erb_output_removal erb_block_body]
+      write_file(dir, ".rbymtnts.yml", "disabled_mutators: [#{(Rbymtnts::Mutators::NAMES - mutators).join(", ")}]\n")
+
+      stdout, stderr, status = run_cli(["--list", "--format", "json", "--show-ignored", "app/list.html.erb"], chdir: dir)
+
+      assert_equal 0, status.exitstatus, stderr
+      result = JSON.parse(stdout)
+      assert_equal [
+        [5, "erb_output_removal"],
+        [7, "numeric_literal"],
+        [11, "erb_output_removal"]
+      ], result["mutations"].map { |m| [m["start_line"], m["mutator"]] }.sort
+      ignored = result["ignored_mutations"].select { |m| mutators.include?(m["mutator"]) }
+      assert_equal [
+        [1, "erb_output_removal", "inline_directive", "décor", 1],
+        [3, "erb_output_removal", "inline_directive", nil, 2],
+        [3, "numeric_literal", "inline_directive", nil, 2],
+        [6, "numeric_literal", "inline_directive", "same", 6],
+        [10, "erb_block_body", "inline_directive", "list", 9]
+      ], ignored.map { |m| [m["start_line"], m["mutator"], m["ignore_source"], m["ignore_reason"], m["directive_line"]] }.sort_by { |m| m.first(2) }
+    end
+  end
+
+  def test_misplaced_erb_directive_exits_2_with_its_path_and_line_without_running_tests
+    Dir.mktmpdir do |dir|
+      write_file(dir, ".rbymtnts.yml", "test_command: #{"#{RbConfig.ruby} -e 'File.write(\"ran\", \"\")'".inspect}\n")
+      {
+        "<p>\n<%= foo # rbymtnts:disable %>\n" => [2, "use <%# rbymtnts:... %>"],
+        "\n<% if foo # rbymtnts:disable %>a<% end %>\n" => [2, "use <%# rbymtnts:... %>"],
+        "<%#\n  note\n  rbymtnts:disable\n%>\n" => [3, "single line"],
+        "<%# rbymtnts:enable %></p>\n" => [1, "rbymtnts:enable must be on its own line"],
+        "<%# rbymtnts:disabled %>\n" => [1, "Unknown rbymtnts directive 'disabled'"],
+        "\n<%# rbymtnts:disable foo %>\n" => [2, "Unknown mutator(s) in directive: foo"]
+      }.each do |template, (line, message)|
+        write_file(dir, "app/a.html.erb", "#{template}<%= bar %>\n")
+
+        stdout, stderr, status = run_cli(["app/a.html.erb"], chdir: dir)
+
+        assert_equal 2, status.exitstatus, template
+        assert_equal "", stdout
+        assert_includes stderr, "app/a.html.erb:#{line}: "
+        assert_includes stderr, message
+        refute_path_exists File.join(dir, "ran")
+      end
+
+      write_file(dir, "app/a.html.erb", "<%= bar # note %>\n")
+      stdout, stderr, status = run_cli(["--list", "app/a.html.erb"], chdir: dir)
+      assert_equal 0, status.exitstatus, stderr
+      assert_includes stdout, "Total: 1 mutations"
+    end
+  end
+
   def test_closed_stdout_pipe_exits_141_with_empty_stderr
     Dir.mktmpdir do |dir|
       body = (1..250).map { |i| "  def m#{i}; true; end" }.join("\n")

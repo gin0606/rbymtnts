@@ -18,6 +18,9 @@ module Rbymtnts
     UNWRITABLE = /\v|<%/n
     # How Action View finds the outputs that it compiles without parentheses.
     BLOCK_START = /(?:[\s)]do|\{)(?:\s*\|[^|]*\|)?\s*\z/n
+    REST_OF_LINE_BLANK = /\G[ \t\f\v\r]*$/n
+    HIDING_COMMENT = "a comment at the end of a tag can hide what follows the tag; use <%# rbymtnts:... %>"
+    MULTILINE_COMMENT = "a directive in <%# %> must have the tag on a single line"
     # Those that may remove a tag's code up to that of another tag, with the HTML between them.
     CROSSING_MUTATORS = [
       Mutators::StatementRemoval::NAME, Mutators::LogicalSideRemoval::NAME, Mutators::ErbOutputRemoval::NAME
@@ -27,7 +30,8 @@ module Rbymtnts
       super(bytes)
       @tags = ErbTags.new(bytes)
       @ruby = ruby_only
-      @parse_result = parse_template(file_path)
+      @parse_result = parse_ruby(HEAD + @ruby + TAIL)
+      raise template_error(file_path) unless valid_template?
       @split_parts = split_parts
       @outputs = outputs
       @unwrapped_outputs = @outputs.to_set { |statement| range_of(unwrap(statement).location) }
@@ -59,7 +63,7 @@ module Rbymtnts
       end_offset = last.start_offset
       return nil if @tags.blank?(start_offset...end_offset)
 
-      block.location.copy(start_offset: start_offset + HEAD.bytesize, length: end_offset - start_offset)
+      location_of(start_offset, end_offset)
     end
 
     # The method around the Ruby is not in the template.
@@ -92,20 +96,38 @@ module Rbymtnts
       Prism.parse_success?(HEAD + ruby + TAIL, version: Generator::PRISM_VERSION)
     end
 
-    # Directives in templates are not supported.
+    # A Ruby comment is the last thing on its line. The index keeps the order of the others, since sort_by is
+    # not stable.
     def comments
-      []
-    end
-
-    def heredocs
-      []
-    end
-
-    def non_code_lines
-      Set.new
+      (erb_comments + super).sort_by.with_index { |comment, index| [comment.line, index] }
     end
 
     private
+
+    # One for each line of a tag, so that an error can tell the line of the directive.
+    def erb_comments
+      @tags.comments.reject { |tag| commented_out?(tag) }.flat_map do |tag|
+        location = location_of(tag.start_offset, tag.end_offset)
+        standalone = standalone?(location) && bytes.match?(REST_OF_LINE_BLANK, tag.end_offset)
+        lines = "##{bytes.byteslice(tag.code_range)}".split("\n", -1)
+        lines.map.with_index(location.start_line) do |text, line|
+          text = "##{text}" unless text.match?(/\A\s*#/n)
+          Comment.new(text: text, line: line, standalone: standalone, placement_error: (MULTILINE_COMMENT unless lines.one?))
+        end
+      end
+    end
+
+    # Whether the tag is between a `=begin` and a `=end` in the tags around it.
+    def commented_out?(tag)
+      @parse_result.comments.grep(Prism::EmbDocComment).any? do |comment|
+        start_offset = offset_in_file(comment.location)
+        (start_offset...(start_offset + comment.location.length)).cover?(tag.start_offset)
+      end
+    end
+
+    def placement_error(comment)
+      HIDING_COMMENT if outlives_tag?(comment)
+    end
 
     def ruby_only
       ruby = bytes.gsub(/[^\r\n]/n, FILLER)
@@ -119,22 +141,28 @@ module Rbymtnts
     end
 
     # An extra `end` in the template can close the method early and still leave valid Ruby.
-    def parse_template(file_path)
-      parse_result = parse_ruby(HEAD + @ruby + TAIL)
-      return parse_result if parse_result.success? && parse_result.value.statements.body.one?
+    def valid_template?
+      @parse_result.success? && root.statements.body.one?
+    end
 
-      # The errors without the method are about the template alone.
+    # The errors without the method are about the template alone.
+    def template_error(file_path)
       errors = parse_ruby(@ruby).errors.reject { |error| error.type == :invalid_yield }
-      raise syntax_error(errors.empty? ? parse_result.errors : errors, file_path)
+      parse_error(errors.empty? ? @parse_result.errors : errors, file_path)
     end
 
     # The comment would move into the first tag, where it can hide what the engine puts after the code.
     # `<%= foo do %>a<% end # b %>` is valid in Rails, but `<%=  # b %>` is not.
     def ends_with_comment?(tag)
       @parse_result.comments.any? do |comment|
-        start_offset = offset_in_file(comment.location)
-        @tags.holding(start_offset) == tag && @tags.holding(start_offset + comment.location.length) != tag
+        @tags.holding(offset_in_file(comment.location)) == tag && outlives_tag?(comment)
       end
+    end
+
+    # Whether the comment is on the last line of its tag, where it goes on after the `%>`.
+    def outlives_tag?(comment)
+      start_offset = offset_in_file(comment.location)
+      @tags.holding(start_offset) != @tags.holding(start_offset + comment.location.length)
     end
 
     # Whether Rails can compile the output tag without the range. It cannot if code follows, as in
@@ -250,7 +278,11 @@ module Rbymtnts
     end
 
     def offset_in_file(location)
-      location.start_offset - HEAD.bytesize
+      super - HEAD.bytesize
+    end
+
+    def location_of(start_offset, end_offset)
+      root.location.copy(start_offset: start_offset + HEAD.bytesize, length: end_offset - start_offset)
     end
   end
 end

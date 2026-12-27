@@ -16,6 +16,12 @@ module Rbymtnts
 
     UTF8_BOM: String
 
+    class ParseError < ExecutionError
+      attr_reader comments: Array[Comment]
+
+      def initialize: (String message, comments: Array[Comment]) -> void
+    end
+
     class Edit
       attr_reader start_offset: Integer
       attr_reader end_offset: Integer
@@ -29,8 +35,9 @@ module Rbymtnts
       @standalone: bool
       attr_reader text: String
       attr_reader line: Integer
+      attr_reader placement_error: String?
 
-      def initialize: (text: String, line: Integer, standalone: bool) -> void
+      def initialize: (text: String, line: Integer, standalone: bool, placement_error: String?) -> void
       def standalone?: () -> bool
     end
 
@@ -57,12 +64,13 @@ module Rbymtnts
     private
 
     def offset_in_file: (Prism::Location location) -> Integer
+    def placement_error: (Prism::Comment comment) -> String?
     def inline_comments: () -> Array[Prism::Comment]
     def standalone?: (Prism::Location location) -> bool
     def blank_lines: () -> Set[Integer]
     def heredoc_for: (Prism::Node node) -> Heredoc?
     def parse_ruby: (String ruby) -> Prism::ParseResult
-    def syntax_error: (Array[Prism::ParseError] errors, String? file_path) -> ExecutionError
+    def parse_error: (Array[Prism::ParseError] errors, String? file_path) -> ParseError
     def build_edit: (Integer start_offset, Integer end_offset, String replacement) -> Edit?
   end
 end

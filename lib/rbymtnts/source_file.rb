@@ -9,6 +9,16 @@ module Rbymtnts
   class SourceFile
     UTF8_BOM = "\xEF\xBB\xBF".b
 
+    # Has the comments as well, since a misplaced one can be what breaks the syntax.
+    class ParseError < ExecutionError
+      attr_reader :comments
+
+      def initialize(message, comments:)
+        super(message)
+        @comments = comments
+      end
+    end
+
     # A replacement in the file and the bytes of the file after it.
     class Edit
       attr_reader :start_offset, :end_offset, :replacement, :mutated_bytes
@@ -21,14 +31,16 @@ module Rbymtnts
       end
     end
 
-    # A comment that may hold a directive. It is standalone when nothing else is on its line.
+    # A comment that may hold a directive. It is standalone when nothing else is on its line. The placement
+    # error is why a directive cannot be in it, or nil.
     class Comment
-      attr_reader :text, :line
+      attr_reader :text, :line, :placement_error
 
-      def initialize(text:, line:, standalone:)
+      def initialize(text:, line:, standalone:, placement_error:)
         @text = text
         @line = line
         @standalone = standalone
+        @placement_error = placement_error
       end
 
       def standalone?
@@ -70,7 +82,12 @@ module Rbymtnts
     def comments
       inline_comments.map do |comment|
         location = comment.location
-        Comment.new(text: comment.slice, line: location.start_line, standalone: standalone?(location))
+        Comment.new(
+          text: comment.slice,
+          line: location.start_line,
+          standalone: standalone?(location),
+          placement_error: placement_error(comment)
+        )
       end
     end
 
@@ -106,14 +123,19 @@ module Rbymtnts
       location.start_offset
     end
 
+    def placement_error(_comment)
+      nil
+    end
+
     def inline_comments
       @parse_result.comments.grep(Prism::InlineComment).sort_by { |comment| comment.location.start_offset }
     end
 
     def standalone?(location)
       start_offset = offset_in_file(location)
-      line_start_offset = start_offset - location.start_column
-      prefix = bytes.byteslice(line_start_offset, location.start_column) || "".b
+      # The text that was parsed can have more on the first line.
+      line_start_offset = [start_offset - location.start_column, 0].max
+      prefix = bytes.byteslice(line_start_offset...start_offset) || "".b
       prefix = prefix.delete_prefix(UTF8_BOM) if location.start_line == 1
 
       prefix.match?(/\A[ \t\f\v]*\z/)
@@ -154,9 +176,9 @@ module Rbymtnts
       Prism.parse(ruby, version: Generator::PRISM_VERSION)
     end
 
-    def syntax_error(errors, file_path)
+    def parse_error(errors, file_path)
       details = errors.first(3).map { |e| "line #{e.location.start_line}: #{e.message}" }.join("; ")
-      ExecutionError.new("Failed to parse #{file_path || "source"}: #{details}")
+      ParseError.new("Failed to parse #{file_path || "source"}: #{details}", comments: comments)
     end
 
     # Returns nil when the replacement changes nothing.

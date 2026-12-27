@@ -17,16 +17,17 @@ module Rbymtnts
     end
 
     def self.parse(source_bytes, file_path: nil)
-      source = SourceFile.parse(source_bytes, file_path: file_path)
+      source = read_source(source_bytes, file_path)
 
       line_disables = {} #: Hash[Integer, Hash[String, Directive]]
       block_transitions = [] #: Array[[Integer, Hash[String, Directive]]]
       active_block = {} #: Hash[String, Directive]
 
       source.comments.each do |comment|
-        text = Mutation.utf8_display(comment.text).strip
-        next unless text.match?(DIRECTIVE_PREFIX)
+        text = directive_text(comment)
+        next unless text
 
+        check_placement(comment, file_path)
         line = comment.line
         standalone = comment.standalone?
         action, mutators, reason = parse_directive(text, standalone: standalone, file_path: file_path, line: line)
@@ -63,6 +64,28 @@ module Rbymtnts
         heredocs: source.heredocs.select { |heredoc| frozen_line_disables.key?(heredoc.opener_line) }.freeze
       )
     end
+
+    def self.read_source(source_bytes, file_path)
+      SourceFile.parse(source_bytes, file_path: file_path)
+    rescue SourceFile::ParseError => error
+      error.comments.each { |comment| check_placement(comment, file_path) if directive_text(comment) }
+      raise
+    end
+    private_class_method :read_source
+
+    def self.directive_text(comment)
+      text = Mutation.utf8_display(comment.text).strip
+      text if text.match?(DIRECTIVE_PREFIX)
+    end
+    private_class_method :directive_text
+
+    def self.check_placement(comment, file_path)
+      placement_error = comment.placement_error
+      return unless placement_error
+
+      raise DirectiveError, "#{location_prefix(file_path, comment.line)}Invalid directive placement: #{placement_error}"
+    end
+    private_class_method :check_placement
 
     def self.parse_directive(text, standalone:, file_path:, line:)
       match = DIRECTIVE_PATTERN.match(text)

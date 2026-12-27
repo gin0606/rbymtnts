@@ -417,6 +417,29 @@ Rules:
 - Multiline `regexp` mutations inside the pattern cannot use inline Ruby comments (where `#` is pattern syntax or a regex comment); use a block directive around the literal or an [`ignore`](#ignore-rules-ignore) rule. Flag mutations sit on the closing line and accept end-of-line directives.
 - For `method_body`, place a directive on or directly above the `def` line, or cover every non-blank, non-comment body line with a block directive.
 
+In ERB templates, write the same directives in `<%# %>`, or in a Ruby comment that is followed by another line of the same tag:
+
+```erb
+<%= admin ? "Edit" : "View" %> <%# rbymtnts:disable conditional -- checked elsewhere %>
+
+<%# rbymtnts:disable-next-line erb_output_removal -- decoration only %>
+<%= icon("star") %>
+
+<%# rbymtnts:disable erb_block_body, erb_output_removal %>
+<% items.each do |item| %>
+  <li><%= item %></li>
+<% end %>
+<%# rbymtnts:enable erb_block_body, erb_output_removal %>
+
+<%= render "card",
+  compact: true, # rbymtnts:disable boolean -- looks the same
+  title: title %>
+```
+
+- A directive is on its own line if the line has nothing but blanks and that `<%# %>` or Ruby comment. A `disable` next to HTML or another tag, or right after the `<%` of its own tag, is for that line only.
+- A `<%# %>` with a directive must be on a single line. A directive in a Ruby comment on the last line of a tag (`<%= foo # rbymtnts:disable %>`) fails with exit code `2`, because the comment can also hide what follows the tag.
+- Put the directive on the line above where a comment is a syntax error in Rails: on the line of `<% case x %>`, since Rails then keeps the line break before the first `<% when %>`, and after a `do |x|` or `{ |x|` that ends a `<%= %>`.
+
 ## Mutators
 
 42 default mutators are enabled out of the box; 10 opt-in mutators can be enabled via `enabled_mutators`.

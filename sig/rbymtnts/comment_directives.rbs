@@ -24,6 +24,9 @@ module Rbymtnts
       non_code_lines: Set[Integer],
       heredocs: Array[SourceFile::Heredoc]
     ) -> CommentDirectives
+    private def self.read_source: (String source_bytes, String? file_path) -> SourceFile::_Source
+    private def self.directive_text: (SourceFile::Comment comment) -> String?
+    private def self.check_placement: (SourceFile::Comment comment, String? file_path) -> void
     private def self.parse_directive: (String text, standalone: bool, file_path: String?, line: Integer) -> [String, Array[String], String?]
     private def self.parse_mutators_and_reason: (String? rest, file_path: String?, line: Integer, text: String) -> [Array[String], String?]
     private def self.location_prefix: (String? file_path, Integer line) -> String
