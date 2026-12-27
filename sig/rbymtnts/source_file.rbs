@@ -1,0 +1,55 @@
+module Rbymtnts
+  class SourceFile
+    # What each kind of source file provides to the Generator and CommentDirectives.
+    interface _Source
+      def bytes: () -> String
+      def root: () -> Prism::ProgramNode
+      def encoding: () -> Encoding
+      def method_scope: (String? name) -> String?
+      def edit: (String mutator_name, Prism::Location location, String replacement) -> Edit?
+      def syntax_valid?: (Edit edit) -> bool
+      def comments: () -> Array[Comment]
+      def heredocs: () -> Array[Heredoc]
+      def non_code_lines: () -> Set[Integer]
+    end
+
+    class Edit
+      attr_reader start_offset: Integer
+      attr_reader end_offset: Integer
+      attr_reader replacement: String
+      attr_reader mutated_bytes: String
+
+      def initialize: (start_offset: Integer, end_offset: Integer, replacement: String, mutated_bytes: String) -> void
+    end
+
+    class Comment
+      @standalone: bool
+      attr_reader text: String
+      attr_reader line: Integer
+
+      def initialize: (text: String, line: Integer, standalone: bool) -> void
+      def standalone?: () -> bool
+    end
+
+    class Heredoc
+      @start_offset: Integer
+      @end_offset: Integer
+      attr_reader opener_line: Integer
+
+      def initialize: (start_offset: Integer, end_offset: Integer, opener_line: Integer) -> void
+      def contains?: (Integer start_offset, Integer end_offset) -> bool
+    end
+
+    attr_reader bytes: String
+
+    def self.parse: (String source_bytes, file_path: String?) -> _Source
+
+    def initialize: (String bytes) -> void
+
+    private
+
+    def parse_ruby: (String ruby) -> Prism::ParseResult
+    def syntax_error: (Array[Prism::ParseError] errors, String? file_path) -> ExecutionError
+    def build_edit: (Integer start_offset, Integer end_offset, String replacement) -> Edit?
+  end
+end

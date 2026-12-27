@@ -1710,7 +1710,6 @@ module Rbymtnts
 
     def self.default_mutators: (?rails_controller_superclasses: Array[String]) -> Array[Mutators::_Mutator]
     def self.for_mutators: (Array[String] names, ?rails_controller_superclasses: Array[String]) -> Generator
-    def self.parse_source: (String binary, ?file_path: String?) -> Prism::ParseResult
     def self.resolve_prism_version: (?String ruby_version) -> String
 
     def initialize: (?mutators: Array[Mutators::_Mutator]) -> void
@@ -1736,15 +1735,13 @@ module Rbymtnts
 
     def build_mutation: (
       String file_path,
-      String binary,
-      Encoding source_encoding,
+      SourceFile::_Source source,
       String mutator_name,
       Prism::Location location,
-      String replacement,
-      Set[String] active_seen,
-      ?method_scope: String?,
-      ?def_line: Integer?
-    ) -> [String, Mutation]?
+      SourceFile::Edit edit,
+      method_scope: String?,
+      def_line: Integer?
+    ) -> Mutation
     def extract_diff_lines: (
       String binary,
       Encoding source_encoding,

@@ -1,0 +1,24 @@
+module Rbymtnts
+  class RubySource < SourceFile
+    UTF8_BOM: String
+
+    @parse_result: Prism::ParseResult
+
+    def initialize: (String bytes, file_path: String?) -> void
+    def root: () -> Prism::ProgramNode
+    def encoding: () -> Encoding
+    def method_scope: (String? name) -> String?
+    def edit: (String mutator_name, Prism::Location location, String replacement) -> SourceFile::Edit?
+    def syntax_valid?: (SourceFile::Edit edit) -> bool
+    def comments: () -> Array[SourceFile::Comment]
+    def heredocs: () -> Array[SourceFile::Heredoc]
+    def non_code_lines: () -> Set[Integer]
+
+    private
+
+    def inline_comments: () -> Array[Prism::Comment]
+    def standalone?: (Prism::Location location) -> bool
+    def blank_lines: () -> Set[Integer]
+    def heredoc_for: (Prism::Node node) -> SourceFile::Heredoc?
+  end
+end

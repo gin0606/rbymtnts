@@ -1,14 +1,11 @@
 # frozen_string_literal: true
 
-require "prism"
-
 module Rbymtnts
   class CommentDirectives
     DIRECTIVE_PREFIX = /\A#\s*rbymtnts:/
     DIRECTIVE_PATTERN = /\A#\s*rbymtnts:([^\s]+)(?:\s+(.*))?\z/
     REASON_SUFFIX = /(?:\A|\s)--(?:\s+(.+)|\z)/
     VALID_ACTIONS = %w[disable disable-next-line enable].freeze
-    UTF8_BOM = "\xEF\xBB\xBF".b
 
     class Directive
       attr_reader :line, :reason
@@ -19,50 +16,19 @@ module Rbymtnts
       end
     end
 
-    class HeredocSpan
-      attr_reader :opener_line
-
-      def initialize(start_offset:, end_offset:, opener_line:)
-        @start_offset = start_offset
-        @end_offset = end_offset
-        @opener_line = opener_line
-      end
-
-      def contains?(start_offset, end_offset)
-        @start_offset <= start_offset && end_offset <= @end_offset
-      end
-    end
-
     def self.parse(source_bytes, file_path: nil)
-      binary = source_bytes.b
-      parse_result = Generator.parse_source(binary, file_path: file_path)
+      source = SourceFile.parse(source_bytes, file_path: file_path)
 
       line_disables = {} #: Hash[Integer, Hash[String, Directive]]
       block_transitions = [] #: Array[[Integer, Hash[String, Directive]]]
       active_block = {} #: Hash[String, Directive]
-      non_code_lines = blank_lines(binary)
 
-      inline_comments = [] #: Array[Prism::InlineComment]
-      parse_result.comments.each do |comment|
-        if comment.is_a?(Prism::InlineComment)
-          inline_comments << comment
-        else
-          loc = comment.location
-          end_line = (loc.end_column == 0) ? loc.end_line - 1 : loc.end_line # rbymtnts:disable conditional -- =end inside a def body always ends with a newline
-          (loc.start_line..end_line).each { |ln| non_code_lines.add(ln) }
-        end
-      end
-      inline_comments.sort_by! { |comment| comment.location.start_offset }
-
-      inline_comments.each do |comment|
-        location = comment.location
-        line = location.start_line
-        standalone = standalone_comment?(binary, location)
-        non_code_lines.add(line) if standalone
-
-        text = Mutation.utf8_display(comment.slice).strip
+      source.comments.each do |comment|
+        text = Mutation.utf8_display(comment.text).strip
         next unless text.match?(DIRECTIVE_PREFIX)
 
+        line = comment.line
+        standalone = comment.standalone?
         action, mutators, reason = parse_directive(text, standalone: standalone, file_path: file_path, line: line)
 
         case action
@@ -90,75 +56,13 @@ module Rbymtnts
       end
 
       frozen_line_disables = line_disables.transform_values { |map| map.freeze }.freeze
-      heredoc_spans = collect_heredoc_spans(parse_result.value, frozen_line_disables)
       new(
         line_disables: frozen_line_disables,
         block_transitions: block_transitions.freeze,
-        non_code_lines: non_code_lines.freeze,
-        heredoc_spans: heredoc_spans
+        non_code_lines: source.non_code_lines.freeze,
+        heredocs: source.heredocs.select { |heredoc| frozen_line_disables.key?(heredoc.opener_line) }.freeze
       )
     end
-
-    def self.collect_heredoc_spans(root, line_disables)
-      spans = [] #: Array[HeredocSpan]
-      return spans.freeze if line_disables.empty?
-
-      stack = [root] #: Array[Prism::Node]
-      while (node = stack.pop)
-        span = heredoc_span_for(node, line_disables)
-        spans << span if span
-
-        stack.concat(node.compact_child_nodes)
-      end
-      spans.reverse!
-      spans.freeze
-    end
-    private_class_method :collect_heredoc_spans
-
-    def self.heredoc_span_for(node, line_disables)
-      first = case node
-      when Prism::StringNode, Prism::XStringNode
-        node.content_loc
-      when Prism::InterpolatedStringNode, Prism::InterpolatedXStringNode
-        node.parts.first&.location
-      else
-        return nil
-      end
-
-      opening = node.opening_loc
-      return nil if opening.nil? || !opening.slice.start_with?("<<")
-
-      opener_line = opening.start_line
-      return nil unless line_disables.key?(opener_line)
-
-      closing = node.closing_loc
-      return nil unless first && closing
-
-      start_offset = first.start_offset - first.start_column
-      end_offset = closing.start_offset
-      return nil if end_offset <= start_offset
-
-      HeredocSpan.new(start_offset: start_offset, end_offset: end_offset, opener_line: opener_line)
-    end
-    private_class_method :heredoc_span_for
-
-    def self.blank_lines(binary)
-      lines = Set.new #: Set[Integer]
-      binary.each_line.with_index(1) do |raw_line, line_no|
-        lines.add(line_no) if raw_line.match?(/\A[ \t\f\v\r\n]*\z/)
-      end
-      lines
-    end
-    private_class_method :blank_lines
-
-    def self.standalone_comment?(binary, location)
-      line_start_offset = location.start_offset - location.start_column
-      prefix = binary.byteslice(line_start_offset, location.start_column) || "".b
-      prefix = prefix.delete_prefix(UTF8_BOM) if location.start_line == 1
-
-      prefix.match?(/\A[ \t\f\v]*\z/)
-    end
-    private_class_method :standalone_comment?
 
     def self.parse_directive(text, standalone:, file_path:, line:)
       match = DIRECTIVE_PATTERN.match(text)
@@ -214,11 +118,11 @@ module Rbymtnts
 
     private_class_method :new
 
-    def initialize(line_disables:, block_transitions:, non_code_lines:, heredoc_spans:)
+    def initialize(line_disables:, block_transitions:, non_code_lines:, heredocs:)
       @line_disables = line_disables
       @block_transitions = block_transitions
       @non_code_lines = non_code_lines
-      @heredoc_spans = heredoc_spans
+      @heredocs = heredocs
     end
 
     def directive_for(line, mutator)
@@ -283,10 +187,10 @@ module Rbymtnts
     def heredoc_opener_directive(mutation, mutator)
       start_offset = mutation.start_offset
       end_offset = mutation.end_offset
-      @heredoc_spans.each do |span|
-        next unless span.contains?(start_offset, end_offset)
+      @heredocs.each do |heredoc|
+        next unless heredoc.contains?(start_offset, end_offset)
 
-        directive = @line_disables.fetch(span.opener_line)[mutator]
+        directive = @line_disables.fetch(heredoc.opener_line)[mutator]
         return directive if directive
       end
       nil
