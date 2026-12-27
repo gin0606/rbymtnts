@@ -42,7 +42,7 @@ class TestConfig < Minitest::Test
       config = Rbymtnts::Config.load(root: dir, test_command: "ruby -e true")
 
       assert_equal "ruby -e true", config.test_command
-      assert_equal ["lib/**/*.rb"], config.paths
+      assert_equal Rbymtnts::Config.default_paths(dir), config.paths
       assert_equal [], config.exclude
       assert_equal 1, config.jobs
       assert_nil config.timeout
@@ -50,15 +50,24 @@ class TestConfig < Minitest::Test
     end
   end
 
-  def test_default_paths_includes_only_existing_lib_and_app
+  def test_default_paths_find_source_files_in_only_existing_lib_and_app
     Dir.mktmpdir do |dir|
+      add_files = ->(*rel_paths) do
+        rel_paths.each do |rel|
+          FileUtils.mkdir_p(File.join(dir, File.dirname(rel)))
+          File.write(File.join(dir, rel), "true\n")
+        end
+      end
+      find = -> { Rbymtnts::FileFinder.new(root: dir, paths: Rbymtnts::Config.default_paths(dir)).find }
+
+      add_files.call("root.rb", "test/a.rb")
       assert_equal [], Rbymtnts::Config.default_paths(dir)
 
-      FileUtils.mkdir_p(File.join(dir, "app"))
-      assert_equal ["app/**/*.rb"], Rbymtnts::Config.default_paths(dir)
+      add_files.call("app/a.rb", "app/models/b.rb", "app/note.txt", "app/crb")
+      assert_equal ["app/a.rb", "app/models/b.rb"], find.call
 
-      FileUtils.mkdir_p(File.join(dir, "lib"))
-      assert_equal ["lib/**/*.rb", "app/**/*.rb"], Rbymtnts::Config.default_paths(dir)
+      add_files.call("lib/c.rb")
+      assert_equal ["app/a.rb", "app/models/b.rb", "lib/c.rb"], find.call
     end
   end
 

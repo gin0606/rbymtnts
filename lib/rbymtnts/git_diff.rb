@@ -11,7 +11,6 @@ module Rbymtnts
     BINARY_FILES_HEADER = "Binary files ".b
     DEV_NULL = File.join("", "dev", "null").b
     B_PREFIX = "b/".b
-    RB_SUFFIX = ".rb".b
     OCTAL_PREFIX = /\A[0-7]{1,3}/n
     MAX_PATHSPEC_BYTES = 32_768
     DIFF_BASE_ARGS = %w[
@@ -369,7 +368,7 @@ module Rbymtnts
 
     def filter_binary_entries(entries, target_paths)
       if target_paths.nil?
-        return entries.select { |_old_path, new_path| new_path.b.end_with?(RB_SUFFIX) }
+        return entries.select { |_old_path, new_path| new_path.end_with?(*SourceFile::EXTENSIONS) }
       end
 
       target_byte_keys = resolve_target_byte_keys(target_paths)

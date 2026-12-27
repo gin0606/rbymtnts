@@ -7,6 +7,9 @@ module Rbymtnts
   # parsed; every other offset is in the bytes of the file, and `edit` turns the former into the latter.
   # Line numbers are the same in both.
   class SourceFile
+    # Directories are searched for files with these extensions.
+    EXTENSIONS = %w[.rb].freeze
+    GLOB = "**/*{#{EXTENSIONS.join(",")}}".freeze
     UTF8_BOM = "\xEF\xBB\xBF".b
 
     # Has the comments as well, since a misplaced one can be what breaks the syntax.

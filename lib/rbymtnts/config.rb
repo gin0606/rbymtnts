@@ -21,7 +21,7 @@ module Rbymtnts
 
     def self.default_paths(root)
       %w[lib app].filter_map do |dir|
-        "#{dir}/**/*.rb" if File.directory?(File.join(root, dir))
+        "#{dir}/#{SourceFile::GLOB}" if File.directory?(File.join(root, dir))
       end
     end
 

@@ -296,7 +296,7 @@ module Rbymtnts
           raise ConfigError, "Line ranges cannot be specified on directories: #{original_entry}"
         end
 
-        Dir.glob("**/*.rb", base: real).filter_map do |rel|
+        Dir.glob(SourceFile::GLOB, base: real).filter_map do |rel|
           file_full = File.join(real, rel)
           next if File.symlink?(file_full)
           next unless File.file?(file_full)
