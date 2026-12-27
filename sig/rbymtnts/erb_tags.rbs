@@ -26,5 +26,6 @@ module Rbymtnts
     def each: () { (Tag) -> void } -> void
     def holding: (Integer offset) -> Tag?
     def followed_by_html: () -> Array[Tag]
+    def blank?: (Range[Integer] | Range[Integer?] range) -> bool
   end
 end

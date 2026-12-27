@@ -69,9 +69,13 @@ module Rbymtnts
     # The tags with HTML other than blanks between them and the next one.
     def followed_by_html
       @tags.zip(@tags.drop(1)).filter_map do |tag, following|
-        html = @bytes.byteslice(tag.end_offset...following&.start_offset).to_s
-        tag if html.gsub(COMMENT, "").match?(/\S/n)
+        tag unless blank?(tag.end_offset...following&.start_offset)
       end
+    end
+
+    # Whether nothing but blanks and ERB comments is in the range.
+    def blank?(range)
+      !@bytes.byteslice(range).to_s.gsub(COMMENT, "").match?(/\S/n)
     end
   end
 end
