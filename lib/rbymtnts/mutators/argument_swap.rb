@@ -6,8 +6,16 @@ module Rbymtnts
   module Mutators
     class ArgumentSwap
       include ArgumentList
+      include NodeUnwrapping
 
       NAME = "argument_swap"
+      # Receiverless calls that do the same for each name given, so tests cannot notice the order of the
+      # names except through the return value or the definition order. Calls are recognized by name and
+      # form only.
+      NAME_LISTING_CALLS = %i[
+        attr attr_reader attr_writer attr_accessor private public protected module_function
+        private_class_method public_class_method private_constant public_constant
+      ].freeze
 
       def name
         NAME
@@ -20,10 +28,40 @@ module Rbymtnts
 
         items = list.fetch(0)
         positions = items.each_index.select { |index| swappable?(items.fetch(index)) }
-        positions.combination(2).filter_map { |pair| swap(node, list, pair.fetch(0), pair.fetch(1)) }
+        lists_names = lists_names?(node, items)
+        names = positions.select { |index| lists_names && literal_name?(items.fetch(index)) }
+        positions.combination(2).filter_map do |pair|
+          swap(node, list, pair.fetch(0), pair.fetch(1)) unless (pair - names).empty?
+        end
       end
 
       private
+
+      # `delegate` is Active Support's only with `to:`; another method of that name may use the positions.
+      def lists_names?(node, items)
+        return false unless node.is_a?(Prism::CallNode) && node.receiver.nil?
+
+        NAME_LISTING_CALLS.include?(node.name) || (node.name == :delegate && items.any? { |item| target_keyword?(item) })
+      end
+
+      def target_keyword?(item)
+        return false unless item.is_a?(Prism::AssocNode)
+
+        key = item.key
+        key.is_a?(Prism::SymbolNode) && key.unescaped == "to"
+      end
+
+      def literal_name?(item)
+        case (name = unwrap_parentheses(item))
+        when Prism::SymbolNode, Prism::StringNode
+          true
+        when Prism::InterpolatedStringNode
+          # Adjacent literals (`"a" "b"`) are parsed as one even without interpolation.
+          name.parts.all?(Prism::StringNode)
+        else
+          false
+        end
+      end
 
       # Positional arguments, including an explicit hash (`{a: 1}`); keyword arguments, splats,
       # block arguments and `...` keep their places.

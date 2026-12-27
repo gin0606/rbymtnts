@@ -7123,6 +7123,23 @@ class TestMutators < Minitest::Test
     end
   end
 
+  def test_argument_swap_skips_pairs_of_literal_names_in_declarations_that_list_names
+    declarations = NAME_LISTING_DECLARATIONS.map { |name| [name, ""] } +
+      [", to: :x", ", :to => :x", ", \"to\": :x", ", allow_nil: true, to: :x", ", to: :x, **options"].map { |keywords| ["delegate", keywords] }
+    declarations.each do |name, keywords|
+      [
+        ":a, :b, :c", "'a', \"b\"", ":a, 'b'", "(:a), :b", "(:a), ('b')", ":a, ((:b))", ":\"a b\", %q(c)", "\"a\" 'b', :c"
+      ].each do |names|
+        ["#{name} #{names}#{keywords}", "#{name}(#{names}#{keywords})"].each { |source| assert_empty argument_swaps(source), source }
+      end
+
+      assert_equal(
+        ["#{name}(other, :a, 'b'#{keywords})", "#{name} :a, 'b', other#{keywords}"],
+        argument_swaps("#{name} :a, other, 'b'#{keywords}")
+      )
+    end
+  end
+
   def test_argument_removal_removes_each_name_of_declarations_that_list_names
     (NAME_LISTING_DECLARATIONS.map { |name| [name, ""] } + [["delegate", ", to: :x"]]).each do |name, keywords|
       source = "#{name} :a, 'b'#{keywords}"
