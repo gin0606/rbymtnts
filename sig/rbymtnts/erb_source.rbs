@@ -12,13 +12,11 @@ module Rbymtnts
 
     @tags: ErbTags
     @ruby: String
-    @parse_result: Prism::ParseResult
     @split_parts: Hash[String, Set[Integer]]
     @outputs: Set[Prism::Node]
     @unwrapped_outputs: Set[[Integer, Integer]]
 
     def initialize: (String bytes, file_path: String?) -> void
-    def root: () -> Prism::ProgramNode
     def encoding: () -> Encoding
     def method_scope: (String? _name) -> nil
     def edit: (String mutator_name, Prism::Location location, String replacement) -> SourceFile::Edit?
@@ -45,6 +43,5 @@ module Rbymtnts
     def split_clauses: (Array[clause] clauses, Prism::Location? following) -> Array[Integer]
     def rescue_clauses: (Prism::BeginNode begin_node) -> Array[Prism::RescueNode]
     def in_one_tag?: (Prism::Location from, Prism::Location? to) -> bool
-    def offset_in_file: (Prism::Location location) -> Integer
   end
 end

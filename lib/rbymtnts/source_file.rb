@@ -7,6 +7,8 @@ module Rbymtnts
   # parsed; every other offset is in the bytes of the file, and `edit` turns the former into the latter.
   # Line numbers are the same in both.
   class SourceFile
+    UTF8_BOM = "\xEF\xBB\xBF".b
+
     # A replacement in the file and the bytes of the file after it.
     class Edit
       attr_reader :start_offset, :end_offset, :replacement, :mutated_bytes
@@ -60,7 +62,93 @@ module Rbymtnts
       @bytes = bytes
     end
 
+    def root
+      @parse_result.value
+    end
+
+    # In source order, without embedded documents (=begin).
+    def comments
+      inline_comments.map do |comment|
+        location = comment.location
+        Comment.new(text: comment.slice, line: location.start_line, standalone: standalone?(location))
+      end
+    end
+
+    # The lines that are blank or hold nothing but a comment.
+    def non_code_lines
+      lines = blank_lines
+      comments.each { |comment| lines.add(comment.line) if comment.standalone? }
+      @parse_result.comments.grep(Prism::EmbDocComment) do |comment|
+        location = comment.location
+        end_line = (location.end_column == 0) ? location.end_line - 1 : location.end_line # rbymtnts:disable conditional -- =end inside a def body always ends with a newline
+        lines.merge(location.start_line..end_line)
+      end
+      lines
+    end
+
+    # Inner heredocs come before the ones around them.
+    def heredocs
+      heredocs = [] #: Array[Heredoc]
+      stack = [root] #: Array[Prism::Node]
+      while (node = stack.pop)
+        heredoc = heredoc_for(node)
+        heredocs << heredoc if heredoc
+
+        stack.concat(node.compact_child_nodes)
+      end
+      heredocs.reverse
+    end
+
     private
+
+    # Where a location in the text that was parsed starts in the file.
+    def offset_in_file(location)
+      location.start_offset
+    end
+
+    def inline_comments
+      @parse_result.comments.grep(Prism::InlineComment).sort_by { |comment| comment.location.start_offset }
+    end
+
+    def standalone?(location)
+      start_offset = offset_in_file(location)
+      line_start_offset = start_offset - location.start_column
+      prefix = bytes.byteslice(line_start_offset, location.start_column) || "".b
+      prefix = prefix.delete_prefix(UTF8_BOM) if location.start_line == 1
+
+      prefix.match?(/\A[ \t\f\v]*\z/)
+    end
+
+    def blank_lines
+      lines = Set.new #: Set[Integer]
+      bytes.each_line.with_index(1) do |raw_line, line_no|
+        lines.add(line_no) if raw_line.match?(/\A[ \t\f\v\r\n]*\z/)
+      end
+      lines
+    end
+
+    def heredoc_for(node)
+      first = case node
+      when Prism::StringNode, Prism::XStringNode
+        node.content_loc
+      when Prism::InterpolatedStringNode, Prism::InterpolatedXStringNode
+        node.parts.first&.location
+      else
+        return nil
+      end
+
+      opening = node.opening_loc
+      return nil if opening.nil? || !opening.slice.start_with?("<<")
+
+      closing = node.closing_loc
+      return nil unless first && closing
+
+      start_offset = offset_in_file(first) - first.start_column
+      end_offset = offset_in_file(closing)
+      return nil if end_offset <= start_offset
+
+      Heredoc.new(start_offset: start_offset, end_offset: end_offset, opener_line: opening.start_line)
+    end
 
     def parse_ruby(ruby)
       Prism.parse(ruby, version: Generator::PRISM_VERSION)

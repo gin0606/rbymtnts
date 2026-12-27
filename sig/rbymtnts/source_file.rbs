@@ -14,6 +14,8 @@ module Rbymtnts
       def non_code_lines: () -> Set[Integer]
     end
 
+    UTF8_BOM: String
+
     class Edit
       attr_reader start_offset: Integer
       attr_reader end_offset: Integer
@@ -41,14 +43,24 @@ module Rbymtnts
       def contains?: (Integer start_offset, Integer end_offset) -> bool
     end
 
+    @parse_result: Prism::ParseResult
     attr_reader bytes: String
 
     def self.parse: (String source_bytes, file_path: String?) -> _Source
 
     def initialize: (String bytes) -> void
+    def root: () -> Prism::ProgramNode
+    def comments: () -> Array[Comment]
+    def heredocs: () -> Array[Heredoc]
+    def non_code_lines: () -> Set[Integer]
 
     private
 
+    def offset_in_file: (Prism::Location location) -> Integer
+    def inline_comments: () -> Array[Prism::Comment]
+    def standalone?: (Prism::Location location) -> bool
+    def blank_lines: () -> Set[Integer]
+    def heredoc_for: (Prism::Node node) -> Heredoc?
     def parse_ruby: (String ruby) -> Prism::ParseResult
     def syntax_error: (Array[Prism::ParseError] errors, String? file_path) -> ExecutionError
     def build_edit: (Integer start_offset, Integer end_offset, String replacement) -> Edit?

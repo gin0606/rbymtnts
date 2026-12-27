@@ -33,10 +33,6 @@ module Rbymtnts
       @unwrapped_outputs = @outputs.to_set { |statement| range_of(unwrap(statement).location) }
     end
 
-    def root
-      @parse_result.value
-    end
-
     def encoding
       Encoding::UTF_8
     end
