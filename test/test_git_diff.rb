@@ -581,6 +581,7 @@ class TestGitDiff < Minitest::Test
         ATTR
         write_file(dir, "lib/minus_mod.rb", "def a\n  x = true\n  y = true\nend\n")
         write_file(dir, "lib/bin_mod.rb", "def b\n  x = true\n  y = true\nend\n")
+        write_file(dir, "lib/minus_mod.html.erb", "<p>\n  <%= true %>\n</p>\n")
         write_file(dir, "lib/minus_ren_edit.rb", "a = 1\nb = 2\nc = 3\nd = 4\ne = 5\n")
         write_file(dir, "lib/bin_ren_edit.rb", "a = 1\nb = 2\nc = 3\nd = 4\ne = 5\n")
         write_file(dir, "lib/minus_ren_same.rb", "same1 = true\nsame2 = false\n")
@@ -597,6 +598,7 @@ class TestGitDiff < Minitest::Test
         # (a) modifications (changed line only)
         write_file(dir, "lib/minus_mod.rb", "def a\n  x = true\n  y = false\nend\n")
         write_file(dir, "lib/bin_mod.rb", "def b\n  x = false\n  y = true\nend\n")
+        write_file(dir, "lib/minus_mod.html.erb", "<p>\n  <%= false %>\n</p>\n")
         # (b) newly staged files (all lines)
         write_file(dir, "lib/minus_staged.rb", "class MinusStaged\n  def self.label\n    \"minus\"\n  end\nend\n")
         write_file(dir, "lib/bin_staged.rb", "class BinStaged\n  def self.label\n    \"bin\"\n  end\nend\n")
@@ -652,6 +654,7 @@ class TestGitDiff < Minitest::Test
         compat_changes = Rbymtnts::GitDiff.new(root: dir).collect(uncommitted: true)
         assert_equal [3..3], compat_changes.ranges_for("lib/minus_mod.rb")
         assert_equal [2..2], compat_changes.ranges_for("lib/bin_mod.rb")
+        assert_equal [2..2], compat_changes.ranges_for("lib/minus_mod.html.erb")
         assert_equal [1..5], compat_changes.ranges_for("lib/minus_staged.rb")
         assert_equal [5..5], compat_changes.ranges_for("lib/minus_ren_edited.rb")
         refute compat_changes.include_file?("lib/minus_ren_same2.rb")

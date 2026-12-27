@@ -2,7 +2,7 @@
 
 Runner-agnostic, [Prism](https://ruby.github.io/prism/)-based mutation testing for Ruby (`>= 3.3.0`).
 
-`rbymtnts` mutates Ruby source files in isolated temporary copies of your project and runs your existing test command (Minitest, RSpec, or any shell command) against each mutant—leaving your working tree untouched. It supports full and Git-diff runs, parallel workers, YAML and inline comment ignores, and `text` / `json` / `jsonl` output, with only `prism (>= 1.5.2, < 3)` and the Ruby standard library as runtime dependencies.
+`rbymtnts` mutates Ruby source files and the Ruby in [ERB templates](#erb-templates) in isolated temporary copies of your project and runs your existing test command (Minitest, RSpec, or any shell command) against each mutant—leaving your working tree untouched. It supports full and Git-diff runs, parallel workers, YAML and inline comment ignores, and `text` / `json` / `jsonl` output, with only `prism (>= 1.5.2, < 3)` and the Ruby standard library as runtime dependencies.
 
 ## Installation
 
@@ -55,7 +55,7 @@ Some projects need extra setup:
 # Run all mutations configured in .rbymtnts.yml
 bundle exec rbymtnts
 
-# Target specific files, line ranges, directories (recursively **/*.rb), or glob patterns
+# Target specific files, line ranges, directories (recursively **/*.rb and **/*.erb), or glob patterns
 bundle exec rbymtnts lib/my_gem/parser.rb lib/my_gem/models
 bundle exec rbymtnts lib/my_gem/parser.rb:10-40 lib/my_gem/parser.rb:85
 
@@ -94,7 +94,7 @@ bundle exec rbymtnts -j 4 --timeout 15
 Usage: rbymtnts [options] [PATH ...]
 ```
 
-Positional `[PATH ...]` arguments accept files (optionally with `:LINE` or `:START-END`), directories (`**/*.rb`), or glob patterns within the project root, overriding `paths` in `.rbymtnts.yml`.
+Positional `[PATH ...]` arguments accept files (optionally with `:LINE` or `:START-END`), directories (`**/*.rb` and `**/*.erb`), or glob patterns within the project root, overriding `paths` in `.rbymtnts.yml`.
 
 | Option | Default | Description |
 | --- | --- | --- |
@@ -182,7 +182,7 @@ Unknown keys fail with exit code `2`.
 | --- | --- | --- | --- |
 | `test_command` | String | — | Shell command run in each worker workspace. Required unless `--test-command`, `test_commands`, or `--list` is given. |
 | `test_commands` | Array of Mappings | `[]` | Test commands for specific files (see [below](#test-commands-per-file-test_commands)). Ignored when `--test-command` is given. |
-| `paths` | Array of Strings | `lib/**/*.rb`, `app/**/*.rb` (for existing dirs) | Target files, directories, or globs. Overridden by CLI `[PATH ...]`. Line-range syntax is not supported here. |
+| `paths` | Array of Strings | `**/*.rb` and `**/*.erb` in `lib` and `app` (for existing dirs) | Target files, directories, or globs. Overridden by CLI `[PATH ...]`. Line-range syntax is not supported here. |
 | `exclude` | Array of Strings | `[]` | Patterns excluded from mutation generation (still copied into worker workspaces). |
 | `jobs` | Integer (`>= 1`) | `1` | Parallel worker count (capped at active mutation count). Overridden by `-j` / `--jobs`. |
 | `timeout` | Positive Number | auto (`max(baseline * 5.0, 30.0)`) | Per-command timeout in seconds (also applied to baseline runs). Overridden by `--timeout`. |
@@ -204,20 +204,23 @@ test_commands:
   - path: app/**/*.rb
     test_file: spec/%{name}_spec.rb
     test_command: bundle exec rspec %{test_file}
+  - path: app/**/*.erb # app/views/users/show.html.erb -> spec/views/users/show.html.erb_spec.rb
+    test_file: spec/%{name}.erb_spec.rb
+    test_command: bundle exec rspec %{test_file}
 ```
 
 - `path` (required): Relative file path, directory prefix, or glob within the project root.
 - `test_command` (required): Shell command to run for mutations in those files.
 - `test_file`: Relative path of a test file or directory. The rule applies only to source files whose `test_file` exists.
 
-The first rule that applies to a file is used, then the top-level `test_command`. If neither gives a command for a file with active mutations, the run stops with exit code `2` before the baseline and lists those files.
+The first rule that applies to a file is used, then the top-level `test_command`. If neither gives a command for a file with active mutations, the run stops with exit code `2` before the baseline and lists those files. Without a top-level `test_command`, the rules must therefore cover the [ERB templates](#erb-templates) as well.
 
 Placeholders (unknown `%{...}` names fail with exit code `2`):
 
 | Placeholder | Value for `app/models/user.rb` with `path: app/**/*.rb` |
 | --- | --- |
 | `%{file}` | `app/models/user.rb` |
-| `%{name}` | `models/user`: the path without its extension, relative to the directories before the first glob in `path` (or relative to `path` itself when it is a directory; just the base name when it is a file) |
+| `%{name}` | `models/user` (`views/users/show.html` for `app/views/users/show.html.erb` with `path: app/**/*.erb`): the path without its last extension, relative to the directories before the first glob in `path` (or relative to `path` itself when it is a directory; just the base name when it is a file) |
 | `%{test_file}` | The expanded `test_file` (in `test_command` only) |
 
 Values are escaped for the shell, so do not put quotes around placeholders in `test_command`.
@@ -378,6 +381,23 @@ Notes:
 
 - The symlink points directly to the original `node_modules` (not read-only), so writes under `node_modules` (e.g. `node_modules/.cache`) persist in the original tree and can interfere across parallel workers. Workspace cleanup removes only the symlink.
 - In monorepos (Yarn/pnpm workspaces) or projects with locally linked packages, symlinks inside `node_modules` resolve relative to the original tree rather than the worker's mutated copy.
+
+## ERB Templates
+
+`.erb` files are targeted like `.rb` files: by default in `lib` and `app`, in directories given as paths, and in diff mode.
+
+- The Ruby in `<% %>`, `<%= %>`, and `<%== %>` is mutated by the same [mutators](#mutators) as a `.rb` file, as if the template were the body of a method. `erb_output_removal` and `erb_block_body` are for templates only.
+- HTML is never mutated on its own, but it goes with a block that is removed.
+- Templates are parsed the way Rails does it, so lines that start with `%` are text, not Ruby.
+- Templates are read as UTF-8, whatever an `encoding` comment says.
+- [Comments](#ignoring-mutations-with-comments) can ignore mutations here too.
+
+A template that cannot be parsed stops the run with exit code `2`, as a `.rb` file does. Use `exclude` for templates that no test renders, such as those of generators:
+
+```yaml
+exclude:
+  - lib/generators/**/templates/**
+```
 
 ## Ignoring Mutations with Comments
 

@@ -5804,6 +5804,140 @@ class TestE2ECLI < Minitest::Test
     end
   end
 
+  def test_erb_templates_are_found_wherever_ruby_files_are
+    with_clean_git_env do
+      Dir.mktmpdir do |dir|
+        init_git_repo(dir)
+        ruby = "A = 1\nB = 2\nC = 3\n"
+        erb = "<p>1</p>\n<%= 2 %>\n<%= 3 %>\n"
+        ruby_files = %w[app/models/user.rb lib/parser.rb lib/skip/a.rb node_modules/a.rb elsewhere/a.rb]
+        erb_files = %w[
+          app/views/show.html.erb app/views/minus.html.erb app/views/same.html.erb app/views/legacy/old.html.erb
+          app/views/.hidden.erb app/assets/a.js.erb lib/mail.erb lib/skip/a.erb node_modules/a.erb config/database.yml.erb
+          elsewhere/a.erb
+        ]
+        ruby_files.each { |path| write_file(dir, path, ruby) }
+        erb_files.each { |path| write_file(dir, path, erb) }
+        write_file(dir, "app/views/show.html.haml", "= 1\n")
+        write_file(dir, "app/assets/a.js", "1\n")
+        File.symlink("show.html.erb", File.join(dir, "app/views/link.html.erb"))
+        File.symlink("../../elsewhere", File.join(dir, "app/views/linked"))
+        write_file(dir, ".gitignore", "app/views/ignored.html.erb\n")
+        write_file(dir, ".gitattributes", "app/views/minus.html.erb -diff\n")
+        config = <<~YAML
+          exclude: [app/views/legacy]
+          copy_exclude: [lib/skip]
+          disabled_mutators: [#{(Rbymtnts::Mutators::NAMES - %w[numeric_literal]).join(", ")}]
+        YAML
+        write_file(dir, ".rbymtnts.yml", config)
+        run_git!(dir, "add", ".")
+        run_git!(dir, "commit", "-m", "initial")
+
+        targets = ->(*args) do
+          stdout, stderr, status = run_cli(["--list", "--format", "json", *args], chdir: dir)
+          assert_equal 0, status.exitstatus, stderr
+          JSON.parse(stdout)["mutations"].map { |m| [m["file_path"], m["start_line"]] }.sort
+            .group_by(&:first).transform_values { |pairs| pairs.map(&:last) }
+        end
+        app = {
+          "app/assets/a.js.erb" => [2, 3],
+          "app/models/user.rb" => [1, 2, 3],
+          "app/views/minus.html.erb" => [2, 3],
+          "app/views/same.html.erb" => [2, 3],
+          "app/views/show.html.erb" => [2, 3]
+        }
+        lib = {"lib/mail.erb" => [2, 3], "lib/parser.rb" => [1, 2, 3]}
+
+        assert_equal app.merge(lib), targets.call
+        assert_equal app, targets.call("app")
+        assert_equal app.slice("app/views/minus.html.erb", "app/views/same.html.erb", "app/views/show.html.erb"), targets.call("app/views")
+        assert_equal({"app/views/show.html.erb" => [3]}, targets.call("app/views/show.html.erb:3-9"))
+        write_file(dir, ".rbymtnts.yml", "#{config}paths: [app]\n")
+        assert_equal app, targets.call
+        write_file(dir, ".rbymtnts.yml", config)
+        assert_empty targets.call("--uncommitted")
+
+        run_git!(dir, "checkout", "-b", "feature")
+        committed = %w[app/views/minus.html.erb app/views/legacy/old.html.erb lib/skip/a.erb config/database.yml.erb]
+        committed.each { |path| write_file(dir, path, erb.sub("3", "4")) }
+        write_file(dir, "lib/parser.rb", ruby.sub("1", "4"))
+        run_git!(dir, "commit", "-am", "feature")
+        assert_empty targets.call("--uncommitted")
+
+        write_file(dir, "app/views/show.html.erb", erb.sub("<p>1", "<p>4").sub("<%= 2", "<%= 4"))
+        write_file(dir, "app/views/legacy/old.html.erb", erb.sub("2", "4"))
+        write_file(dir, "app/models/user.rb", ruby.sub("2", "4"))
+        run_git!(dir, "add", "app/models/user.rb")
+        %w[app/views/new.html.erb app/views/ignored.html.erb app/views/legacy/new.html.erb config/new.yml.erb].each do |path|
+          write_file(dir, path, erb)
+        end
+        uncommitted = {
+          "app/models/user.rb" => [2],
+          "app/views/new.html.erb" => [2, 3],
+          "app/views/show.html.erb" => [2]
+        }
+        committed = {"app/views/minus.html.erb" => [3], "lib/parser.rb" => [1]}
+        assert_equal uncommitted, targets.call("--uncommitted")
+        assert_equal uncommitted.merge(committed), targets.call("--base", "main")
+        assert_equal({"app/views/new.html.erb" => [3]}, targets.call("--base", "main", "app/views/new.html.erb:3", "app/views/same.html.erb"))
+
+        write_file(dir, "app/views/minus.html.erb", erb.sub("2", "5").sub("3", "4"))
+        assert_equal uncommitted.merge("app/views/minus.html.erb" => [2]), targets.call("--uncommitted")
+      end
+    end
+  end
+
+  def test_run_without_paths_tests_ruby_files_and_erb_templates
+    Dir.mktmpdir do |dir|
+      write_file(dir, "app/models/cart.rb", <<~RUBY)
+        class Cart
+          def total = 2 * 3
+
+          def discount = 10 - 1
+        end
+      RUBY
+      write_file(dir, "app/views/cart.html.erb", <<~ERB)
+        <p><%= cart.total + 1 %></p>
+        <p><%= cart.discount %></p>
+      ERB
+      write_file(dir, "test/cart_test.rb", <<~RUBY)
+        require "erb"
+        require "minitest/autorun"
+        require_relative "../app/models/cart"
+
+        class CartTest < Minitest::Test
+          def test_total
+            assert_equal 6, Cart.new.total
+          end
+
+          def test_view
+            html = ERB.new(File.read("app/views/cart.html.erb")).result_with_hash(cart: Cart.new)
+            assert_includes html, "<p>7</p>"
+          end
+        end
+      RUBY
+      write_file(dir, ".rbymtnts.yml", "test_command: #{RbConfig.ruby} test/cart_test.rb\n")
+      before = snapshot_tree(dir)
+
+      stdout, stderr, status = run_cli([], chdir: dir)
+
+      assert_equal 1, status.exitstatus, "stderr: #{stderr}\nstdout: #{stdout}"
+      statuses = stderr.scan(/^\[\d+\/\d+\] (\w+) (\S+) /).group_by(&:last).transform_values { |pairs| pairs.map(&:first).uniq }
+      assert_equal({
+        "app/models/cart.rb:2" => ["KILLED"],
+        "app/models/cart.rb:4" => ["SURVIVED"],
+        "app/views/cart.html.erb:1" => ["KILLED"],
+        "app/views/cart.html.erb:2" => ["SURVIVED"]
+      }, statuses)
+      assert_includes stdout, <<~DIFF
+        SURVIVED [erb_output_removal] app/views/cart.html.erb:2
+          -<p><%= cart.discount %></p>
+          +<p><%=  %></p>
+      DIFF
+      assert_equal before, snapshot_tree(dir)
+    end
+  end
+
   def test_disabling_erb_output_removal_leaves_no_removal_of_a_whole_output
     Dir.mktmpdir do |dir|
       write_file(dir, "app/list.erb", <<~ERB)

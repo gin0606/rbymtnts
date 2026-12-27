@@ -63,11 +63,11 @@ class TestConfig < Minitest::Test
       add_files.call("root.rb", "test/a.rb")
       assert_equal [], Rbymtnts::Config.default_paths(dir)
 
-      add_files.call("app/a.rb", "app/models/b.rb", "app/note.txt", "app/crb")
-      assert_equal ["app/a.rb", "app/models/b.rb"], find.call
+      add_files.call("app/a.rb", "app/views/b.html.erb", "app/note.txt", "app/crb", "app/cerb", "app/d.erb.txt")
+      assert_equal ["app/a.rb", "app/views/b.html.erb"], find.call
 
-      add_files.call("lib/c.rb")
-      assert_equal ["app/a.rb", "app/models/b.rb", "lib/c.rb"], find.call
+      add_files.call("lib/c.rb", "lib/d.erb")
+      assert_equal ["app/a.rb", "app/views/b.html.erb", "lib/c.rb", "lib/d.erb"], find.call
     end
   end
 
@@ -495,16 +495,20 @@ class TestConfig < Minitest::Test
       File.write(outside, "true\n")
       File.symlink(outside, File.join(dir, "lib/outside_link.rb"))
       File.symlink("real.rb", File.join(dir, "lib/internal_link.rb"))
+      File.symlink(outside, File.join(dir, "lib/outside_link.erb"))
 
       # Glob skips symlinks so internal link isn't duplicated and external link isn't mutated
       glob_finder = Rbymtnts::FileFinder.new(root: dir, paths: ["lib/**/*.rb"])
       assert_equal ["lib/real.rb"], glob_finder.find
 
+      # So does a directory
+      assert_equal ["lib/real.rb"], Rbymtnts::FileFinder.new(root: dir, paths: ["lib"]).find
+
       # Explicit literal symlink pointing outside root is rejected
-      err = assert_raises(Rbymtnts::ConfigError) do
-        Rbymtnts::FileFinder.new(root: dir, paths: ["lib/outside_link.rb"]).find
+      %w[lib/outside_link.rb lib/outside_link.erb].each do |path|
+        err = assert_raises(Rbymtnts::ConfigError) { Rbymtnts::FileFinder.new(root: dir, paths: [path]).find }
+        assert_match(/outside project root/, err.message)
       end
-      assert_match(/outside project root/, err.message)
     end
   end
 

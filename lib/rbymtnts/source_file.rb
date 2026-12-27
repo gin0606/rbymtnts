@@ -7,8 +7,9 @@ module Rbymtnts
   # parsed; every other offset is in the bytes of the file, and `edit` turns the former into the latter.
   # Line numbers are the same in both.
   class SourceFile
+    ERB_EXTENSION = ".erb"
     # Directories are searched for files with these extensions.
-    EXTENSIONS = %w[.rb].freeze
+    EXTENSIONS = [".rb", ERB_EXTENSION].freeze
     GLOB = "**/*{#{EXTENSIONS.join(",")}}".freeze
     UTF8_BOM = "\xEF\xBB\xBF".b
 
@@ -67,7 +68,7 @@ module Rbymtnts
     end
 
     def self.parse(source_bytes, file_path:)
-      kind = file_path&.end_with?(".erb") ? ErbSource : RubySource
+      kind = file_path&.end_with?(ERB_EXTENSION) ? ErbSource : RubySource
       kind.new(source_bytes.b, file_path: file_path)
     end
 
