@@ -26,6 +26,10 @@ module Rbymtnts
         @end_offset = end_offset
       end
 
+      def output?
+        @kind == "=" || @kind == "=="
+      end
+
       def ruby?
         @kind != "#" && @kind != "%"
       end

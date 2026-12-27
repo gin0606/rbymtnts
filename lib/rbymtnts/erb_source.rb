@@ -16,8 +16,12 @@ module Rbymtnts
     HTML_STATEMENT = ";0".b
     # Filler in a replacement is HTML that would be lost, and `<%` is not code. keeps_tag? finds `%>`.
     UNWRITABLE = /\v|<%/n
+    # How Action View finds the outputs that it compiles without parentheses.
+    BLOCK_START = /(?:[\s)]do|\{)(?:\s*\|[^|]*\|)?\s*\z/n
     # Those that may remove a tag's code up to that of another tag, with the HTML between them.
-    CROSSING_MUTATORS = [Mutators::StatementRemoval::NAME, Mutators::LogicalSideRemoval::NAME].freeze
+    CROSSING_MUTATORS = [
+      Mutators::StatementRemoval::NAME, Mutators::LogicalSideRemoval::NAME, Mutators::ErbOutputRemoval::NAME
+    ].freeze
 
     def initialize(bytes, file_path:)
       super(bytes)
@@ -25,6 +29,8 @@ module Rbymtnts
       @ruby = ruby_only
       @parse_result = parse_template(file_path)
       @split_parts = split_parts
+      @outputs = outputs
+      @unwrapped_outputs = @outputs.to_set { |statement| range_of(unwrap(statement).location) }
     end
 
     def root
@@ -35,6 +41,31 @@ module Rbymtnts
       Encoding::UTF_8
     end
 
+    def erb_template
+      self
+    end
+
+    # Whether the statement is all that a `<%= %>` prints.
+    def output?(statement)
+      @outputs.include?(statement)
+    end
+
+    # From the end of the tag with the start of the block to the start of the tag with its end. nil if both
+    # are in one tag or nothing is between them. A comment at the end of either tag would hide the code after
+    # it: Rails only adds a line break after `<% end # foo %>` if the tag is alone on its line.
+    def block_content(block)
+      first = @tags.holding(offset_in_file(block.opening_loc))
+      last = @tags.holding(offset_in_file(block.closing_loc))
+      return nil unless first && last && first != last
+      return nil if ends_with_comment?(first) || ends_with_comment?(last)
+
+      start_offset = first.end_offset
+      end_offset = last.start_offset
+      return nil if @tags.blank?(start_offset...end_offset)
+
+      block.location.copy(start_offset: start_offset + HEAD.bytesize, length: end_offset - start_offset)
+    end
+
     # The method around the Ruby is not in the template.
     def method_scope(_name)
       nil
@@ -43,12 +74,17 @@ module Rbymtnts
     def edit(mutator_name, location, replacement)
       start_offset = offset_in_file(location)
       end_offset = start_offset + location.length
+      # What block_content gives is made of whole tags.
+      return build_edit(start_offset, end_offset, replacement) if mutator_name == Mutators::ErbBlockBody::NAME
+
       first = @tags.holding(start_offset)
       last = @tags.holding(end_offset)
       return nil unless first && last
       return nil unless first == last || CROSSING_MUTATORS.include?(mutator_name)
       return nil if first != last && ends_with_comment?(last)
+      return nil if mutator_name == Mutators::ErbOutputRemoval::NAME && !blank_without?(start_offset...end_offset, first, last)
       return nil if @split_parts[mutator_name]&.include?(start_offset)
+      return nil if mutator_name == Mutators::StatementRemoval::NAME && @unwrapped_outputs.include?(range_of(location))
       return nil if replacement.b.match?(UNWRITABLE)
 
       edit = build_edit(start_offset, end_offset, replacement)
@@ -103,6 +139,59 @@ module Rbymtnts
         start_offset = offset_in_file(comment.location)
         @tags.holding(start_offset) == tag && @tags.holding(start_offset + comment.location.length) != tag
       end
+    end
+
+    # Whether Rails can compile the output tag without the range. It cannot if code follows, as in
+    # `<%= ; end %>`, or if a comment that stays looks like the start of a block.
+    def blank_without?(range, first, last)
+      before = bytes.byteslice(first.code_start...range.begin).to_s
+      after = bytes.byteslice(range.end...last.code_end).to_s
+      !after.match?(Mutators::ErbContext::CODE) && !(before + after).match?(BLOCK_START)
+    end
+
+    # StatementRemoval removes a statement in parentheses without them.
+    def unwrap(statement)
+      return statement unless statement.is_a?(Prism::ParenthesesNode)
+
+      statements = statement.body
+      return statement unless statements.is_a?(Prism::StatementsNode) && statements.body.one?
+
+      unwrap(statements.body.fetch(0))
+    end
+
+    def range_of(location)
+      [location.start_offset, location.end_offset]
+    end
+
+    # The first statements of output tags, unless another follows in the tag where they end.
+    def outputs
+      by_tag = statements_by_tag
+      outputs = Set.new.compare_by_identity #: Set[Prism::Node]
+      by_tag.each do |tag, statements|
+        next unless tag.output?
+
+        statement = statements.min_by { |node| node.location.start_offset } #: Prism::Node
+        end_offset = statement.location.end_offset
+        last_tag = @tags.holding(end_offset - HEAD.bytesize)
+        followed = by_tag.fetch(last_tag, []).any? { |other| other.location.start_offset >= end_offset }
+        outputs << statement unless followed
+      end
+      outputs
+    end
+
+    # The outermost of the statements that start in each tag.
+    def statements_by_tag
+      statements = {} #: Hash[ErbTags::Tag, Array[Prism::Node]]
+      stack = [[root, nil]] #: Array[[Prism::Node, ErbTags::Tag?]]
+      while (entry = stack.pop)
+        node, outer_tag = entry
+        node.compact_child_nodes.each do |child|
+          tag = node.is_a?(Prism::StatementsNode) ? @tags.holding(offset_in_file(child.location)) : outer_tag
+          (statements[tag] ||= []) << child if tag && tag != outer_tag
+          stack << [child, tag]
+        end
+      end
+      statements
     end
 
     # Whether the tags that the edit touches are now one tag of the same kind that ends in the same place.

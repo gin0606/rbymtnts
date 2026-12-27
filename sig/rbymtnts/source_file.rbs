@@ -5,6 +5,7 @@ module Rbymtnts
       def bytes: () -> String
       def root: () -> Prism::ProgramNode
       def encoding: () -> Encoding
+      def erb_template: () -> Mutators::ErbContext::_Template?
       def method_scope: (String? name) -> String?
       def edit: (String mutator_name, Prism::Location location, String replacement) -> Edit?
       def syntax_valid?: (Edit edit) -> bool

@@ -5,6 +5,8 @@ require "prism"
 module Rbymtnts
   module Mutators
     module LexicalScope
+      # Those whose block takes exactly the arguments that it reads.
+      LAMBDA_METHODS = %i[lambda define_method define_singleton_method].freeze
       NUMBERED_PARAMETER = /\A_[1-9]\z/
 
       class Scope
@@ -249,6 +251,23 @@ module Rbymtnts
           end
         end
 
+        # For the part of a node that is in the location. In an ERB template, that can be the start of a node
+        # without its end, as in `end; bar do |x|`, and the rest would go to what is before it.
+        # Stricter than safe_to_remove? for local variables, but lets a block lose its implicit parameters,
+        # since one that prints its item often has no other use of it.
+        def safe_to_remove_from_template?(root, location)
+          offsets = location.start_offset...location.end_offset
+          removed = subtree(root).select { |node| offsets.cover?(node.location.start_offset) }
+          return true if removed.empty?
+          return false if removed.any? { |node| cut?(node, location) }
+
+          start_seq = removed.map { |node| lex_enter(node) }.min #: Integer
+          end_seq = removed.map { |node| lex_enter(node) }.max + 1
+          return false if removed.any? { |node| read_after?(node, end_seq) }
+
+          implicit_parameters_safe?(scope_stack(removed.fetch(0)).fetch(-1), start_seq, end_seq)
+        end
+
         def safe_to_swap_range?(items, first_index, second_index)
           first_slot = items.fetch(first_index)
           last_slot = items.fetch(second_index)
@@ -267,6 +286,58 @@ module Rbymtnts
 
         def implicit_reads_safe?(scope, start_seq, end_seq)
           scope.implicit_reads.each_value.all? { |reads| reads_outside?(reads, start_seq, end_seq) }
+        end
+
+        # Losing one changes the arity of a lambda, and losing `_2` changes the value of `_1`.
+        def implicit_parameters_safe?(scope, start_seq, end_seq)
+          return implicit_reads_safe?(scope, start_seq, end_seq) if lambda_scopes.include?(scope)
+
+          kept, lost = scope.implicit_reads.partition { |_, reads| reads_outside?(reads, start_seq, end_seq) }
+          kept.empty? || lost.all? { |name, _| name < kept.map(&:first).max }
+        end
+
+        def lambda_scopes
+          @lambda_scopes ||= @scope_map.each_key.with_object(Set.new.compare_by_identity) do |node, scopes|
+            case node
+            when Prism::LambdaNode
+              scopes.merge(inner_scopes(node))
+            when Prism::CallNode
+              block = node.block
+              scopes.merge(inner_scopes(block)) if block.is_a?(Prism::BlockNode) && LAMBDA_METHODS.include?(node.name)
+            end
+          end
+        end
+
+        def inner_scopes(block)
+          block.compact_child_nodes.map { |child| scope_stack(child).fetch(-1) }
+        end
+
+        # Clauses do not count: they belong to a node that is before the location and has its end after it.
+        def cut?(node, location)
+          return false if node.location.end_offset <= location.end_offset
+
+          case node
+          when Prism::StatementsNode, Prism::ElseNode, Prism::RescueNode, Prism::EnsureNode, Prism::WhenNode, Prism::InNode
+            false
+          when Prism::IfNode
+            node.if_keyword_loc&.slice != "elsif"
+          else
+            true
+          end
+        end
+
+        # Outer nodes come first.
+        def subtree(root)
+          nodes = [root] #: Array[Prism::Node]
+          nodes.each { |node| nodes.concat(node.compact_child_nodes) }
+        end
+
+        # Whether the node assigns a variable of its scope that is read later. An assignment in between can
+        # be skipped or, like `+=`, need the lost one.
+        def read_after?(node, end_seq)
+          write = local_write_node(node)
+          reads = scope_stack(node).fetch(-1).reads[write.name] if write
+          !reads.nil? && reads.fetch(-1) >= end_seq
         end
 
         def all_writes_safe?(root_list, base_scope_stack, start_seq, end_seq)

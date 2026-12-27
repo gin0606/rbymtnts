@@ -12,6 +12,7 @@ module Rbymtnts
 
       def self.from: (MatchData match) -> Tag
       def initialize: (kind: String?, start_offset: Integer, code_start: Integer, code_end: Integer, end_offset: Integer) -> void
+      def output?: () -> bool
       def ruby?: () -> bool
       def code_range: () -> Range[Integer]
       def closing_range: () -> Range[Integer]

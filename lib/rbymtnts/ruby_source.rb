@@ -20,6 +20,10 @@ module Rbymtnts
       @parse_result.source.encoding
     end
 
+    def erb_template
+      nil
+    end
+
     def method_scope(name)
       name
     end

@@ -7,18 +7,24 @@ module Rbymtnts
     FILLER: String
     HTML_STATEMENT: String
     UNWRITABLE: Regexp
+    BLOCK_START: Regexp
     CROSSING_MUTATORS: Array[String]
 
     @tags: ErbTags
     @ruby: String
     @parse_result: Prism::ParseResult
     @split_parts: Hash[String, Set[Integer]]
+    @outputs: Set[Prism::Node]
+    @unwrapped_outputs: Set[[Integer, Integer]]
 
     def initialize: (String bytes, file_path: String?) -> void
     def root: () -> Prism::ProgramNode
     def encoding: () -> Encoding
     def method_scope: (String? _name) -> nil
     def edit: (String mutator_name, Prism::Location location, String replacement) -> SourceFile::Edit?
+    def erb_template: () -> self
+    def output?: (Prism::Node statement) -> bool
+    def block_content: ((Prism::BlockNode | Prism::LambdaNode) block) -> Prism::Location?
     def syntax_valid?: (SourceFile::Edit edit) -> bool
     def comments: () -> Array[SourceFile::Comment]
     def heredocs: () -> Array[SourceFile::Heredoc]
@@ -30,6 +36,11 @@ module Rbymtnts
     def parse_template: (String? file_path) -> Prism::ParseResult
     def ends_with_comment?: (ErbTags::Tag tag) -> bool
     def keeps_tag?: (SourceFile::Edit edit, ErbTags::Tag first, ErbTags::Tag last) -> bool
+    def blank_without?: (Range[Integer] range, ErbTags::Tag first, ErbTags::Tag last) -> bool
+    def unwrap: (Prism::Node statement) -> Prism::Node
+    def range_of: (Prism::Location location) -> [Integer, Integer]
+    def outputs: () -> Set[Prism::Node]
+    def statements_by_tag: () -> Hash[ErbTags::Tag, Array[Prism::Node]]
     def split_parts: () -> Hash[String, Set[Integer]]
     def split_clauses: (Array[clause] clauses, Prism::Location? following) -> Array[Integer]
     def rescue_clauses: (Prism::BeginNode begin_node) -> Array[Prism::RescueNode]

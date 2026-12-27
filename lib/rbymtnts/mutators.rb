@@ -34,6 +34,8 @@ module Rbymtnts
       DeclarationRemoval::NAME => DeclarationRemoval,
       AttrAccessor::NAME => AttrAccessor,
       StatementRemoval::NAME => StatementRemoval,
+      ErbOutputRemoval::NAME => ErbOutputRemoval,
+      ErbBlockBody::NAME => ErbBlockBody,
       RailsValidationRemoval::NAME => RailsValidationRemoval,
       RailsValidationOption::NAME => RailsValidationOption,
       RailsCallbackRemoval::NAME => RailsCallbackRemoval,

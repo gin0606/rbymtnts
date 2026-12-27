@@ -7,6 +7,7 @@ module Rbymtnts
     def initialize: (String bytes, file_path: String?) -> void
     def root: () -> Prism::ProgramNode
     def encoding: () -> Encoding
+    def erb_template: () -> nil
     def method_scope: (String? name) -> String?
     def edit: (String mutator_name, Prism::Location location, String replacement) -> SourceFile::Edit?
     def syntax_valid?: (SourceFile::Edit edit) -> bool

@@ -52,6 +52,8 @@ module Rbymtnts
         case mutator
         when Mutators::RailsContext
           mutator.rails_file_path = file_path
+        when Mutators::ErbContext
+          mutator.erb_template = source.erb_template
         end
       end
 

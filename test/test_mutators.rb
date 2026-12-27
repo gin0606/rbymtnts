@@ -432,7 +432,7 @@ class TestMutators < Minitest::Test
 
   def test_default_mutators_include_all_default_categories
     assert_equal(
-      %w[boolean conditional case_branch rescue_body rescue_exception_removal rescue_clause_removal logical logical_side_removal comparison arithmetic range_boundary method_body block_body default_argument method_call time_direction safe_navigation numeric_literal numeric_boundary string_literal string_interpolation heredoc regexp array_element_removal hash_element_removal collection_empty superclass_removal mixin_removal declaration_removal attr_accessor statement_removal rails_validation_removal rails_validation_option rails_callback_removal rails_callback_option rails_scope_removal rails_normalizes_removal rails_ar_order rails_ar_query rails_http_status],
+      %w[boolean conditional case_branch rescue_body rescue_exception_removal rescue_clause_removal logical logical_side_removal comparison arithmetic range_boundary method_body block_body default_argument method_call time_direction safe_navigation numeric_literal numeric_boundary string_literal string_interpolation heredoc regexp array_element_removal hash_element_removal collection_empty superclass_removal mixin_removal declaration_removal attr_accessor statement_removal erb_output_removal erb_block_body rails_validation_removal rails_validation_option rails_callback_removal rails_callback_option rails_scope_removal rails_normalizes_removal rails_ar_order rails_ar_query rails_http_status],
       Rbymtnts::Generator.default_mutators.map(&:name)
     )
     assert_equal Rbymtnts::Mutators::DEFAULT_NAMES, Rbymtnts::Mutators.default_mutators.map(&:name)
@@ -444,7 +444,7 @@ class TestMutators < Minitest::Test
   def test_mutator_registries_match_requires_rbs_and_readme_tables
     assert_empty Rbymtnts::Mutators::DEFAULT_NAMES & Rbymtnts::Mutators::OPTIONAL_NAMES
     assert_equal Rbymtnts::Mutators::DEFAULT_NAMES + Rbymtnts::Mutators::OPTIONAL_NAMES, Rbymtnts::Mutators::NAMES
-    assert_equal 40, Rbymtnts::Mutators::DEFAULT_NAMES.size
+    assert_equal 42, Rbymtnts::Mutators::DEFAULT_NAMES.size
     assert_equal 10, Rbymtnts::Mutators::OPTIONAL_NAMES.size
 
     root = File.expand_path("..", __dir__)

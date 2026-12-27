@@ -5783,7 +5783,7 @@ class TestE2ECLI < Minitest::Test
       result = JSON.parse(stdout)
       condition = "<% if admin && items.any? -%>"
       expected = [
-        ["survived", "statement_removal", 1, "<h1><%=  %></h1>"],
+        ["survived", "erb_output_removal", 1, "<h1><%=  %></h1>"],
         ["survived", "conditional", 2, condition.sub("admin && items.any?", "true")],
         ["survived", "conditional", 2, condition.sub("admin && items.any?", "false")],
         ["survived", "logical", 2, condition.sub("&&", "||")],
@@ -5791,15 +5791,46 @@ class TestE2ECLI < Minitest::Test
         ["survived", "logical_side_removal", 2, condition.sub(" && items.any?", "")],
         ["survived", "method_call", 2, condition.sub("any?", "all?")],
         ["killed", "statement_removal", 5, "<%  -%>"],
+        ["killed", "erb_block_body", 5, "<% items.each do |item| -%><% end -%>"],
         ["killed", "arithmetic", 6, "  <li><%= item - 1 %></li>"],
         ["killed", "numeric_literal", 6, "  <li><%= item + 0 %></li>"],
         ["killed", "numeric_boundary", 6, "  <li><%= item + 2 %></li>"],
-        ["killed", "statement_removal", 6, "  <li><%=  %></li>"]
+        ["killed", "erb_output_removal", 6, "  <li><%=  %></li>"]
       ]
       actual = result["mutations"].map { |m| [m["status"], m["mutator"], m["start_line"], m["after_lines"].join("\n")] }
       assert_equal expected.sort, actual.sort
       assert_equal [nil], result["mutations"].map { |m| m["method_scope"] }.uniq
       assert_equal before, snapshot_tree(dir)
+    end
+  end
+
+  def test_disabling_erb_output_removal_leaves_no_removal_of_a_whole_output
+    Dir.mktmpdir do |dir|
+      write_file(dir, "app/list.erb", <<~ERB)
+        <%= a %>
+        <%= (b) %>
+        <%= ((c(1))) %>
+        <%= d do %>x<% end %>
+        <%= e(<<~T) %>
+        <% if x %><%= f %><% end %>
+        <%= g; h %>
+      ERB
+      template = File.read(File.join(dir, "app/list.erb")).sub("<%= e(<<~T) %>", "<%= e(<<~T)\n  y\nT\n%>")
+      write_file(dir, "app/list.erb", template)
+      whole = [1, 2, 3, 4, 5, 9]
+      removals = lambda do |config|
+        write_file(dir, ".rbymtnts.yml", config)
+        stdout, stderr, status = run_cli(["--list", "--format", "json", "app/list.erb"], chdir: dir)
+        assert_equal 0, status.exitstatus, stderr
+        JSON.parse(stdout)["mutations"].select { |m| m["replacement"] == "" && %w[erb_output_removal statement_removal].include?(m["mutator"]) }
+          .map { |m| [m["start_line"], m["mutator"], m["original"]] }
+      end
+
+      several = [[10, "statement_removal", "g"], [10, "statement_removal", "h"]]
+      assert_equal several, removals.call("disabled_mutators: [erb_output_removal]\n")
+      enabled = removals.call("disabled_mutators: []\n")
+      assert_equal several, enabled.select { |_, mutator, _| mutator == "statement_removal" }
+      assert_equal whole, enabled.select { |_, mutator, _| mutator == "erb_output_removal" }.map(&:first).sort
     end
   end
 
