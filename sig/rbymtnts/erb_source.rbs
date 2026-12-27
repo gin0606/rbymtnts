@@ -1,0 +1,39 @@
+module Rbymtnts
+  class ErbSource < SourceFile
+    type clause = Prism::WhenNode | Prism::RescueNode
+
+    HEAD: String
+    TAIL: String
+    FILLER: String
+    HTML_STATEMENT: String
+    UNWRITABLE: Regexp
+    CROSSING_MUTATORS: Array[String]
+
+    @tags: ErbTags
+    @ruby: String
+    @parse_result: Prism::ParseResult
+    @split_parts: Hash[String, Set[Integer]]
+
+    def initialize: (String bytes, file_path: String?) -> void
+    def root: () -> Prism::ProgramNode
+    def encoding: () -> Encoding
+    def method_scope: (String? _name) -> nil
+    def edit: (String mutator_name, Prism::Location location, String replacement) -> SourceFile::Edit?
+    def syntax_valid?: (SourceFile::Edit edit) -> bool
+    def comments: () -> Array[SourceFile::Comment]
+    def heredocs: () -> Array[SourceFile::Heredoc]
+    def non_code_lines: () -> Set[Integer]
+
+    private
+
+    def ruby_only: () -> String
+    def parse_template: (String? file_path) -> Prism::ParseResult
+    def ends_with_comment?: (ErbTags::Tag tag) -> bool
+    def keeps_tag?: (SourceFile::Edit edit, ErbTags::Tag first, ErbTags::Tag last) -> bool
+    def split_parts: () -> Hash[String, Set[Integer]]
+    def split_clauses: (Array[clause] clauses, Prism::Location? following) -> Array[Integer]
+    def rescue_clauses: (Prism::BeginNode begin_node) -> Array[Prism::RescueNode]
+    def in_one_tag?: (Prism::Location from, Prism::Location? to) -> bool
+    def offset_in_file: (Prism::Location location) -> Integer
+  end
+end

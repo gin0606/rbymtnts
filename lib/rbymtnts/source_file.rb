@@ -50,7 +50,8 @@ module Rbymtnts
     end
 
     def self.parse(source_bytes, file_path:)
-      RubySource.new(source_bytes.b, file_path: file_path)
+      kind = file_path&.end_with?(".erb") ? ErbSource : RubySource
+      kind.new(source_bytes.b, file_path: file_path)
     end
 
     attr_reader :bytes

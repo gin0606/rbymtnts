@@ -5749,6 +5749,72 @@ class TestE2ECLI < Minitest::Test
     end
   end
 
+  def test_erb_template_given_as_a_path_is_mutated_and_tested
+    Dir.mktmpdir do |dir|
+      template = <<~ERB
+        <h1><%= title %></h1>
+        <% if admin && items.any? -%>
+          <p>Näyttö</p>
+        <% end -%>
+        <% items.each do |item| -%>
+          <li><%= item + 1 %></li>
+        <% end -%>
+      ERB
+      write_file(dir, "app/views/list.html.erb", template)
+      write_file(dir, "test/list_test.rb", <<~RUBY)
+        require "erb"
+        require "minitest/autorun"
+
+        class ListTest < Minitest::Test
+          def test_items
+            template = File.read("app/views/list.html.erb", encoding: "UTF-8")
+            html = ERB.new(template, trim_mode: "-").result_with_hash(title: "List", admin: true, items: [1, 2])
+            assert_includes html, "  <li>2</li>\\n  <li>3</li>\\n"
+          end
+        end
+      RUBY
+      before = snapshot_tree(dir)
+
+      stdout, stderr, status = run_cli(
+        ["--test-command", "#{RbConfig.ruby} test/list_test.rb", "--format", "json", "app/views/list.html.erb"], chdir: dir
+      )
+
+      assert_equal 1, status.exitstatus, "stderr: #{stderr}\nstdout: #{stdout}"
+      result = JSON.parse(stdout)
+      condition = "<% if admin && items.any? -%>"
+      expected = [
+        ["survived", "statement_removal", 1, "<h1><%=  %></h1>"],
+        ["survived", "conditional", 2, condition.sub("admin && items.any?", "true")],
+        ["survived", "conditional", 2, condition.sub("admin && items.any?", "false")],
+        ["survived", "logical", 2, condition.sub("&&", "||")],
+        ["survived", "logical_side_removal", 2, condition.sub("admin && ", "")],
+        ["survived", "logical_side_removal", 2, condition.sub(" && items.any?", "")],
+        ["survived", "method_call", 2, condition.sub("any?", "all?")],
+        ["killed", "statement_removal", 5, "<%  -%>"],
+        ["killed", "arithmetic", 6, "  <li><%= item - 1 %></li>"],
+        ["killed", "numeric_literal", 6, "  <li><%= item + 0 %></li>"],
+        ["killed", "numeric_boundary", 6, "  <li><%= item + 2 %></li>"],
+        ["killed", "statement_removal", 6, "  <li><%=  %></li>"]
+      ]
+      actual = result["mutations"].map { |m| [m["status"], m["mutator"], m["start_line"], m["after_lines"].join("\n")] }
+      assert_equal expected.sort, actual.sort
+      assert_equal [nil], result["mutations"].map { |m| m["method_scope"] }.uniq
+      assert_equal before, snapshot_tree(dir)
+    end
+  end
+
+  def test_invalid_erb_template_exits_2_with_its_path_and_line
+    Dir.mktmpdir do |dir|
+      write_file(dir, "app/views/list.html.erb", "<ul>\n<% items.each do |item| %>\n  <li></li>\n<% end %>\n<% end %>\n</ul>\n")
+
+      stdout, stderr, status = run_cli(["--list", "app/views/list.html.erb"], chdir: dir)
+
+      assert_equal 2, status.exitstatus
+      assert_equal "", stdout
+      assert_match(%r{Failed to parse app/views/list\.html\.erb: line 5: }, stderr)
+    end
+  end
+
   def test_closed_stdout_pipe_exits_141_with_empty_stderr
     Dir.mktmpdir do |dir|
       body = (1..250).map { |i| "  def m#{i}; true; end" }.join("\n")

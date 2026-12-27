@@ -1,0 +1,30 @@
+module Rbymtnts
+  class ErbTags
+    PATTERN: Regexp
+    COMMENT: Regexp
+
+    class Tag
+      attr_reader kind: String?
+      attr_reader start_offset: Integer
+      attr_reader code_start: Integer
+      attr_reader code_end: Integer
+      attr_reader end_offset: Integer
+
+      def self.from: (MatchData match) -> Tag
+      def initialize: (kind: String?, start_offset: Integer, code_start: Integer, code_end: Integer, end_offset: Integer) -> void
+      def ruby?: () -> bool
+      def code_range: () -> Range[Integer]
+      def closing_range: () -> Range[Integer]
+    end
+
+    @bytes: String
+    @tags: Array[Tag]
+
+    def self.read: (String bytes, Integer offset) -> Tag?
+
+    def initialize: (String bytes) -> void
+    def each: () { (Tag) -> void } -> void
+    def holding: (Integer offset) -> Tag?
+    def followed_by_html: () -> Array[Tag]
+  end
+end
