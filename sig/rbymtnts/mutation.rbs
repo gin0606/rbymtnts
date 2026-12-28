@@ -985,14 +985,19 @@ module Rbymtnts
 
     class ArgumentSwap
       include ArgumentList
+      include NodeUnwrapping
 
       NAME: String
+      NAME_LISTING_CALLS: Array[Symbol]
 
       def name: () -> String
       def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
 
       private
 
+      def lists_names?: (Prism::Node node, Array[Prism::Node] items) -> bool
+      def target_keyword?: (Prism::Node item) -> bool
+      def literal_name?: (Prism::Node item) -> bool
       def swappable?: (Prism::Node item) -> bool
       def swap: (Prism::Node node, ArgumentList::list list, Integer first_index, Integer second_index) -> [Prism::Location, String]?
     end

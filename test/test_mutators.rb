@@ -7083,6 +7083,71 @@ class TestMutators < Minitest::Test
     end
   end
 
+  NAME_LISTING_DECLARATIONS = %w[
+    attr attr_reader attr_writer attr_accessor private public protected module_function
+    private_class_method public_class_method private_constant public_constant
+  ].freeze
+
+  def test_argument_swap_swaps_names_where_their_order_or_role_can_matter
+    {
+      "before_action :a, :b" => ["before_action(:b, :a)"],
+      "validates :a, :b, presence: true" => ["validates(:b, :a, presence: true)"],
+      "def_delegator :@x, :a" => ["def_delegator(:a, :@x)"],
+      "def_delegators :@x, :a" => ["def_delegators(:a, :@x)"],
+      "alias_method :a, :b" => ["alias_method(:b, :a)"],
+      "permit(:a, :b)" => ["permit(:b, :a)"],
+      "params.permit(:a, :b)" => ["params.permit(:b, :a)"],
+      # `delegate` without a literal `to:` key may be another method
+      "delegate :a, :b" => ["delegate(:b, :a)"],
+      "delegate :a, :b, prefix: :to" => ["delegate(:b, :a, prefix: :to)"],
+      "delegate :a, :b, \"to\" => :x" => ["delegate(:b, :a, \"to\" => :x)"],
+      "delegate :a, :b, **to" => ["delegate(:b, :a, **to)"],
+      "delegate(:a, :b, {to: :x})" => ["delegate(:b, :a, {to: :x})", "delegate({to: :x}, :b, :a)", "delegate(:a, {to: :x}, :b)"],
+      "klass.delegate :a, :b, to: :x" => ["klass.delegate(:b, :a, to: :x)"],
+      "delegate :a, name, to: :x" => ["delegate(name, :a, to: :x)"],
+      "send_mail :a, :b, to: :x" => ["send_mail(:b, :a, to: :x)"]
+    }.each { |source, expected| assert_equal expected, argument_swaps(source), source }
+
+    NAME_LISTING_DECLARATIONS.each do |name|
+      {
+        "klass.#{name} :a, :b" => ["klass.#{name}(:b, :a)"],
+        "self.#{name} :a, :b" => ["self.#{name}(:b, :a)"],
+        "#{name} :a, other" => ["#{name}(other, :a)"],
+        "#{name} other, 'a'" => ["#{name}('a', other)"],
+        "#{name} :a, (other)" => ["#{name}((other), :a)"],
+        "#{name} :a, \"b\#{other}\"" => ["#{name}(\"b\#{other}\", :a)"],
+        "#{name} :a, \"b\" \"\#{other}\"" => ["#{name}(\"b\" \"\#{other}\", :a)"],
+        "#{name} :a, :\"b\#{other}\"" => ["#{name}(:\"b\#{other}\", :a)"],
+        "#{name} :a, %i[b c]" => ["#{name}(%i[b c], :a)"]
+      }.each { |source, expected| assert_equal expected, argument_swaps(source), source }
+    end
+  end
+
+  def test_argument_swap_skips_pairs_of_literal_names_in_declarations_that_list_names
+    declarations = NAME_LISTING_DECLARATIONS.map { |name| [name, ""] } +
+      [", to: :x", ", :to => :x", ", \"to\": :x", ", allow_nil: true, to: :x", ", to: :x, **options"].map { |keywords| ["delegate", keywords] }
+    declarations.each do |name, keywords|
+      [
+        ":a, :b, :c", "'a', \"b\"", ":a, 'b'", "(:a), :b", "(:a), ('b')", ":a, ((:b))", ":\"a b\", %q(c)", "\"a\" 'b', :c"
+      ].each do |names|
+        ["#{name} #{names}#{keywords}", "#{name}(#{names}#{keywords})"].each { |source| assert_empty argument_swaps(source), source }
+      end
+
+      assert_equal(
+        ["#{name}(other, :a, 'b'#{keywords})", "#{name} :a, 'b', other#{keywords}"],
+        argument_swaps("#{name} :a, other, 'b'#{keywords}")
+      )
+    end
+  end
+
+  def test_argument_removal_removes_each_name_of_declarations_that_list_names
+    (NAME_LISTING_DECLARATIONS.map { |name| [name, ""] } + [["delegate", ", to: :x"]]).each do |name, keywords|
+      source = "#{name} :a, 'b'#{keywords}"
+      removals = Rbymtnts::Generator.for_mutators(["argument_removal"]).generate("lib/a.rb", source).map { |m| m.apply(source) }
+      assert_equal ["#{name}('b'#{keywords})", "#{name} :a#{keywords}"], removals.first(2), source
+    end
+  end
+
   def test_argument_mutators_keep_calls_calling_the_method_with_the_remaining_arguments
     source = <<~RUBY
       class Base
@@ -17709,6 +17774,10 @@ class TestMutators < Minitest::Test
     end
     visit.call(root)
     values
+  end
+
+  def argument_swaps(source)
+    Rbymtnts::Generator.for_mutators(["argument_swap"]).generate("lib/a.rb", source).map { |m| m.apply(source) }
   end
 
   def replace_once(source, from, to)
