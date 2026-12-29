@@ -25,6 +25,11 @@ module Rbymtnts
     CROSSING_MUTATORS = [
       Mutators::StatementRemoval::NAME, Mutators::LogicalSideRemoval::NAME, Mutators::ErbOutputRemoval::NAME
     ].freeze
+    # Such as `show.html.erb`, `show.html+phone.erb`, and `_form.erb`. In others, what looks like an attribute
+    # may be code or data.
+    HTML_TEMPLATE = %r{(?:(?:\A|/)[^./]+|\.(?:html|turbo_stream)(?:\+[^./]+)?)\.erb\z}
+    # Emptying a string in the value of a `class` or `style` attribute rarely shows a missing test.
+    STRING_MUTATORS = [Mutators::StringLiteral::NAME, Mutators::StringInterpolation::NAME].freeze
 
     def initialize(bytes, file_path:)
       super(bytes)
@@ -35,6 +40,8 @@ module Rbymtnts
       @split_parts = split_parts
       @outputs = outputs
       @unwrapped_outputs = @outputs.to_set { |statement| range_of(unwrap(statement).location) }
+      @data_attributes = HtmlAttributes.new(@tags.masked).data_attributes
+      @style_strings = StyleStrings.new(root, style_outputs(file_path))
     end
 
     def encoding
@@ -83,6 +90,7 @@ module Rbymtnts
       return nil unless first == last || CROSSING_MUTATORS.include?(mutator_name)
       return nil if first != last && ends_with_comment?(last)
       return nil if mutator_name == Mutators::ErbOutputRemoval::NAME && !blank_without?(start_offset...end_offset, first, last)
+      return nil if STRING_MUTATORS.include?(mutator_name) && style_string?(location)
       return nil if @split_parts[mutator_name]&.include?(start_offset)
       return nil if mutator_name == Mutators::StatementRemoval::NAME && @unwrapped_outputs.include?(range_of(location))
       return nil if replacement.b.match?(UNWRITABLE)
@@ -201,6 +209,51 @@ module Rbymtnts
         outputs << statement unless followed
       end
       outputs
+    end
+
+    def style_outputs(file_path)
+      return [] unless HTML_TEMPLATE.match?(file_path.to_s)
+
+      html = @tags.masked
+      raw_text_blocks.each { |range| html[range] = " " * (range.end - range.begin) }
+      style_values = HtmlAttributes.new(html).style_values
+      @outputs.select { |statement| within?(style_values, offset_in_file(statement.location)) }
+    end
+
+    # The blocks for elements that hold text instead of HTML.
+    def raw_text_blocks
+      blocks = [] #: Array[Range[Integer]]
+      stack = [root] #: Array[Prism::Node]
+      while (node = stack.pop)
+        if node.is_a?(Prism::CallNode) && (block = node.block) && raw_text?(node)
+          start_offset = offset_in_file(block.location)
+          blocks << (start_offset...(start_offset + block.location.length))
+        end
+        stack.concat(node.compact_child_nodes)
+      end
+      blocks
+    end
+
+    def raw_text?(call)
+      return true if call.name == :javascript_tag
+
+      element =
+        if call.name == :content_tag
+          name = call.arguments&.arguments&.first
+          name.unescaped if name.is_a?(Prism::SymbolNode) || name.is_a?(Prism::StringNode)
+        elsif (tag = call.receiver).is_a?(Prism::CallNode) && tag.name == :tag
+          call.name.to_s
+        end
+      HtmlAttributes::RAW_TEXT.match?(element.to_s)
+    end
+
+    def style_string?(location)
+      @style_strings.at?(location) && !within?(@data_attributes, offset_in_file(location))
+    end
+
+    # Takes ranges in the order of the file.
+    def within?(ranges, offset)
+      !!ranges.bsearch { |range| range.end > offset }&.cover?(offset)
     end
 
     # The outermost of the statements that start in each tag.

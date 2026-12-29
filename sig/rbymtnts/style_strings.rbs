@@ -1,0 +1,22 @@
+module Rbymtnts
+  class StyleStrings
+    KEY: Regexp
+    DATA_KEY: Regexp
+    JOINING_METHODS: Array[Symbol]
+    CLASS_METHODS: Array[Symbol]
+
+    @locations: Set[[Integer, Integer]]
+
+    def initialize: (Prism::Node root, Array[Prism::Node] values) -> void
+    def at?: (Prism::Location location) -> bool
+
+    private
+
+    def find_keys: (Prism::Node root) -> void
+    def key_name: (Prism::Node key) -> String
+    def add_value: (Prism::Node value) -> void
+    def add: (Prism::Node node) -> void
+    def parts_of_value: (Prism::Node? node) -> Array[Prism::Node?]
+    def parts_of_call: (Prism::CallNode call) -> Array[Prism::Node?]
+  end
+end

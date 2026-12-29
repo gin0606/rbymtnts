@@ -85,6 +85,11 @@ module Rbymtnts
       end
     end
 
+    # The text of the template, with a `\1` for every byte of the tags without output, and a `\0` for the others.
+    def masked
+      @bytes.gsub(PATTERN) { |tag| (tag.match?(/\A<%[=%]/n) ? "\0" : "\1") * tag.bytesize }
+    end
+
     # Whether nothing but blanks and ERB comments is in the range.
     def blank?(range)
       !@bytes.byteslice(range).to_s.gsub(COMMENT, "").match?(/\S/n)

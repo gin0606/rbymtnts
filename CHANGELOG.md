@@ -4,7 +4,7 @@
 
 ### Added
 
-- ERB templates: the Ruby in `.erb` files is mutated, but not the HTML around it. Two new default mutators work only there: `erb_output_removal` empties a `<%= %>`, and `erb_block_body` removes what is between the tags of a block. `rbymtnts:` directives can be written in `<%# %>`.
+- ERB templates: the Ruby in `.erb` files is mutated, but not the HTML around it. Two new default mutators work only there: `erb_output_removal` empties a `<%= %>`, and `erb_block_body` removes what is between the tags of a block. `string_literal` and `string_interpolation` leave out the strings of `class` and `style` values there. `rbymtnts:` directives can be written in `<%# %>`.
 - `test_commands` configuration: rules that choose the test command by source file, so a single run can test each file with only its relevant tests. Baselines and automatic timeouts are determined per command, and `json` / `jsonl` output lists the commands under `test_commands`.
 - `rails_validation_removal`, `rails_validation_option`, `rails_callback_removal`, and `rails_callback_option` now also target classes that include ActiveModel modules, such as form objects with `include ActiveModel::Model`. Only the validations and callbacks provided by the included modules are mutated. `symbol_literal` no longer mutates the attribute and method names in those declarations.
 - `rails_normalizes_removal` now also targets classes that include `ActiveModel::Attributes::Normalization`. `symbol_literal` no longer mutates the attribute names of `normalizes` in those classes, nor the attribute name of `attribute` in classes that include `ActiveModel::Attributes`.

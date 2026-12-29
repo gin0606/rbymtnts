@@ -515,6 +515,263 @@ class TestErbSource < Minitest::Test
     assert_empty Rbymtnts::Generator.for_mutators(ERB_MUTATORS).generate("app/a.rb", ruby)
   end
 
+  def test_leaves_strings_under_class_and_style_keys
+    [
+      '<%= f.label :name, class: "a" %>',
+      "<%= f.label :name, class: 'a' %>",
+      '<%= f.label :name, style: "a" %>',
+      '<%= f.label :name, classes: "a" %>',
+      '<%= f.label :name, form_class: "a" %>',
+      '<%= f.label :name, form_classes: "a" %>',
+      '<%= f.label :name, "form-class": "a" %>',
+      '<%= f.label :name, {:class => "a"} %>',
+      '<%= f.label :name, html: {class: "a"}, form: {style: "a"} %>',
+      '<%= link_to root_path, class: "a" do %>x<% end %>',
+      '<%= f.label :name, database: {class: "a"}, form_data: {class: "a"}, data_table: {class: "a"} %>',
+      %(<%= f.label :name, "\#{a}_class": "a" %>),
+      '<p x-data-b="<%= tag.p class: "a" %>"></p>',
+      '<% options = {class: "a"} %>'
+    ].each { |template| assert_strings([], template) }
+  end
+
+  def test_leaves_strings_that_the_value_of_a_class_is_made_of
+    [
+      %("a\#{b}c\#{@d}"),
+      %("a" "b\#{c}"),
+      %("a \#{"b" if c}"),
+      %("a \#{b ? "c" : "d"}"),
+      "a ? 'b' : 'c'",
+      '("a" if b)',
+      '("a" unless b)',
+      '(if a then "b" elsif c then "d" else "e" end)',
+      '(unless a then "b" else "c" end)',
+      '(case a when 1 then "b" else "c" end)',
+      '(case a; in 1 then "b" else "c" end)',
+      '(a; "b")',
+      'a || "b"',
+      '"a" || b',
+      'a && "b"',
+      '["a", ("b" if c), *["d"]]',
+      '["a", b && "c"].compact.join(" ")',
+      '"a" + b + "c"',
+      '"a" << "b"',
+      '"a".concat("b", "c")',
+      'class_names("a", b, "c" => d)',
+      %(helpers.token_list("a", {"b" => c, "d\#{e}": f})),
+      %({"a" => b, "c\#{d}" => e}),
+      %({"a\#{b || "c"}": d}),
+      '["a", {"b" => c}]',
+      '["a", class_names]'
+    ].each do |value|
+      assert_strings([], "<%= tag.p class: #{value} %>")
+      assert_strings([], "<p class='<%= #{value} %>'></p>")
+    end
+  end
+
+  def test_empties_strings_that_only_affect_the_value_of_a_class
+    [
+      ['("a" if b == "c")', ['"c"']],
+      ['("a" unless b.key?("c"))', ['"c"']],
+      ['a == "b" ? "c" : "d"', ['"b"']],
+      ['(case a when "b" then "c" end)', ['"b"']],
+      ['(case "a" when b then "c" end)', ['"a"']],
+      ['(case a; in {class: "b"} then "c" end)', ['"b"']],
+      ['"a" && b', ['"a"']],
+      ['("a"; b)', ['"a"']],
+      [%("a \#{b["c"]}"), ['"c"']],
+      ['a["b"]', ['"b"']],
+      ['{"a" => "b"}[c]', ['"a"', '"b"']],
+      ['class_names("a", "b" => c == "d")', ['"d"']],
+      ['{"a" => b == "c"}', ['"c"']],
+      ['{a: "b"}', ['"b"']],
+      ['classes("a")', ['"a"']],
+      ['"a".html_safe', ['"a"']],
+      ['["a", "b"].first', ['"a"', '"b"']],
+      ['join("a")', ['"a"']],
+      ['File.join("a", "b")', ['"a"', '"b"']],
+      ['concat("a")', ['"a"']],
+      [%(t("a", default: "b\#{c}")), ['"a"', %("b\#{c}"), "\#{c}"]],
+      ['(a = "b")', ['"b"']]
+    ].each do |value, remaining|
+      assert_strings(remaining, "<%= tag.p class: #{value} %>")
+      assert_strings(remaining, "<p class='<%= #{value} %>'></p>")
+    end
+  end
+
+  def test_empties_strings_that_are_not_for_a_class_or_style
+    [
+      [%(<%= tag.p id: "a", name: "b", href: "c\#{d}" %>), ['"a"', '"b"', %("c\#{d}"), "\#{d}"]],
+      ['<%= tag.p data: {active_class: "a", class: "b"} %>', ['"a"', '"b"']],
+      ['<%= tag.p "data" => {b: tag.p(class: "a")} %>', ['"a"', '"data"']],
+      ['<%= tag.p "data-active-class": "a", "data-b": {class: "b"} %>', ['"a"', '"b"']],
+      [%(<%= tag.p "data-\#{a}": {class: "b"}, "data-\#{c}" => {class: "d"} %>), ['"b"', '"d"', %("data-\#{c}"), "\#{c}"]],
+      ['<%= tag.p class_name: "a", subclass: "b", styles: "c", form_class_name: "d" %>', ['"a"', '"b"', '"c"', '"d"']],
+      ['<%= tag.p form_style: "a", title: class_names("b") %>', ['"a"', '"b"']],
+      [%(<%= tag.p "\#{a}class": "b" %>), ['"b"']],
+      ['<%= tag.p "class" => "a" %>', ['"class"']],
+      ['<%= render "a", title: t("b"), icon: "c", class: "d" %>', ['"a"', '"b"', '"c"']],
+      ['<%= tag.p class: tag.p("a", class: "b", id: "c") %>', ['"a"', '"c"']],
+      ['<% a = "b" %><%= tag.p class: a %>', ['"b"']],
+      ['<% def a(class: "b") = nil %>', ['"b"']],
+      ['<%= content_tag "style", a do %><p class="<%= "b" %>"></p><% end %>', ['"b"', '"style"']]
+    ].each { |template, remaining| assert_strings(remaining, template) }
+  end
+
+  def test_leaves_strings_in_class_and_style_attributes
+    [
+      '<p class="<%= "a" if b %>"></p>',
+      "<p class='<%= 'a' if b %>'></p>",
+      '<p class=<%= "a" %>></p>',
+      '<p class=b-<%= "a" %>-c id="d"></p>',
+      %(<p style="color: <%= "a\#{b}" %>;"></p>),
+      '<P ID="b" CLASS="<%== "a" -%>">',
+      %(<p\n  id="b"\n  class="\n    c\n    <%= "a" if d %>\n    e\n  "\n>\n</p>),
+      '<p class="<%= "a" %> b <%= "c" if d %><%= "e" %>"></p>',
+      '<p class="<% if a %><%= "b" %><% end %>"></p>',
+      '<p class="a > <%= "b" %>"></p>',
+      %(<p title='"' class="<%= "a" %>"></p>),
+      '<p <%= b %> hidden class="<%= "a" %>"></p>',
+      '<p title="<%= b > c %>" class="<%= "a" %>"></p>',
+      '<%= b %><p class="<%# "c" %><%= "a" %>"></p>',
+      '<br/><p/class="<%= "a" %>"></p>',
+      '<<%= b %> class="<%= "a" %>"></<%= b %>>',
+      '<b-c class="<%= "a" %>"></b-c>',
+      %(<% javascript_tag do %>b<c(d, "e')<% end %><p class="<%= "a" %>"></p><% javascript_tag b %>),
+      '<% c.title do %><p class="<%= "a" %>"></p><% end %>',
+      '<%= content_tag do %><p class="<%= "a" %>"></p><% end %>',
+      '<%= content_tag b do %><p class="<%= "a" %>"></p><% end %>',
+      '<%= content_tag :div do %><p class="<%= "a" %>"></p><% end %>',
+      '<%= javascript_tag do %>b("<%= tag.p class: "a" %>")<% end %>',
+      '<p <% if b %>class="<%= "a" %>"<% end %><%# c %>style="<%= "a" %>"></p>',
+      '<p<% if b %> class="<%= "a" %>"<% end %>></p>',
+      '<p class="data-[b=c]:<%= "a" %> [&_[data-b=c]]:<%= "a" %>"></p>',
+      '<p @click.prevent="b" x-on:click=c <% if d %>hidden<% end %> class="<%= "a" %>"<% if e %> f<% end %>></p>',
+      %(<p id="" title='' class="<%= "a" %>"></p>),
+      %(<p {{b}} id="" title=''><p class="<%= "a" %>"></p>),
+      '<!-- b --><script class="<%= "a" %>">1 < 2</script><p class="<%= "a" %>"></p>',
+      '1 < 2 <p class="<%= "a" %>"></p>',
+      '<!----><p class="<%= "a" %>"></p>',
+      '<title-b><p class="<%= "a" %>"></p></title-b><b-title><p class="<%= "a" %>"></p></b-title>',
+      "é<p title=\"é\" class=\"é<%= 'é' %>\"></p>",
+      '<textarea><p class="</textarea><p class="<%= "a" %>"></p>'
+    ].each { |template| assert_strings([], template) }
+  end
+
+  def test_empties_strings_outside_class_and_style_attributes
+    [
+      '<p class="b"><%= "a" %></p>',
+      '<p class="b" <%= "a" %>></p>',
+      '<p class="<%= b %>"><%= "a" %></p><p class="<%= c %>"></p>',
+      '<p class=b><%= "a" %></p>',
+      '<p id="<%= "a" %>" class="b"></p>',
+      '<p class="" id="<%= "a" %>"></p>',
+      '<p class id="<%= "a" %>"></p>',
+      '<p <%= b %>class="<%= "a" %>"></p>',
+      '<p class= ><%= "a" %></p>',
+      '<p data-class="<%= "a" %>"></p>',
+      '<p data-b="<%= tag.p class: "a" %>"></p>',
+      "<p DATA-B = '<b>\"<%= tag.p class: \"a\" %></b>'></p>",
+      '<p data-b=c-<%= tag.p class: "a" %>></p>',
+      '<p data-b[c]="<%= tag.p class: "a" %>"></p>',
+      '<p data-<%= b %>-c="<%= tag.p class: "a" %>"></p>',
+      '<p <% if b %>data-b="<%= tag.p class: "a" %>"<% end %>></p>',
+      '<p data-b="<% if b %><% concat tag.p(class: "a") %><% end %>"></p>',
+      '<p data-b="<%= b; tag.p class: "a" %>"></p>',
+      %(b("<p data-b=\\"c <%= tag.p class: "a" %>\\">")),
+      '<p :class="<%= "a" %>" x-bind:style="b"></p>',
+      '<p class<%= b %>="<%= "a" %>"></p>',
+      '<p class<% b %>="<%= "a" %>"></p>',
+      '<p title="class=<%= "a" %>"></p>',
+      'class="<%= "a" %>"',
+      '</p class="<%= "a" %>">',
+      '<script>b = \'<p class="<%= "a" %>"></p>\'</script>',
+      '<SCRIPT type="b">\'<p class="<%= "a" %>"></p>\'</SCRIPT>',
+      '<style><p class="<%= "a" %>"></p></style>',
+      '<textarea><p class="<%= "a" %>"></p></textarea>',
+      '<title><p class="<%= "a" %>"></p></title>',
+      '<!-- <p class="<%= "a" %>"></p> -->',
+      '<!-- <p> --><!-- <p class="<%= "a" %>"></p> -->',
+      %(<!--\n<p class="<%= "a" %>"></p>\n-->),
+      '<textarea><b></b><p class="<%= "a" %>"></p></textarea>',
+      '<script<%= b %>><p class="<%= "a" %>"></p></script>',
+      '<script "><p class="<%= "a" %>"></p></script>',
+      '<p class="<% b = "a" %>"></p>',
+      '<p class="<%= b; "a" %>"></p>'
+    ].each { |template| assert_strings(['"a"'], template) }
+  end
+
+  def test_empties_strings_where_the_end_of_an_attribute_is_in_doubt
+    [
+      '<p class="b><%= "a" %></p>',
+      '<p class="b><%= "a" %></p><p id="c"></p>',
+      '<p class="b><%= "a" %><BR ID="c">',
+      '<p class="b><%= "a" %><!-- " -->',
+      '<p id="b><b></b><p id="c" class="<%= "a" %>"></p>',
+      '<p id="b"" class="<%= "a" %>"></p>',
+      '<p class="b><%= "a" %></p> "c>',
+      '<p class="b><%= "a" %><BR> "c>',
+      %(<p {{b}} title='<b class="<%= "a" %>"></b>'>),
+      %(<p {{b}} data-b='<b class="<%= "a" %>"></b>'>),
+      %(<<%= b %> title='<b class="<%= "a" %>"></b>'>),
+      %(b("<p class=\\"<%= "a" %>\\">")),
+      %(b("<p class=\\"c <%= "a" %>\\">")),
+      %(<% javascript_tag do %>\nb = c<d\nvar style = "<%= "a" %>"\nif (e > f) g()\n<% end %>),
+      %(<% javascript_tag do %>\nb = c<d\nstyle = "<%= "a" %>"\ne = f>g\n<% end %>),
+      %(<% tag.script do %>\nb = c<d\nstyle = "<%= "a" %>"\ne = f>g\n<% end %>),
+      '<% javascript_tag do %>if (a<b) { style = "<%= "a" %>" }<% end %>',
+      '<%= javascript_tag do %>b=c<d style="<%= "a" %>" >e<% end %>',
+      '<% b do %><%= javascript_tag do %><% if b %>c("<p class=<%= "a" %>>")<% end %><% end %><% end %>',
+      '<%= content_tag :script do %><p class="<%= "a" %>"></p><% end %>',
+      '<%= b.tag.script do %><p class="<%= "a" %>"></p><% end %>',
+      '<%= tag.textarea do %><p class="<%= "a" %>"></p><% end %>',
+      '<% javascript_tag do %>if (a<b) style = "<%= "a" %>"<% end %>',
+      '<% javascript_tag do %>if (a<b && c) { style = "<%= "a" %>" }<% end %>',
+      '<% javascript_tag do %>if (a<b || c) { style = "<%= "a" %>" }<% end %>',
+      "<p class='<%= \"a\" %>",
+      '<!-- <p class="<%= "a" %>"></p>',
+      '<script><p class="<%= "a" %>"></p>'
+    ].each { |template| assert_strings(['"a"'], template) }
+  end
+
+  def test_reads_attributes_in_html_templates_only
+    template = %(<p class="<%= "a" %>"><%= tag.p class: "b" %></p>)
+    names = %w[a.html.erb a.en.html+b.erb a.turbo_stream.erb _a.erb b.c/a.erb a.js.erb a.js+html.erb a.html.js.erb html.xml.erb]
+    read = names.reject do |name|
+      mutations = Rbymtnts::Generator.for_mutators(%w[string_literal]).generate("app/#{name}", template)
+      refute_includes mutations.map(&:original), '"b"'
+      mutations.any?
+    end
+
+    assert_equal %w[a.html.erb a.en.html+b.erb a.turbo_stream.erb _a.erb b.c/a.erb], read
+  end
+
+  def test_makes_the_other_mutations_in_a_class
+    assert_mutations '<p class="<%= "a" %>"></p>', [["erb_output_removal", '<p class="<%=  %>"></p>']]
+    assert_mutations(
+      '<p class="<%= "a" if b %>"></p>',
+      [
+        ["conditional", '<p class="<%= "a" if true %>"></p>'],
+        ["conditional", '<p class="<%= "a" if false %>"></p>'],
+        ["erb_output_removal", '<p class="<%=  %>"></p>']
+      ]
+    )
+    assert_mutations(
+      '<%= tag.p class: ["a", b && "c"] %>',
+      [
+        ["array_element_removal", '<%= tag.p class: [b && "c"] %>'],
+        ["array_element_removal", '<%= tag.p class: ["a"] %>'],
+        ["collection_empty", "<%= tag.p class: [] %>"]
+      ],
+      mutators: %w[array_element_removal collection_empty string_literal]
+    )
+  end
+
+  def test_empties_class_strings_in_ruby_files
+    mutations = Rbymtnts::Generator.for_mutators(%w[string_literal]).generate("app/a.rb", 'tag.p(class: "a")')
+
+    assert_equal ['"a"'], mutations.map(&:original)
+  end
+
   def test_reports_syntax_errors_with_the_lines_of_the_template
     {
       "<p>\n<% end %>\n</p>\n" => 2,
@@ -708,6 +965,12 @@ class TestErbSource < Minitest::Test
   def generate(template, *mutators)
     generator = mutators.empty? ? Rbymtnts::Generator.new : Rbymtnts::Generator.for_mutators(mutators)
     generator.generate("app/a.html.erb", template)
+  end
+
+  # Takes the code that the mutators of strings change.
+  def assert_strings(expected, template)
+    actual = generate(template, "string_literal", "string_interpolation").map(&:original)
+    assert_equal expected.sort, actual.sort, template
   end
 
   # Takes the code whose mutations the directives of the template ignore, and the code of the other mutations.

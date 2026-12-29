@@ -1,0 +1,25 @@
+module Rbymtnts
+  class HtmlAttributes
+    COMMENT: Regexp
+    START_TAG: Regexp
+    RAW_TEXT: Regexp
+    ATTRIBUTE: Regexp
+    ATTRIBUTES: Regexp
+    OTHER_ATTRIBUTES: Regexp
+    STYLE_NAME: Regexp
+    MARKUP: Regexp
+    DATA_ATTRIBUTE: Regexp
+
+    @html: String
+
+    def initialize: (String html) -> void
+    def style_values: () -> Array[Range[Integer]]
+    def data_attributes: () -> Array[Range[Integer]]
+
+    private
+
+    def style_values_in: (Range[Integer] range) -> Array[Range[Integer]]
+    def matches: (Regexp pattern, String text) -> Array[MatchData]
+    def range_of: (MatchData match, Integer group) -> Range[Integer]
+  end
+end
