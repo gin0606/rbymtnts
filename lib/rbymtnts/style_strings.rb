@@ -7,7 +7,7 @@ module Rbymtnts
   class StyleStrings
     KEY = /\A(?:class|style|classes)\z|[_-]class(?:es)?\z/n
     DATA_KEY = /\A(?:data\z|data-)/n
-    JOINING_METHODS = %i[join compact + << concat].freeze
+    JOINING_METHODS = %i[join compact compact_blank + << concat].freeze
     CLASS_METHODS = %i[class_names token_list].freeze
 
     # Takes the program and the nodes whose value goes into such an attribute in the HTML.
