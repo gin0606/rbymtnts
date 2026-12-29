@@ -42,7 +42,7 @@ class TestConfig < Minitest::Test
       config = Rbymtnts::Config.load(root: dir, test_command: "ruby -e true")
 
       assert_equal "ruby -e true", config.test_command
-      assert_equal ["lib/**/*.rb"], config.paths
+      assert_equal Rbymtnts::Config.default_paths(dir), config.paths
       assert_equal [], config.exclude
       assert_equal 1, config.jobs
       assert_nil config.timeout
@@ -50,15 +50,24 @@ class TestConfig < Minitest::Test
     end
   end
 
-  def test_default_paths_includes_only_existing_lib_and_app
+  def test_default_paths_find_source_files_in_only_existing_lib_and_app
     Dir.mktmpdir do |dir|
+      add_files = ->(*rel_paths) do
+        rel_paths.each do |rel|
+          FileUtils.mkdir_p(File.join(dir, File.dirname(rel)))
+          File.write(File.join(dir, rel), "true\n")
+        end
+      end
+      find = -> { Rbymtnts::FileFinder.new(root: dir, paths: Rbymtnts::Config.default_paths(dir)).find }
+
+      add_files.call("root.rb", "test/a.rb")
       assert_equal [], Rbymtnts::Config.default_paths(dir)
 
-      FileUtils.mkdir_p(File.join(dir, "app"))
-      assert_equal ["app/**/*.rb"], Rbymtnts::Config.default_paths(dir)
+      add_files.call("app/a.rb", "app/views/b.html.erb", "app/note.txt", "app/crb", "app/cerb", "app/d.erb.txt")
+      assert_equal ["app/a.rb", "app/views/b.html.erb"], find.call
 
-      FileUtils.mkdir_p(File.join(dir, "lib"))
-      assert_equal ["lib/**/*.rb", "app/**/*.rb"], Rbymtnts::Config.default_paths(dir)
+      add_files.call("lib/c.rb", "lib/d.erb")
+      assert_equal ["app/a.rb", "app/views/b.html.erb", "lib/c.rb", "lib/d.erb"], find.call
     end
   end
 
@@ -486,16 +495,20 @@ class TestConfig < Minitest::Test
       File.write(outside, "true\n")
       File.symlink(outside, File.join(dir, "lib/outside_link.rb"))
       File.symlink("real.rb", File.join(dir, "lib/internal_link.rb"))
+      File.symlink(outside, File.join(dir, "lib/outside_link.erb"))
 
       # Glob skips symlinks so internal link isn't duplicated and external link isn't mutated
       glob_finder = Rbymtnts::FileFinder.new(root: dir, paths: ["lib/**/*.rb"])
       assert_equal ["lib/real.rb"], glob_finder.find
 
+      # So does a directory
+      assert_equal ["lib/real.rb"], Rbymtnts::FileFinder.new(root: dir, paths: ["lib"]).find
+
       # Explicit literal symlink pointing outside root is rejected
-      err = assert_raises(Rbymtnts::ConfigError) do
-        Rbymtnts::FileFinder.new(root: dir, paths: ["lib/outside_link.rb"]).find
+      %w[lib/outside_link.rb lib/outside_link.erb].each do |path|
+        err = assert_raises(Rbymtnts::ConfigError) { Rbymtnts::FileFinder.new(root: dir, paths: [path]).find }
+        assert_match(/outside project root/, err.message)
       end
-      assert_match(/outside project root/, err.message)
     end
   end
 
@@ -618,7 +631,7 @@ class TestConfig < Minitest::Test
   end
 
   def test_loads_disabled_mutators_and_ignore_rules_and_matches_and_conditions
-    expected_default_mutators = %w[boolean conditional case_branch rescue_body rescue_exception_removal rescue_clause_removal logical logical_side_removal comparison arithmetic range_boundary method_body block_body default_argument method_call time_direction safe_navigation numeric_literal numeric_boundary string_literal string_interpolation heredoc regexp array_element_removal hash_element_removal collection_empty superclass_removal mixin_removal declaration_removal attr_accessor statement_removal rails_validation_removal rails_validation_option rails_callback_removal rails_callback_option rails_scope_removal rails_normalizes_removal rails_ar_order rails_ar_query rails_http_status]
+    expected_default_mutators = %w[boolean conditional case_branch rescue_body rescue_exception_removal rescue_clause_removal logical logical_side_removal comparison arithmetic range_boundary method_body block_body default_argument method_call time_direction safe_navigation numeric_literal numeric_boundary string_literal string_interpolation heredoc regexp array_element_removal hash_element_removal collection_empty superclass_removal mixin_removal declaration_removal attr_accessor statement_removal erb_output_removal erb_block_body rails_validation_removal rails_validation_option rails_callback_removal rails_callback_option rails_scope_removal rails_normalizes_removal rails_ar_order rails_ar_query rails_http_status]
     expected_optional_mutators = %w[alias_swap find_detect_swap cardinality_swap visibility_removal rails_persistence argument_removal argument_swap symbol_literal rails_association_dependent method_chain_removal]
     expected_known_mutators = expected_default_mutators + expected_optional_mutators
     assert_equal expected_default_mutators, Rbymtnts::Mutators::DEFAULT_NAMES

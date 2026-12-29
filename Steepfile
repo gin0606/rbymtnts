@@ -11,6 +11,7 @@ target :lib do
   library "optparse"
   library "pathname"
   library "shellwords"
+  library "strscan"
   library "tempfile"
   library "tmpdir"
   library "yaml"

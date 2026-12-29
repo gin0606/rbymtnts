@@ -5749,6 +5749,306 @@ class TestE2ECLI < Minitest::Test
     end
   end
 
+  def test_erb_template_given_as_a_path_is_mutated_and_tested
+    Dir.mktmpdir do |dir|
+      template = <<~ERB
+        <h1><%= title %></h1>
+        <% if admin && items.any? -%>
+          <p>Näyttö</p>
+        <% end -%>
+        <% items.each do |item| -%>
+          <li><%= item + 1 %></li>
+        <% end -%>
+      ERB
+      write_file(dir, "app/views/list.html.erb", template)
+      write_file(dir, "test/list_test.rb", <<~RUBY)
+        require "erb"
+        require "minitest/autorun"
+
+        class ListTest < Minitest::Test
+          def test_items
+            template = File.read("app/views/list.html.erb", encoding: "UTF-8")
+            html = ERB.new(template, trim_mode: "-").result_with_hash(title: "List", admin: true, items: [1, 2])
+            assert_includes html, "  <li>2</li>\\n  <li>3</li>\\n"
+          end
+        end
+      RUBY
+      before = snapshot_tree(dir)
+
+      stdout, stderr, status = run_cli(
+        ["--test-command", "#{RbConfig.ruby} test/list_test.rb", "--format", "json", "app/views/list.html.erb"], chdir: dir
+      )
+
+      assert_equal 1, status.exitstatus, "stderr: #{stderr}\nstdout: #{stdout}"
+      result = JSON.parse(stdout)
+      condition = "<% if admin && items.any? -%>"
+      expected = [
+        ["survived", "erb_output_removal", 1, "<h1><%=  %></h1>"],
+        ["survived", "conditional", 2, condition.sub("admin && items.any?", "true")],
+        ["survived", "conditional", 2, condition.sub("admin && items.any?", "false")],
+        ["survived", "logical", 2, condition.sub("&&", "||")],
+        ["survived", "logical_side_removal", 2, condition.sub("admin && ", "")],
+        ["survived", "logical_side_removal", 2, condition.sub(" && items.any?", "")],
+        ["survived", "method_call", 2, condition.sub("any?", "all?")],
+        ["killed", "statement_removal", 5, "<%  -%>"],
+        ["killed", "erb_block_body", 5, "<% items.each do |item| -%><% end -%>"],
+        ["killed", "arithmetic", 6, "  <li><%= item - 1 %></li>"],
+        ["killed", "numeric_literal", 6, "  <li><%= item + 0 %></li>"],
+        ["killed", "numeric_boundary", 6, "  <li><%= item + 2 %></li>"],
+        ["killed", "erb_output_removal", 6, "  <li><%=  %></li>"]
+      ]
+      actual = result["mutations"].map { |m| [m["status"], m["mutator"], m["start_line"], m["after_lines"].join("\n")] }
+      assert_equal expected.sort, actual.sort
+      assert_equal [nil], result["mutations"].map { |m| m["method_scope"] }.uniq
+      assert_equal before, snapshot_tree(dir)
+    end
+  end
+
+  def test_erb_templates_are_found_wherever_ruby_files_are
+    with_clean_git_env do
+      Dir.mktmpdir do |dir|
+        init_git_repo(dir)
+        ruby = "A = 1\nB = 2\nC = 3\n"
+        erb = "<p>1</p>\n<%= 2 %>\n<%= 3 %>\n"
+        ruby_files = %w[app/models/user.rb lib/parser.rb lib/skip/a.rb node_modules/a.rb elsewhere/a.rb]
+        erb_files = %w[
+          app/views/show.html.erb app/views/minus.html.erb app/views/same.html.erb app/views/legacy/old.html.erb
+          app/views/.hidden.erb app/assets/a.js.erb lib/mail.erb lib/skip/a.erb node_modules/a.erb config/database.yml.erb
+          elsewhere/a.erb
+        ]
+        ruby_files.each { |path| write_file(dir, path, ruby) }
+        erb_files.each { |path| write_file(dir, path, erb) }
+        write_file(dir, "app/views/show.html.haml", "= 1\n")
+        write_file(dir, "app/assets/a.js", "1\n")
+        File.symlink("show.html.erb", File.join(dir, "app/views/link.html.erb"))
+        File.symlink("../../elsewhere", File.join(dir, "app/views/linked"))
+        write_file(dir, ".gitignore", "app/views/ignored.html.erb\n")
+        write_file(dir, ".gitattributes", "app/views/minus.html.erb -diff\n")
+        config = <<~YAML
+          exclude: [app/views/legacy]
+          copy_exclude: [lib/skip]
+          disabled_mutators: [#{(Rbymtnts::Mutators::NAMES - %w[numeric_literal]).join(", ")}]
+        YAML
+        write_file(dir, ".rbymtnts.yml", config)
+        run_git!(dir, "add", ".")
+        run_git!(dir, "commit", "-m", "initial")
+
+        targets = ->(*args) do
+          stdout, stderr, status = run_cli(["--list", "--format", "json", *args], chdir: dir)
+          assert_equal 0, status.exitstatus, stderr
+          JSON.parse(stdout)["mutations"].map { |m| [m["file_path"], m["start_line"]] }.sort
+            .group_by(&:first).transform_values { |pairs| pairs.map(&:last) }
+        end
+        app = {
+          "app/assets/a.js.erb" => [2, 3],
+          "app/models/user.rb" => [1, 2, 3],
+          "app/views/minus.html.erb" => [2, 3],
+          "app/views/same.html.erb" => [2, 3],
+          "app/views/show.html.erb" => [2, 3]
+        }
+        lib = {"lib/mail.erb" => [2, 3], "lib/parser.rb" => [1, 2, 3]}
+
+        assert_equal app.merge(lib), targets.call
+        assert_equal app, targets.call("app")
+        assert_equal app.slice("app/views/minus.html.erb", "app/views/same.html.erb", "app/views/show.html.erb"), targets.call("app/views")
+        assert_equal({"app/views/show.html.erb" => [3]}, targets.call("app/views/show.html.erb:3-9"))
+        write_file(dir, ".rbymtnts.yml", "#{config}paths: [app]\n")
+        assert_equal app, targets.call
+        write_file(dir, ".rbymtnts.yml", config)
+        assert_empty targets.call("--uncommitted")
+
+        run_git!(dir, "checkout", "-b", "feature")
+        committed = %w[app/views/minus.html.erb app/views/legacy/old.html.erb lib/skip/a.erb config/database.yml.erb]
+        committed.each { |path| write_file(dir, path, erb.sub("3", "4")) }
+        write_file(dir, "lib/parser.rb", ruby.sub("1", "4"))
+        run_git!(dir, "commit", "-am", "feature")
+        assert_empty targets.call("--uncommitted")
+
+        write_file(dir, "app/views/show.html.erb", erb.sub("<p>1", "<p>4").sub("<%= 2", "<%= 4"))
+        write_file(dir, "app/views/legacy/old.html.erb", erb.sub("2", "4"))
+        write_file(dir, "app/models/user.rb", ruby.sub("2", "4"))
+        run_git!(dir, "add", "app/models/user.rb")
+        %w[app/views/new.html.erb app/views/ignored.html.erb app/views/legacy/new.html.erb config/new.yml.erb].each do |path|
+          write_file(dir, path, erb)
+        end
+        uncommitted = {
+          "app/models/user.rb" => [2],
+          "app/views/new.html.erb" => [2, 3],
+          "app/views/show.html.erb" => [2]
+        }
+        committed = {"app/views/minus.html.erb" => [3], "lib/parser.rb" => [1]}
+        assert_equal uncommitted, targets.call("--uncommitted")
+        assert_equal uncommitted.merge(committed), targets.call("--base", "main")
+        assert_equal({"app/views/new.html.erb" => [3]}, targets.call("--base", "main", "app/views/new.html.erb:3", "app/views/same.html.erb"))
+
+        write_file(dir, "app/views/minus.html.erb", erb.sub("2", "5").sub("3", "4"))
+        assert_equal uncommitted.merge("app/views/minus.html.erb" => [2]), targets.call("--uncommitted")
+      end
+    end
+  end
+
+  def test_run_without_paths_tests_ruby_files_and_erb_templates
+    Dir.mktmpdir do |dir|
+      write_file(dir, "app/models/cart.rb", <<~RUBY)
+        class Cart
+          def total = 2 * 3
+
+          def discount = 10 - 1
+        end
+      RUBY
+      write_file(dir, "app/views/cart.html.erb", <<~ERB)
+        <p><%= cart.total + 1 %></p>
+        <p><%= cart.discount %></p>
+      ERB
+      write_file(dir, "test/cart_test.rb", <<~RUBY)
+        require "erb"
+        require "minitest/autorun"
+        require_relative "../app/models/cart"
+
+        class CartTest < Minitest::Test
+          def test_total
+            assert_equal 6, Cart.new.total
+          end
+
+          def test_view
+            html = ERB.new(File.read("app/views/cart.html.erb")).result_with_hash(cart: Cart.new)
+            assert_includes html, "<p>7</p>"
+          end
+        end
+      RUBY
+      write_file(dir, ".rbymtnts.yml", "test_command: #{RbConfig.ruby} test/cart_test.rb\n")
+      before = snapshot_tree(dir)
+
+      stdout, stderr, status = run_cli([], chdir: dir)
+
+      assert_equal 1, status.exitstatus, "stderr: #{stderr}\nstdout: #{stdout}"
+      statuses = stderr.scan(/^\[\d+\/\d+\] (\w+) (\S+) /).group_by(&:last).transform_values { |pairs| pairs.map(&:first).uniq }
+      assert_equal({
+        "app/models/cart.rb:2" => ["KILLED"],
+        "app/models/cart.rb:4" => ["SURVIVED"],
+        "app/views/cart.html.erb:1" => ["KILLED"],
+        "app/views/cart.html.erb:2" => ["SURVIVED"]
+      }, statuses)
+      assert_includes stdout, <<~DIFF
+        SURVIVED [erb_output_removal] app/views/cart.html.erb:2
+          -<p><%= cart.discount %></p>
+          +<p><%=  %></p>
+      DIFF
+      assert_equal before, snapshot_tree(dir)
+    end
+  end
+
+  def test_disabling_erb_output_removal_leaves_no_removal_of_a_whole_output
+    Dir.mktmpdir do |dir|
+      write_file(dir, "app/list.erb", <<~ERB)
+        <%= a %>
+        <%= (b) %>
+        <%= ((c(1))) %>
+        <%= d do %>x<% end %>
+        <%= e(<<~T) %>
+        <% if x %><%= f %><% end %>
+        <%= g; h %>
+      ERB
+      template = File.read(File.join(dir, "app/list.erb")).sub("<%= e(<<~T) %>", "<%= e(<<~T)\n  y\nT\n%>")
+      write_file(dir, "app/list.erb", template)
+      whole = [1, 2, 3, 4, 5, 9]
+      removals = lambda do |config|
+        write_file(dir, ".rbymtnts.yml", config)
+        stdout, stderr, status = run_cli(["--list", "--format", "json", "app/list.erb"], chdir: dir)
+        assert_equal 0, status.exitstatus, stderr
+        JSON.parse(stdout)["mutations"].select { |m| m["replacement"] == "" && %w[erb_output_removal statement_removal].include?(m["mutator"]) }
+          .map { |m| [m["start_line"], m["mutator"], m["original"]] }
+      end
+
+      several = [[10, "statement_removal", "g"], [10, "statement_removal", "h"]]
+      assert_equal several, removals.call("disabled_mutators: [erb_output_removal]\n")
+      enabled = removals.call("disabled_mutators: []\n")
+      assert_equal several, enabled.select { |_, mutator, _| mutator == "statement_removal" }
+      assert_equal whole, enabled.select { |_, mutator, _| mutator == "erb_output_removal" }.map(&:first).sort
+    end
+  end
+
+  def test_invalid_erb_template_exits_2_with_its_path_and_line
+    Dir.mktmpdir do |dir|
+      write_file(dir, "app/views/list.html.erb", "<ul>\n<% items.each do |item| %>\n  <li></li>\n<% end %>\n<% end %>\n</ul>\n")
+
+      stdout, stderr, status = run_cli(["--list", "app/views/list.html.erb"], chdir: dir)
+
+      assert_equal 2, status.exitstatus
+      assert_equal "", stdout
+      assert_match(%r{Failed to parse app/views/list\.html\.erb: line 5: }, stderr)
+    end
+  end
+
+  def test_erb_directives_ignore_mutations_and_are_reported_with_their_lines
+    Dir.mktmpdir do |dir|
+      template = <<~ERB
+        <h1><%= title %></h1> <%# rbymtnts:disable erb_output_removal -- décor %>
+        <%# rbymtnts:disable %>
+        <p><%= 1 %></p>
+        <%# rbymtnts:enable %>
+        <%= foo(
+          2, # rbymtnts:disable numeric_literal -- same
+          3
+        ) %>
+        <%# rbymtnts:disable-next-line -- list %>
+        <% items.each do |item| %>
+          <li><%= item %></li>
+        <% end %>
+      ERB
+      write_file(dir, "app/list.html.erb", template)
+      mutators = %w[numeric_literal erb_output_removal erb_block_body]
+      write_file(dir, ".rbymtnts.yml", "disabled_mutators: [#{(Rbymtnts::Mutators::NAMES - mutators).join(", ")}]\n")
+
+      stdout, stderr, status = run_cli(["--list", "--format", "json", "--show-ignored", "app/list.html.erb"], chdir: dir)
+
+      assert_equal 0, status.exitstatus, stderr
+      result = JSON.parse(stdout)
+      assert_equal [
+        [5, "erb_output_removal"],
+        [7, "numeric_literal"],
+        [11, "erb_output_removal"]
+      ], result["mutations"].map { |m| [m["start_line"], m["mutator"]] }.sort
+      ignored = result["ignored_mutations"].select { |m| mutators.include?(m["mutator"]) }
+      assert_equal [
+        [1, "erb_output_removal", "inline_directive", "décor", 1],
+        [3, "erb_output_removal", "inline_directive", nil, 2],
+        [3, "numeric_literal", "inline_directive", nil, 2],
+        [6, "numeric_literal", "inline_directive", "same", 6],
+        [10, "erb_block_body", "inline_directive", "list", 9]
+      ], ignored.map { |m| [m["start_line"], m["mutator"], m["ignore_source"], m["ignore_reason"], m["directive_line"]] }.sort_by { |m| m.first(2) }
+    end
+  end
+
+  def test_misplaced_erb_directive_exits_2_with_its_path_and_line_without_running_tests
+    Dir.mktmpdir do |dir|
+      write_file(dir, ".rbymtnts.yml", "test_command: #{"#{RbConfig.ruby} -e 'File.write(\"ran\", \"\")'".inspect}\n")
+      {
+        "<p>\n<%= foo # rbymtnts:disable %>\n" => [2, "use <%# rbymtnts:... %>"],
+        "\n<% if foo # rbymtnts:disable %>a<% end %>\n" => [2, "use <%# rbymtnts:... %>"],
+        "<%#\n  note\n  rbymtnts:disable\n%>\n" => [3, "single line"],
+        "<%# rbymtnts:enable %></p>\n" => [1, "rbymtnts:enable must be on its own line"],
+        "<%# rbymtnts:disabled %>\n" => [1, "Unknown rbymtnts directive 'disabled'"],
+        "\n<%# rbymtnts:disable foo %>\n" => [2, "Unknown mutator(s) in directive: foo"]
+      }.each do |template, (line, message)|
+        write_file(dir, "app/a.html.erb", "#{template}<%= bar %>\n")
+
+        stdout, stderr, status = run_cli(["app/a.html.erb"], chdir: dir)
+
+        assert_equal 2, status.exitstatus, template
+        assert_equal "", stdout
+        assert_includes stderr, "app/a.html.erb:#{line}: "
+        assert_includes stderr, message
+        refute_path_exists File.join(dir, "ran")
+      end
+
+      write_file(dir, "app/a.html.erb", "<%= bar # note %>\n")
+      stdout, stderr, status = run_cli(["--list", "app/a.html.erb"], chdir: dir)
+      assert_equal 0, status.exitstatus, stderr
+      assert_includes stdout, "Total: 1 mutations"
+    end
+  end
+
   def test_closed_stdout_pipe_exits_141_with_empty_stderr
     Dir.mktmpdir do |dir|
       body = (1..250).map { |i| "  def m#{i}; true; end" }.join("\n")

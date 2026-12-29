@@ -125,6 +125,7 @@ module Rbymtnts
     end
 
     module LexicalScope
+      LAMBDA_METHODS: Array[Symbol]
       NUMBERED_PARAMETER: Regexp
 
       type write_node = Prism::LocalVariableWriteNode
@@ -157,6 +158,7 @@ module Rbymtnts
         @scope_map: Hash[Prism::Node, Array[Scope]]
         @lex_enters: Hash[Prism::Node, Integer]
         @lex_exits: Hash[Prism::Node, Integer]
+        @lambda_scopes: Set[Scope]?
 
         def self.build: (Prism::Node root) -> Index
         def self.resolve_scope: (Array[Scope] scope_stack, Integer depth) -> Scope?
@@ -200,6 +202,7 @@ module Rbymtnts
         def scope_stack: (Prism::Node node) -> Array[Scope]
         def local_variable_defined?: (Prism::Node node, Symbol name) -> bool
         def safe_to_remove?: (Prism::Node node, ?protect_all_writes: bool) -> bool
+        def safe_to_remove_from_template?: (Prism::Node root, Prism::Location location) -> bool
         def safe_to_remove_range?: (
           Prism::Node | Array[Prism::Node] roots,
           Integer start_seq,
@@ -211,6 +214,12 @@ module Rbymtnts
         private
 
         def implicit_reads_safe?: (Scope scope, Integer start_seq, Integer end_seq) -> bool
+        def implicit_parameters_safe?: (Scope scope, Integer start_seq, Integer end_seq) -> bool
+        def lambda_scopes: () -> Set[Scope]
+        def inner_scopes: ((Prism::BlockNode | Prism::LambdaNode) block) -> Array[Scope]
+        def cut?: (Prism::Node node, Prism::Location location) -> bool
+        def subtree: (Prism::Node root) -> Array[Prism::Node]
+        def read_after?: (Prism::Node node, Integer end_seq) -> bool
         def all_writes_safe?: (
           Array[Prism::Node] root_list,
           Array[Scope] base_scope_stack,
@@ -754,6 +763,45 @@ module Rbymtnts
       def removable_statement?: (Prism::Node node) -> bool
       def outer_heredoc_line: (Prism::DefNode def_node) -> Integer?
       def heredoc_safe?: (Prism::Location location, Array[HeredocGuard::heredoc_span] heredocs, Integer? outer_line) -> bool
+    end
+
+    module ErbContext
+      # Takes and gives nodes and locations of the tree that mutators are given.
+      interface _Template
+        def output?: (Prism::Node statement) -> bool
+        def block_content: ((Prism::BlockNode | Prism::LambdaNode) block) -> Prism::Location?
+      end
+
+      CODE: Regexp
+
+      @erb_template: _Template?
+
+      attr_accessor erb_template: _Template?
+    end
+
+    class ErbOutputRemoval
+      include ErbContext
+      include HeredocGuard
+      include LexicalScope
+
+      NAME: String
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
+
+      private
+
+      def location_with_heredocs: (Prism::Node statement) -> Prism::Location?
+    end
+
+    class ErbBlockBody
+      include ErbContext
+      include LexicalScope
+
+      NAME: String
+
+      def name: () -> String
+      def mutate: (Prism::Node node) -> Array[[Prism::Location, String]]
     end
 
     class AliasSwap
@@ -1710,7 +1758,6 @@ module Rbymtnts
 
     def self.default_mutators: (?rails_controller_superclasses: Array[String]) -> Array[Mutators::_Mutator]
     def self.for_mutators: (Array[String] names, ?rails_controller_superclasses: Array[String]) -> Generator
-    def self.parse_source: (String binary, ?file_path: String?) -> Prism::ParseResult
     def self.resolve_prism_version: (?String ruby_version) -> String
 
     def initialize: (?mutators: Array[Mutators::_Mutator]) -> void
@@ -1736,15 +1783,13 @@ module Rbymtnts
 
     def build_mutation: (
       String file_path,
-      String binary,
-      Encoding source_encoding,
+      SourceFile::_Source source,
       String mutator_name,
       Prism::Location location,
-      String replacement,
-      Set[String] active_seen,
-      ?method_scope: String?,
-      ?def_line: Integer?
-    ) -> [String, Mutation]?
+      SourceFile::Edit edit,
+      method_scope: String?,
+      def_line: Integer?
+    ) -> Mutation
     def extract_diff_lines: (
       String binary,
       Encoding source_encoding,

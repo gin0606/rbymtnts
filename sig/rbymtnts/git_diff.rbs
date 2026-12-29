@@ -6,7 +6,6 @@ module Rbymtnts
     BINARY_FILES_HEADER: String
     DEV_NULL: String
     B_PREFIX: String
-    RB_SUFFIX: String
     OCTAL_PREFIX: Regexp
     MAX_PATHSPEC_BYTES: Integer
     DIFF_BASE_ARGS: Array[String]

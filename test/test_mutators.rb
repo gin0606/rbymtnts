@@ -432,7 +432,7 @@ class TestMutators < Minitest::Test
 
   def test_default_mutators_include_all_default_categories
     assert_equal(
-      %w[boolean conditional case_branch rescue_body rescue_exception_removal rescue_clause_removal logical logical_side_removal comparison arithmetic range_boundary method_body block_body default_argument method_call time_direction safe_navigation numeric_literal numeric_boundary string_literal string_interpolation heredoc regexp array_element_removal hash_element_removal collection_empty superclass_removal mixin_removal declaration_removal attr_accessor statement_removal rails_validation_removal rails_validation_option rails_callback_removal rails_callback_option rails_scope_removal rails_normalizes_removal rails_ar_order rails_ar_query rails_http_status],
+      %w[boolean conditional case_branch rescue_body rescue_exception_removal rescue_clause_removal logical logical_side_removal comparison arithmetic range_boundary method_body block_body default_argument method_call time_direction safe_navigation numeric_literal numeric_boundary string_literal string_interpolation heredoc regexp array_element_removal hash_element_removal collection_empty superclass_removal mixin_removal declaration_removal attr_accessor statement_removal erb_output_removal erb_block_body rails_validation_removal rails_validation_option rails_callback_removal rails_callback_option rails_scope_removal rails_normalizes_removal rails_ar_order rails_ar_query rails_http_status],
       Rbymtnts::Generator.default_mutators.map(&:name)
     )
     assert_equal Rbymtnts::Mutators::DEFAULT_NAMES, Rbymtnts::Mutators.default_mutators.map(&:name)
@@ -444,7 +444,7 @@ class TestMutators < Minitest::Test
   def test_mutator_registries_match_requires_rbs_and_readme_tables
     assert_empty Rbymtnts::Mutators::DEFAULT_NAMES & Rbymtnts::Mutators::OPTIONAL_NAMES
     assert_equal Rbymtnts::Mutators::DEFAULT_NAMES + Rbymtnts::Mutators::OPTIONAL_NAMES, Rbymtnts::Mutators::NAMES
-    assert_equal 40, Rbymtnts::Mutators::DEFAULT_NAMES.size
+    assert_equal 42, Rbymtnts::Mutators::DEFAULT_NAMES.size
     assert_equal 10, Rbymtnts::Mutators::OPTIONAL_NAMES.size
 
     root = File.expand_path("..", __dir__)
@@ -1535,11 +1535,13 @@ class TestMutators < Minitest::Test
     assert_match(%r{Failed to parse lib/bad\.rb}, error.message)
 
     many_errors_source = "def a(\nend\ndef b(\nend\ndef c(\nend\ndef d(\nend\n"
+    syntax_errors = Prism.parse(many_errors_source, version: Rbymtnts::Generator::PRISM_VERSION).errors
+    assert_operator syntax_errors.size, :>, 3
+    first_three = syntax_errors.first(3).map { |e| "line #{e.location.start_line}: #{e.message}" }
     many_err = assert_raises(Rbymtnts::ExecutionError) do
-      Rbymtnts::Generator.parse_source(many_errors_source, file_path: "lib/many.rb")
+      Rbymtnts::Generator.new.generate("lib/many.rb", many_errors_source)
     end
-    assert_match(/line 2: .+; line 4: /, many_err.message)
-    refute_includes many_err.message, "line 8:"
+    assert_equal "Failed to parse lib/many.rb: #{first_three.join("; ")}", many_err.message
   end
 
   def test_mutation_zero_length_offsets_and_utf8_display_encoding_edge_cases

@@ -2,7 +2,7 @@
 
 Runner-agnostic, [Prism](https://ruby.github.io/prism/)-based mutation testing for Ruby (`>= 3.3.0`).
 
-`rbymtnts` mutates Ruby source files in isolated temporary copies of your project and runs your existing test command (Minitest, RSpec, or any shell command) against each mutant—leaving your working tree untouched. It supports full and Git-diff runs, parallel workers, YAML and inline comment ignores, and `text` / `json` / `jsonl` output, with only `prism (>= 1.5.2, < 3)` and the Ruby standard library as runtime dependencies.
+`rbymtnts` mutates Ruby source files and the Ruby in [ERB templates](#erb-templates) in isolated temporary copies of your project and runs your existing test command (Minitest, RSpec, or any shell command) against each mutant—leaving your working tree untouched. It supports full and Git-diff runs, parallel workers, YAML and inline comment ignores, and `text` / `json` / `jsonl` output, with only `prism (>= 1.5.2, < 3)` and the Ruby standard library as runtime dependencies.
 
 ## Installation
 
@@ -55,7 +55,7 @@ Some projects need extra setup:
 # Run all mutations configured in .rbymtnts.yml
 bundle exec rbymtnts
 
-# Target specific files, line ranges, directories (recursively **/*.rb), or glob patterns
+# Target specific files, line ranges, directories (recursively **/*.rb and **/*.erb), or glob patterns
 bundle exec rbymtnts lib/my_gem/parser.rb lib/my_gem/models
 bundle exec rbymtnts lib/my_gem/parser.rb:10-40 lib/my_gem/parser.rb:85
 
@@ -94,7 +94,7 @@ bundle exec rbymtnts -j 4 --timeout 15
 Usage: rbymtnts [options] [PATH ...]
 ```
 
-Positional `[PATH ...]` arguments accept files (optionally with `:LINE` or `:START-END`), directories (`**/*.rb`), or glob patterns within the project root, overriding `paths` in `.rbymtnts.yml`.
+Positional `[PATH ...]` arguments accept files (optionally with `:LINE` or `:START-END`), directories (`**/*.rb` and `**/*.erb`), or glob patterns within the project root, overriding `paths` in `.rbymtnts.yml`.
 
 | Option | Default | Description |
 | --- | --- | --- |
@@ -182,7 +182,7 @@ Unknown keys fail with exit code `2`.
 | --- | --- | --- | --- |
 | `test_command` | String | — | Shell command run in each worker workspace. Required unless `--test-command`, `test_commands`, or `--list` is given. |
 | `test_commands` | Array of Mappings | `[]` | Test commands for specific files (see [below](#test-commands-per-file-test_commands)). Ignored when `--test-command` is given. |
-| `paths` | Array of Strings | `lib/**/*.rb`, `app/**/*.rb` (for existing dirs) | Target files, directories, or globs. Overridden by CLI `[PATH ...]`. Line-range syntax is not supported here. |
+| `paths` | Array of Strings | `**/*.rb` and `**/*.erb` in `lib` and `app` (for existing dirs) | Target files, directories, or globs. Overridden by CLI `[PATH ...]`. Line-range syntax is not supported here. |
 | `exclude` | Array of Strings | `[]` | Patterns excluded from mutation generation (still copied into worker workspaces). |
 | `jobs` | Integer (`>= 1`) | `1` | Parallel worker count (capped at active mutation count). Overridden by `-j` / `--jobs`. |
 | `timeout` | Positive Number | auto (`max(baseline * 5.0, 30.0)`) | Per-command timeout in seconds (also applied to baseline runs). Overridden by `--timeout`. |
@@ -204,20 +204,23 @@ test_commands:
   - path: app/**/*.rb
     test_file: spec/%{name}_spec.rb
     test_command: bundle exec rspec %{test_file}
+  - path: app/**/*.erb # app/views/users/show.html.erb -> spec/views/users/show.html.erb_spec.rb
+    test_file: spec/%{name}.erb_spec.rb
+    test_command: bundle exec rspec %{test_file}
 ```
 
 - `path` (required): Relative file path, directory prefix, or glob within the project root.
 - `test_command` (required): Shell command to run for mutations in those files.
 - `test_file`: Relative path of a test file or directory. The rule applies only to source files whose `test_file` exists.
 
-The first rule that applies to a file is used, then the top-level `test_command`. If neither gives a command for a file with active mutations, the run stops with exit code `2` before the baseline and lists those files.
+The first rule that applies to a file is used, then the top-level `test_command`. If neither gives a command for a file with active mutations, the run stops with exit code `2` before the baseline and lists those files. Without a top-level `test_command`, the rules must therefore cover the [ERB templates](#erb-templates) as well.
 
 Placeholders (unknown `%{...}` names fail with exit code `2`):
 
 | Placeholder | Value for `app/models/user.rb` with `path: app/**/*.rb` |
 | --- | --- |
 | `%{file}` | `app/models/user.rb` |
-| `%{name}` | `models/user`: the path without its extension, relative to the directories before the first glob in `path` (or relative to `path` itself when it is a directory; just the base name when it is a file) |
+| `%{name}` | `models/user` (`views/users/show.html` for `app/views/users/show.html.erb` with `path: app/**/*.erb`): the path without its last extension, relative to the directories before the first glob in `path` (or relative to `path` itself when it is a directory; just the base name when it is a file) |
 | `%{test_file}` | The expanded `test_file` (in `test_command` only) |
 
 Values are escaped for the shell, so do not put quotes around placeholders in `test_command`.
@@ -379,6 +382,27 @@ Notes:
 - The symlink points directly to the original `node_modules` (not read-only), so writes under `node_modules` (e.g. `node_modules/.cache`) persist in the original tree and can interfere across parallel workers. Workspace cleanup removes only the symlink.
 - In monorepos (Yarn/pnpm workspaces) or projects with locally linked packages, symlinks inside `node_modules` resolve relative to the original tree rather than the worker's mutated copy.
 
+## ERB Templates
+
+`.erb` files are targeted like `.rb` files: by default in `lib` and `app`, in directories given as paths, and in diff mode.
+
+- The Ruby in `<% %>`, `<%= %>`, and `<%== %>` is mutated by the same [mutators](#mutators) as a `.rb` file, as if the template were the body of a method. `erb_output_removal` and `erb_block_body` are for templates only.
+- HTML is never mutated on its own, but it goes with a block that is removed.
+- `string_literal` and `string_interpolation` leave out the strings that `class` and `style` values are made of, because emptying them rarely reveals a missing test. No setting brings these mutations back.
+  - These are the values of the HTML attributes `class` and `style`, and of `class`, `classes`, `style`, `*_class`, and `*_classes` keys in the arguments of any method and in hashes: `class="<%= "a" if b %>"`, `link_to(x, y, class: ["a", ("b" if c)])`, `render("x", icon_class: "a")`. The strings may be joined with `join`, `+`, `<<`, or `concat`, filtered with `compact` or `compact_blank`, or passed to `class_names` or `token_list`.
+  - All other strings are emptied as usual, including those in `data-*` attributes and keys and under `data:`, those that a value only compares with or looks up, those in the arguments of other methods, those assigned to a variable first, and those in HTML attributes that are not clearly delimited or are inside a comment, a `<script>` (including `javascript_tag`), or a template of a format other than `html` and `turbo_stream`, such as `.js.erb`.
+  - The other mutators work on `class` and `style` values too: `conditional` changes the `if` in `class="<%= "a" if b %>"`, and `erb_output_removal` empties the tag.
+- Templates are parsed the way Rails does it, so lines that start with `%` are text, not Ruby.
+- Templates are read as UTF-8, whatever an `encoding` comment says.
+- [Comments](#ignoring-mutations-with-comments) can ignore mutations here too.
+
+A template that cannot be parsed stops the run with exit code `2`, as a `.rb` file does. Use `exclude` for templates that no test renders, such as those of generators:
+
+```yaml
+exclude:
+  - lib/generators/**/templates/**
+```
+
 ## Ignoring Mutations with Comments
 
 Use `# rbymtnts:` directives in source files. All three forms accept optional mutator names and an optional `-- <reason>` suffix:
@@ -417,14 +441,37 @@ Rules:
 - Multiline `regexp` mutations inside the pattern cannot use inline Ruby comments (where `#` is pattern syntax or a regex comment); use a block directive around the literal or an [`ignore`](#ignore-rules-ignore) rule. Flag mutations sit on the closing line and accept end-of-line directives.
 - For `method_body`, place a directive on or directly above the `def` line, or cover every non-blank, non-comment body line with a block directive.
 
+In ERB templates, write the same directives in `<%# %>`, or in a Ruby comment that is followed by another line of the same tag:
+
+```erb
+<%= admin ? "Edit" : "View" %> <%# rbymtnts:disable conditional -- checked elsewhere %>
+
+<%# rbymtnts:disable-next-line erb_output_removal -- decoration only %>
+<%= icon("star") %>
+
+<%# rbymtnts:disable erb_block_body, erb_output_removal %>
+<% items.each do |item| %>
+  <li><%= item %></li>
+<% end %>
+<%# rbymtnts:enable erb_block_body, erb_output_removal %>
+
+<%= render "card",
+  compact: true, # rbymtnts:disable boolean -- looks the same
+  title: title %>
+```
+
+- A directive is on its own line if the line has nothing but blanks and that `<%# %>` or Ruby comment. A `disable` next to HTML or another tag, or right after the `<%` of its own tag, is for that line only.
+- A `<%# %>` with a directive must be on a single line. A directive in a Ruby comment on the last line of a tag (`<%= foo # rbymtnts:disable %>`) fails with exit code `2`, because the comment can also hide what follows the tag.
+- Put the directive on the line above where a comment is a syntax error in Rails: on the line of `<% case x %>`, since Rails then keeps the line break before the first `<% when %>`, and after a `do |x|` or `{ |x|` that ends a `<%= %>`.
+
 ## Mutators
 
-40 default mutators are enabled out of the box; 10 opt-in mutators can be enabled via `enabled_mutators`.
+42 default mutators are enabled out of the box; 10 opt-in mutators can be enabled via `enabled_mutators`.
 
 Common rules across mutators:
 
 - **Syntax & deduplication**: Mutations producing invalid Ruby syntax (per Prism) or identical mutated bytes to another mutation in the same file are skipped automatically. Unselected opt-in mutators are never generated or counted in `ignored`.
-- **Safety guards**: Removal and swap mutators skip mutations that contain or cross a heredoc body, drop/reorder the first definition of an enclosing-scope local variable read afterward before reassignment, or drop the only reads of an enclosing block's implicit parameter (`_1`..`_9`, `it`).
+- **Safety guards**: Removal and swap mutators skip mutations that contain or cross a heredoc body, drop/reorder the first definition of an enclosing-scope local variable read afterward before reassignment, or drop the only reads of an enclosing block's implicit parameter (`_1`..`_9`, `it`). The ERB mutators may remove a heredoc body or the only reads of a block's implicit parameter.
 - **Line layout**: Removal and replacement mutators preserve line breaks and comments wherever possible so following line numbers stay aligned.
 - **Method-name swaps** (`method_call`, `alias_swap`, `find_detect_swap`, `cardinality_swap`, `rails_persistence`): Replace only the method name on call expressions (preserving arguments, blocks, `&.`, and `{ key: }` shorthand), prepend `self.` to unparenthesized receiverless calls when the replacement name collides with a local variable/parameter in scope, and skip non-calls (locals, setters, symbols).
 - **Declaration removals** (`mixin_removal`, `declaration_removal`, `attr_accessor`, `visibility_removal`, and Rails declaration mutators): Target independent receiverless calls written directly inside a matching class/module body (including implicit `begin`/`rescue`/`else`/`ensure`) or supported concern block. Expression sub-parts (`x = ...`, `... if cond`), explicit receivers, and calls inside methods, other blocks, or at top level are excluded.
@@ -452,8 +499,8 @@ Common rules across mutators:
 | `safe_navigation` | `&.` → `.` | Covers safe-navigation calls (`a&.b`) and compound writes (`a&.b \|\|= c`, `a&.b += c`). |
 | `numeric_literal` | Non-zero integer / float literal → `0` | Covers unsigned and signed (`+`/`-`) integers and floats, parenthesizing when needed for precedence (`-+1.abs` → `-(0).abs`). Excludes zero literals, rationals (`1r`), imaginaries (`1i`), and `__LINE__`. |
 | `numeric_boundary` | Integer literal `n` → `n - 1`, `n + 1` | Covers all integer literals (including `0`, signed, underscored, and non-decimal radices), parenthesizing when needed for precedence (`0**2` → `(-1)**2`). Excludes floats, rationals, imaginaries, and `__LINE__`. |
-| `string_literal` | Non-empty plain string literal → `""` | Covers quoted and `%q`/`%Q`/`%` plain strings (including inside `#{...}`). Excludes empty strings, interpolated strings, heredocs, `%w`/`%W`, `?a`, symbols, regexps, backticks/`%x`, and `__FILE__`. |
-| `string_interpolation` | Each interpolation → `#{}`, one at a time; whole interpolated string → `"#{}"` | Covers `#{...}`, `#@ivar`, `#@@cvar`, `#$gvar` in quoted/`%Q`/`%` strings (keeping unfrozen string semantics under `frozen_string_literal: true`). In heredocs, only empties interpolations (body emptying is `heredoc`). Excludes plain strings, empty `#{}`, `%W`, dynamic symbols, regexps, and backticks/`%x`. |
+| `string_literal` | Non-empty plain string literal → `""` | Covers quoted and `%q`/`%Q`/`%` plain strings (including inside `#{...}`). Excludes empty strings, interpolated strings, heredocs, `%w`/`%W`, `?a`, symbols, regexps, backticks/`%x`, `__FILE__`, and the strings of `class` and `style` values in [ERB templates](#erb-templates). |
+| `string_interpolation` | Each interpolation → `#{}`, one at a time; whole interpolated string → `"#{}"` | Covers `#{...}`, `#@ivar`, `#@@cvar`, `#$gvar` in quoted/`%Q`/`%` strings (keeping unfrozen string semantics under `frozen_string_literal: true`). In heredocs, only empties interpolations (body emptying is `heredoc`). Excludes plain strings, empty `#{}`, `%W`, dynamic symbols, regexps, backticks/`%x`, and the strings of `class` and `style` values in [ERB templates](#erb-templates). |
 | `heredoc` | Non-empty heredoc body → empty (keeping opener and terminator) | Covers `<<`, `<<-`, `<<~` (quoted or unquoted, with or without interpolation, multi-opener lines, nested heredocs). Under `frozen_string_literal: true`, an emptied heredoc becomes frozen. Excludes empty bodies and backtick heredocs. |
 | `regexp` | Remove each anchor (`\A`, `\z`, `\Z`, `^`, `$`); `+` ↔ `*`; remove optional `?`; toggle `i` flag | Covers static `/.../` and `%r` literals (including `x` mode); preserves lazy/possessive markers on `+`/`*` and removes them with `?`. Toggles `i` only when it can affect case matching outside inline `(?i)`/`(?-i)`. Excludes interpolated regexps, `Regexp.new`, escapes, character classes, group syntax, intervals, and mutations Ruby rejects or warns on. |
 | `array_element_removal` | Remove each element of an array literal with 2+ elements | Covers `[...]` and `%w`/`%W`/`%i`/`%I` (including splats and trailing implicit hashes). Single-element arrays are left to `collection_empty`. Excludes unbracketed arrays (`a = 1, 2`) and array/word-array patterns. |
@@ -464,6 +511,8 @@ Common rules across mutators:
 | `declaration_removal` | Remove `alias_method` / `delegate` declaration | Targets class/module bodies and [concern blocks](#activesupportconcern-blocks). Excludes the `alias` keyword, zero-arg calls, and calls with blocks. |
 | `attr_accessor` | Remove `attr_reader` / `attr_writer` / `attr_accessor`; also `attr_accessor` → `attr_reader`, `attr_writer` | Targets class/module bodies and [concern blocks](#activesupportconcern-blocks). Excludes legacy `attr`, zero-arg calls, and calls with blocks. |
 | `statement_removal` | Remove a standalone call, attribute/index write, or `<<` inside `def` whose value is discarded | Targets non-last statements, tail statements in `ensure`/`while`/`until`/`for` or `begin` with `else`, and branch tails in non-tail control flow. Excludes return-value candidates, sub-expressions, `defined?`, local/ivar/cvar/gvar/const/multi assignments, control flow (`return`/`break`/`next`/`super`/`yield`), and calls outside `def`. |
+| `erb_output_removal` | `<%= x %>` / `<%== x %>` in an ERB template → `<%=  %>` / `<%==  %>` | Removes the whole expression, including a trailing `if`, a block up to its `end` in another tag, and heredoc bodies. Skips tags holding several statements (left to `statement_removal`), a block whose last tag ends with a Ruby comment or has more code after its `end`, assignments of a local variable read later in the same block or template, and outputs whose removal would change the arity of an enclosing lambda or the value of `_1`. |
+| `erb_block_body` | Remove everything between the opening and closing tags of a block or lambda in an ERB template (e.g. `<% xs.each do \|x\| %>...<% end %>` → `<% xs.each do \|x\| %><% end %>`) | Covers `do...end`, `{...}`, and `->` that start and end in different tags; those within one tag are left to `block_body`. Skips blocks holding only blanks and ERB comments, blocks whose opening or closing tag ends with a Ruby comment, and the same local variables and implicit parameters as `erb_output_removal`. |
 | `rails_validation_removal` | Remove validation declaration in a Rails model or ActiveModel class (or remove only `validate` in `validate def foo; end`) | Targets `validates`, `validates!`, `validate`, `validates_with`, `validates_each`, `validates_associated`, and standard Rails 8.1 `validates_*_of` helpers in [Rails models](#rails-models-controllers-and-concerns) and concern `included` blocks, and the same except `validates_associated` and `validates_uniqueness_of` in [ActiveModel classes](#rails-models-controllers-and-concerns). Requires a positional argument (or block for `validate`). Excludes custom/gem helpers, options-only calls, and calls with `def` or class-body local assignments in their arguments. |
 | `rails_validation_option` | Remove `if:` / `unless:` / `on:` (and uniqueness `scope:`); `on: :create` ↔ `on: :update` | Targets the same validation declarations as `rails_validation_removal` (top-level options and `{...}` validator sub-hashes on `validates`/`validates!`). Excludes `nil`-valued, string/dynamic-key, and boolean/numeric options (covered by `boolean`/`numeric_boundary`), and options containing `def`. |
 | `rails_callback_removal` | Remove callback declaration in a Rails controller, model, or ActiveModel class (or remove only the macro in `before_save def foo; end`) | Targets controller `before_`/`after_`/`around_action` (with `prepend_`/`append_`/`skip_`) in [Rails controllers](#rails-models-controllers-and-concerns), standard model lifecycle/commit callbacks in [Rails models](#rails-models-controllers-and-concerns), both in concern `included` blocks, and `before_validation`/`after_validation` in [ActiveModel classes](#rails-models-controllers-and-concerns). Requires a positional arg or block (`skip_*_action` requires a positional arg). Excludes `set_callback`, `skip_callback`, custom `define_model_callbacks`, `before_filter`, and calls with `def` or class-body local assignments in arguments. |

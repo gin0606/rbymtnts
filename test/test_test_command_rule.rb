@@ -9,6 +9,7 @@ class TestTestCommandRule < Minitest::Test
     [
       ["app/**/*.rb", "app/models/user.rb", "models/user"],
       ["./app/**/*.rb", "app/models/user.rb", "models/user"],
+      ["app/**/*.erb", "app/views/users/show.html.erb", "views/users/show.html"],
       ["app/models/*.rb", "app/models/user.rb", "user"],
       ["app/models", "app/models/admin/user.rb", "admin/user"],
       ["app/models/", "app/models/user.rb", "user"],

@@ -1,0 +1,79 @@
+module Rbymtnts
+  class SourceFile
+    # What each kind of source file provides to the Generator and CommentDirectives.
+    interface _Source
+      def bytes: () -> String
+      def root: () -> Prism::ProgramNode
+      def encoding: () -> Encoding
+      def erb_template: () -> Mutators::ErbContext::_Template?
+      def method_scope: (String? name) -> String?
+      def edit: (String mutator_name, Prism::Location location, String replacement) -> Edit?
+      def syntax_valid?: (Edit edit) -> bool
+      def comments: () -> Array[Comment]
+      def heredocs: () -> Array[Heredoc]
+      def non_code_lines: () -> Set[Integer]
+    end
+
+    ERB_EXTENSION: String
+    EXTENSIONS: Array[String]
+    GLOB: String
+    UTF8_BOM: String
+
+    class ParseError < ExecutionError
+      attr_reader comments: Array[Comment]
+
+      def initialize: (String message, comments: Array[Comment]) -> void
+    end
+
+    class Edit
+      attr_reader start_offset: Integer
+      attr_reader end_offset: Integer
+      attr_reader replacement: String
+      attr_reader mutated_bytes: String
+
+      def initialize: (start_offset: Integer, end_offset: Integer, replacement: String, mutated_bytes: String) -> void
+    end
+
+    class Comment
+      @standalone: bool
+      attr_reader text: String
+      attr_reader line: Integer
+      attr_reader placement_error: String?
+
+      def initialize: (text: String, line: Integer, standalone: bool, placement_error: String?) -> void
+      def standalone?: () -> bool
+    end
+
+    class Heredoc
+      @start_offset: Integer
+      @end_offset: Integer
+      attr_reader opener_line: Integer
+
+      def initialize: (start_offset: Integer, end_offset: Integer, opener_line: Integer) -> void
+      def contains?: (Integer start_offset, Integer end_offset) -> bool
+    end
+
+    @parse_result: Prism::ParseResult
+    attr_reader bytes: String
+
+    def self.parse: (String source_bytes, file_path: String?) -> _Source
+
+    def initialize: (String bytes) -> void
+    def root: () -> Prism::ProgramNode
+    def comments: () -> Array[Comment]
+    def heredocs: () -> Array[Heredoc]
+    def non_code_lines: () -> Set[Integer]
+
+    private
+
+    def offset_in_file: (Prism::Location location) -> Integer
+    def placement_error: (Prism::Comment comment) -> String?
+    def inline_comments: () -> Array[Prism::Comment]
+    def standalone?: (Prism::Location location) -> bool
+    def blank_lines: () -> Set[Integer]
+    def heredoc_for: (Prism::Node node) -> Heredoc?
+    def parse_ruby: (String ruby) -> Prism::ParseResult
+    def parse_error: (Array[Prism::ParseError] errors, String? file_path) -> ParseError
+    def build_edit: (Integer start_offset, Integer end_offset, String replacement) -> Edit?
+  end
+end
